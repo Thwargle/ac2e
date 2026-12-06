@@ -1,4 +1,4 @@
-"""Collect notices from the actual locked Windows Rust dependency graphs."""
+"""Collect notices from the actual locked Rust dependency graphs."""
 import json
 import os
 from pathlib import Path
@@ -6,17 +6,17 @@ import shutil
 import subprocess
 import sys
 
-def collect(root, notices):
+def collect(root, notices, target='x86_64-pc-windows-msvc'):
     cargo = 'cargo'
     env = dict(os.environ)
     local = root / 'Tools/Rust/cargo/bin/cargo.exe'
-    if local.is_file():
+    if os.name == 'nt' and local.is_file():
         cargo = str(local)
         env.update(CARGO_HOME=str(root/'Tools/Rust/cargo'), RUSTUP_HOME=str(root/'Tools/Rust/rustup'))
         env['PATH'] = str(local.parent) + os.pathsep + env['PATH']
     packages = {}
     for manifest in ['Network/Bridge/Cargo.toml','Audio/Bridge/Cargo.toml']:
-        raw = subprocess.check_output([cargo,'metadata','--locked','--format-version','1','--filter-platform','x86_64-pc-windows-msvc','--manifest-path',str(root/manifest)],env=env)
+        raw = subprocess.check_output([cargo,'metadata','--locked','--format-version','1','--filter-platform',target,'--manifest-path',str(root/manifest)],env=env)
         metadata = json.loads(raw)
         nodes = {n['id']:n for n in metadata['resolve']['nodes']}
         pending = [metadata['resolve']['root']]
@@ -44,5 +44,5 @@ def collect(root, notices):
     (out/'COMPONENTS.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
 
 if __name__ == '__main__':
-    collect(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve())
+    collect(Path(sys.argv[1]).resolve(),Path(sys.argv[2]).resolve(), *sys.argv[3:])
 

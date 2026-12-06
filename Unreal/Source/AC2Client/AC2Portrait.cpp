@@ -303,23 +303,38 @@ bool AAC2Portrait::ShowLineup(const FString &Directory, const FAC2CharacterCatal
     Image = NewObject<UTextureRenderTarget2D>(this);
     Image->ClearColor = FLinearColor::Black;
     Composite=InitPreviewTarget(Image, 1024, 619);
+    if (!Composite)
+    {
+        LineupError = TEXT("Avatar capture material is missing.");
+        return false;
+    }
     Capture->TextureTarget = Image;
     Capture->ShowOnlyActors.Add(this);
     Backdrop = MakeUnique<FAC2AssetLibrary>();
     Backdrop->SetPreviewLighting({}, GetActorTransform());
-    FString Error;
     FAC2UISceneInfo Scene;
-    if (!Backdrop->Open(Directory, Error) || !Backdrop->DrawUIScene(0x2100000b, this, Stage, &Scene))
+    if (!Backdrop->Open(Directory, LineupError)) return false;
+    if (!Backdrop->DrawUIScene(0x2100000b, this, Stage, &Scene))
+    {
+        LineupError = TEXT("Could not load avatar selection scene 2100000b.");
         return false;
+    }
     RefreshSceneEffects(Directory);
     Lighting = Scene.Lighting;
     for (const auto &A : Catalog.Avatars)
     {
         const auto* Draft = Drafts.Find(A.Race | A.Sex);
-        if (!Draft || !A.Heights.IsValidIndex(Draft->Height) || !A.Builds.IsValidIndex(Draft->Build)) return false;
+        if (!Draft || !A.Heights.IsValidIndex(Draft->Height) || !A.Builds.IsValidIndex(Draft->Build))
+        {
+            LineupError = FString::Printf(TEXT("No valid appearance for avatar %08x."), A.Race | A.Sex);
+            return false;
+        }
         const auto *At = Scene.Locations.Find(A.HoldingLocation);
         if (!At)
+        {
+            LineupError = FString::Printf(TEXT("Avatar scene is missing holding location %08x."), A.HoldingLocation);
             return false;
+        }
         auto *Root = NewObject<USceneComponent>(this);
         AddInstanceComponent(Root);
         Root->SetupAttachment(Stage);
@@ -328,9 +343,12 @@ bool AAC2Portrait::ShowLineup(const FString &Directory, const FAC2CharacterCatal
         Root->RegisterComponent();
         auto Library = MakeUnique<FAC2AssetLibrary>();
         Library->SetPreviewLighting(Lighting, GetActorTransform());
-        if (!Library->Open(Directory, Error) ||
-            !Library->DrawModel(A.Physics, this, Root, A.Resolve(Draft->Appearance)))
+        if (!Library->Open(Directory, LineupError)) return false;
+        if (!Library->DrawModel(A.Physics, this, Root, A.Resolve(Draft->Appearance)))
+        {
+            LineupError = FString::Printf(TEXT("Could not draw avatar model %08x."), A.Physics);
             return false;
+        }
         Library->SetAnimationState(AC2Motion::Ground,AC2Motion::AvatarInactive); // Native avatar MouseOffObject state.
         const FBox Box = Library->ModelBounds().TransformBy(Root->GetRelativeTransform());
         LineupBounds.Add(Box);

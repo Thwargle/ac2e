@@ -233,13 +233,13 @@ bool SAC2GameUI::SmokeMouseControls(int32 Step,const FString& Id,FString& Error)
         break;
     case 2:
         ClosePanels();
-        if(!SmokeWorldTarget(Id,Error,EKeys::LeftMouseButton,true))return false;
-        if(ShowStats)return Fail(TEXT("Double click unexpectedly opened examination"));
+        if(!SmokeWorldTarget(Id,Error))return false;
+        if(ShowStats)return Fail(TEXT("Selection unexpectedly opened examination"));
         Pointer=App.GetCursorPos();
         break;
     case 3:
     {
-        if(Mode->InCombat())return Fail(TEXT("Double-click use unexpectedly started an attack"));
+        if(Mode->InCombat())return Fail(TEXT("Single selection unexpectedly started an attack"));
         const float Distance=Pawn->Boom->TargetArmLength;
         OnMouseWheel(GetCachedGeometry(),FPointerEvent(0,Pointer,Pointer,{},FKey(),1,FModifierKeysState()));
         if(Pawn->Boom->TargetArmLength!=Distance-50)return Fail(TEXT("World wheel did not zoom camera"));

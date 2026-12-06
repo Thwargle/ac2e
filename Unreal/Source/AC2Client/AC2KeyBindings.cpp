@@ -53,7 +53,11 @@ void FAC2KeyBindings::Initialize(TConstArrayView<FAC2ShortcutKey> Native)
     Add(TEXT("Cursor"), TEXT("Restore pointer"), EKeys::MiddleMouseButton);
     Add(TEXT("Target"), TEXT("Select target"), EKeys::T);
     Add(TEXT("Use"), TEXT("Use target"), EKeys::E);
-    Add(TEXT("Combat"), TEXT("Toggle combat stance"), EKeys::Z);
+    // Keep this command alongside Peace even if an optional DAT keymap cannot be loaded.
+    const auto* Combat = Native.FindByPredicate([](const auto& Key){return Key.Action == 0x41000013;});
+    const FInputChord Toggle = Combat ? Combat->Chord : FInputChord(EKeys::Tilde);
+    Rows.Add({TEXT("Shortcut41000013"), TEXT("Engage / disengage combat"), Toggle, Toggle, NAME_None, 0, 0x41000013});
+    Add(TEXT("Combat"), TEXT("Disengage combat"), EKeys::Z);
     Add(TEXT("Recall"), TEXT("Lifestone recall"), EKeys::Home);
     Add(TEXT("Map"), TEXT("Map"), EKeys::M);
     Add(TEXT("Inventory"), TEXT("Inventory"), EKeys::I);
@@ -63,8 +67,18 @@ void FAC2KeyBindings::Initialize(TConstArrayView<FAC2ShortcutKey> Native)
     Add(TEXT("SelectCharacter"), TEXT("Character selection"), EKeys::F4);
     for (const FAC2ShortcutKey& Key : Native)
     {
+        if (Key.Action == 0x41000013) continue;
         const FName Id(*FString::Printf(TEXT("Shortcut%08x"), Key.Action));
-        Rows.Add({Id, ShortcutLabel(Key.Action), Key.Chord, Key.Chord, NAME_None, 0, Key.Action});
+        int32 Slot=INDEX_NONE;
+        if(Key.Action>=0x4100002b && Key.Action<=0x41000034)Slot=int32(Key.Action-0x4100002b);
+        if(Key.Action>=0x4100005f && Key.Action<=0x41000068)Slot=10+int32(Key.Action-0x4100005f);
+        Rows.Add({Id, ShortcutLabel(Key.Action), Key.Chord, Key.Chord, NAME_None, 0, Key.Action, false, Slot});
+    }
+    for(int32 Slot=20;Slot<50;++Slot){
+        const int32 Row=Slot/10+1, Column=Slot%10+1;
+        const FName Id(*FString::Printf(TEXT("ShortcutRow%dSlot%d"),Row,Column));
+        const FString Label=FString::Printf(TEXT("Row %d, slot %d"),Row,Column);
+        Rows.Add({Id,Label,{},{},NAME_None,0,0,false,Slot});
     }
 }
 
@@ -115,10 +129,25 @@ void FAC2KeyBindings::Load(const FString& Ini)
         const FInputChord Chord(FKey(FName(*Key)), Flags & 1, Flags & 2, Flags & 4, Flags & 8);
         if (Chord.Key.IsValid() && Valid(Row, Chord)) Row.Chord = Chord;
     }
+
+    // Older layouts listed Peace near Use and buried Toggle among the shortcuts.
+    // Recover the displaced grave key once, while respecting other custom chords.
+    bool Updated = false;
+    GConfig->GetBool(Section, TEXT("SeparateCombatBindings"), Updated, Ini);
+    auto* Peace = Rows.FindByPredicate([](const auto& R){return R.Id == TEXT("Combat");});
+    auto* Toggle = Rows.FindByPredicate([](const auto& R){return R.Shortcut == 0x41000013;});
+    if (!Updated && Peace && Toggle && Peace->Chord == FInputChord(EKeys::Tilde) &&
+        (!Toggle->Chord.Key.IsValid() || Toggle->Chord == Peace->Chord))
+    {
+        Toggle->Chord = Peace->Chord;
+        const bool Occupied = Rows.ContainsByPredicate([&](const auto& R){return &R != Peace && R.Chord == Peace->Default;});
+        Peace->Chord = Occupied ? FInputChord() : Peace->Default;
+    }
 }
 
 void FAC2KeyBindings::Save(const FString& Ini) const
 {
+    GConfig->SetBool(Section, TEXT("SeparateCombatBindings"), true, Ini);
     for (const auto& Row : Rows)
     {
         const FString Id = Row.Id.ToString();

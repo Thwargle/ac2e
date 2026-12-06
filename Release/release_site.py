@@ -1,4 +1,4 @@
-"""Generate the public page and updater feed from the finished installer."""
+"""Generate the public page and updater feed from finished release artifacts."""
 import hashlib
 import json
 import re
@@ -21,6 +21,18 @@ def generate(output, version):
     site.mkdir(exist_ok=True)
     template = Path(__file__).parent / 'site'
     text = (template/'index.html').read_text(encoding='utf-8')
+    linux_name = f'AC2-Unreal-Linux-x86_64-{version}.tar.gz'
+    linux = output / linux_name
+    if linux.exists():
+        with linux.open('rb') as stream:
+            linux_hash = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if linux.with_suffix('.gz.sha256').read_text().strip() != f'{linux_hash}  {linux_name}':
+            raise ValueError('Linux checksum disagrees with archive')
+        feed['linux'] = dict(archive=release+linux_name, bytes=linux.stat().st_size, sha256=linux_hash)
+        text = text.replace('@LINUX_URL@', release+linux_name).replace('@LINUX_SIZE@', f'{linux.stat().st_size/1048576:.1f} MiB')
+        text = text.replace('<!--linux-->', '').replace('<!--/linux-->', '')
+    else:
+        text = re.sub(r'<!--linux-->.*?<!--/linux-->', '', text, flags=re.S)
     for key, value in dict(INSTALLER=feed['installer'], VERSION=version, SIZE=f'{size/1048576:.1f} MiB', HASH=digest, NOTES=notes, CHECKSUM=release+'SHA256SUMS.txt').items():
         text = text.replace('@'+key+'@',value)
     (site/'index.html').write_text(text,encoding='utf-8')

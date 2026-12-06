@@ -73,7 +73,6 @@ def main():
             ma,mb=len(a.events),len(b.events);a.send('use',item=CHEST,target='0')
             opened=until(a,ma,'container_state',lambda e:e['id']==CHEST and e['open'])
             assert opened['items']==[],opened
-            until(a,ma,'chat',lambda e:'no configured contents' in str(e))
             until(a,ma,'mode',lambda e:e['id']==CHEST and e['mode']==0x41000002)
             until(b,mb,'mode',lambda e:e['id']==CHEST and e['mode']==0x41000002)
             mb=len(b.events);b.send('use',item=CHEST,target='0')

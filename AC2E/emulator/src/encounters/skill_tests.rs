@@ -81,7 +81,7 @@ fn bolt() -> Strike {
 }
 
 #[test]
-fn shelter_kills_grant_only_needed_quest_items_and_otherwise_use_corpse_loot() {
+fn shelter_kills_leave_quest_items_on_the_corpse() {
     use crate::{quests::Command as Q, shelter};
     for (entity, phase, expected) in [
         (shelter::DIGGER, 0, None),
@@ -102,10 +102,10 @@ fn shelter_kills_grant_only_needed_quest_items_and_otherwise_use_corpse_loot() {
         actor.health = 1;
         runtime.strike(1, target, 0, &scene, &store, bolt()).unwrap();
         let events = runtime.tick(0, &mut scene, &mut store, [1].into_iter(), None).unwrap();
-        let granted = store.characters[&1].inventory.items().map(|item| item.definition).collect::<Vec<_>>();
-        assert_eq!(granted, expected.into_iter().collect::<Vec<_>>(), "entity {entity:08x}, phase {phase}");
-        assert_eq!(events.iter().filter(|e| matches!(e, Event::Loot { .. })).count(), usize::from(expected.is_none()));
-        assert_eq!(events.iter().filter(|e| matches!(e, Event::Item { .. })).count(), usize::from(expected.is_some()));
+        let saved=&store.characters[&1];
+        assert_eq!(shelter::drop(&saved.quests,&saved.inventory,entity),expected);
+        assert!(saved.inventory.items().next().is_none());
+        assert_eq!(events.iter().filter(|e|matches!(e,Event::Loot{actor,..} if *actor==target)).count(),1);
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
     }
@@ -836,7 +836,9 @@ fn fellowship_xp_is_local_opt_in_and_replays_with_the_kill() {
             assert_eq!(store.characters[&id].progression.xp, 0);
         }
         assert_eq!(events.iter().filter(|event| matches!(event, Event::Owner { player: 2, .. })).count(), usize::from(shared));
-        assert_eq!(store.characters[&1].inventory.items().any(|item| item.definition == crate::shelter::TOOL), quest_drop);
+        let killer=&store.characters[&1];
+        assert!(killer.inventory.items().all(|item|item.definition!=crate::shelter::TOOL));
+        assert_eq!(crate::shelter::drop(&killer.quests,&killer.inventory,crate::shelter::DIGGER).is_some(),quest_drop);
         let expected = store.characters.clone();
         drop(store);
         let replayed = Store::open(&path).unwrap();

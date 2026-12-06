@@ -78,7 +78,7 @@ def recover(directory):
                 props = properties(did)
                 items[did] = dict(id=did, visual=visual, name=localized_name(local,dict(zip(('key','table'),props['Name']))) if isinstance(props.get('Name'),list) else '',
                                   damage=props.get('Weapon_Damage',0), armor=props.get('Item_ArmorLevel',0),
-                                  stack=min(65535,props.get('Item_MaxStackSize',1)),
+                                  stack=props.get('Item_MaxStackSize',1),
                                   dye=struct.unpack('<f',struct.pack('<I',props['Craft_DyePlant_Mod']))[0] if 'Craft_DyePlant_Mod' in props else None)
             return did
         for did in sorted(set(ids) | {0x6f001f17, 0x6f001f18,0x6f005249,0x6f001f0e,0x6f001fe4}):
@@ -106,7 +106,7 @@ def recover(directory):
                     if not choices or any(d >> 24 != 0x47 for d in choices): raise ValueError('abstract ingredient predicate')
                     for d in choices: item(d)
                     quantities = values(g,fields[18],fields[12])
-                    if max(quantities) > 65535: raise ValueError('ingredient exceeds inventory stack limit')
+                    if max(quantities) > 0x7fffffff: raise ValueError('ingredient exceeds inventory stack limit')
                     ingredient_name = text(g,fields[1])
                     if did == 0x6f001f0e and not ingredient_name:
                         ingredient_name = items[choices[0]]['name']

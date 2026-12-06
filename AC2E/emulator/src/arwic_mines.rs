@@ -72,7 +72,7 @@ pub fn read_page(page: usize) -> Result<Vec<u8>, crate::world::WorldError> {
         ),
     )
 }
-pub fn item(definition: u32, id: u64, slot: u16, quantity: u16) -> io::Result<Item> {
+pub fn item(definition: u32, id: u64, slot: u16, quantity: u32) -> io::Result<Item> {
     let d = content()
         .items
         .iter()
@@ -83,7 +83,7 @@ pub fn item(definition: u32, id: u64, slot: u16, quantity: u16) -> io::Result<It
         definition,
         visual: d.visual,
         quantity,
-        stack_limit: if definition == IRON { u16::MAX } else { 1 },
+        stack_limit: if definition == IRON { crate::professions::stack_limit(IRON).expect("catalog material") } else { 1 },
         equipment_mask: if definition == SWORD || definition == HAMMER {
             0x40
         } else {
@@ -186,6 +186,13 @@ pub fn plan(
     first: u64,
     time: u64,
 ) -> io::Result<Plan> {
+    plan_with_iron_limit(book,bag,action,first,time,crate::professions::stack_limit(IRON).expect("catalog iron"))
+}
+/// Older m1 records can describe a full 16-bit stack followed by a separate
+/// ore grant. Preserve that ownership decision when replaying the journal.
+pub(crate) fn plan_with_iron_limit(
+    book:&Book, bag:&Inventory, action:Action, first:u64, time:u64, iron_limit:u32,
+) -> io::Result<Plan> {
     if time == 0 || time < book.arwic.started || time < book.arwic.completed || !bag.dense_bags() {
         return Err(bad("Invalid lesson state or clock"));
     }
@@ -241,7 +248,7 @@ pub fn plan(
                         .find(|i| {
                             i.definition == IRON
                                 && i.roll.is_none()
-                                && i.quantity <= u16::MAX - 20
+                                && i.quantity <= iron_limit.saturating_sub(20)
                                 && matches!(i.location, Location::Bag(_))
                         })
                         .cloned();

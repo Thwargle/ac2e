@@ -20,6 +20,8 @@ struct FAC2NativeNode
     float ImageBorderX=0;
     float ImageBorderY=0;
     bool ResizableFrame=false;
+    bool DockedSeparator=false;
+    bool HidePrintedShortcutDigit=false;
     bool FitHeader=false;
     uint32 PressState=0;
     TArray<uint32> PressSounds;
@@ -45,6 +47,7 @@ class FAC2NativeUI
     TMap<uint32, float> Positions;
     // User window positions are applied before descendants and hit regions are resolved.
     TMap<uint32, FIntPoint> RootOffsets;
+    FIntPoint VitalsPlacementSize = FIntPoint(314,52);
     TMap<uint32, FIntPoint> DisplayedRootOffsets;
     TMap<uint32, FIntPoint> RootSizes;
     // Row-based roots use their DAT row_height/border_size and retain the bottom edge.

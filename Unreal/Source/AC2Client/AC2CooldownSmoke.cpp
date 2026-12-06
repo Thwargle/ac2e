@@ -57,7 +57,9 @@ bool SAC2GameUI::SmokeCooldownInput(int32 Step,FString& Error)
     auto Height=[&](int32 Slot){const auto R=Buttons.FindRef(FName(*FString::Printf(TEXT("ShortcutSlot%d"),Slot)));
         for(const auto& N:Native.Nodes)if(N.Id==FAC2UILayout::Token(TEXT("bottom_fill")) &&
             N.Clip.Min.X>=R.Left && N.Clip.Max.X<=R.Right && N.Clip.Min.Y>=R.Top && N.Clip.Max.Y<=R.Bottom)
-            return N.Clip.Height();return 0;};
+            return N.Clip.Height();
+        return 0;
+    };
     Rebuild();
     if(Step==2){
         if(!Net->Combat)return Fail(TEXT("Accepted support cast did not enter its native combat stance"));

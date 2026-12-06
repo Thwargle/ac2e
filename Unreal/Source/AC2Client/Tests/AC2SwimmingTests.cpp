@@ -167,7 +167,7 @@ bool FAC2SwimmingRenderTest::RunTest(const FString&)
             TestTrue(TEXT("Attachments remain joined while swimming"),Player->AuditAttachments(Mode->Notice)&&Remote.Model->AuditAttachments(Mode->Notice));
             if(Stage==3)TestFalse(TEXT("Leaving water returns to land controller"),Player->IsSwimming());
             FAC2PreviewLighting Lighting;Lighting.Ambient=FLinearColor(.65f,.65f,.65f);
-            UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&){return false;});
+            UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&,uint32){return false;});
             FinishSwimShaders();World->SendAllEndOfFrameUpdates();return true;
         }));
         for(bool Local:{true,false}){

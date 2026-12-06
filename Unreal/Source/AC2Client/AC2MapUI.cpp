@@ -288,10 +288,10 @@ int32 FAC2MapUI::Paint(FSlateWindowElementList &Out, int32 Layer, const FGeometr
                 {
                     FSlateBrush Mark=*B;
                     Mark.SetUVRegion(FBox2D(Cells[I]/3.,(Cells[I]+FVector2D(1,1))/3.));
-                    const FVector2D Origin=Cells[I]*Step;
+                    const FVector2D CellOffset=Cells[I]*Step;
                     FSlateDrawElement::MakeRotatedBox(Out,++L,
-                        G.ToPaintGeometry(Step,FSlateLayoutTransform(FVector2D(N.Rect.Min)+RadarCenter-B->ImageSize*.5+Origin)),&Mark,
-                        ESlateDrawEffect::None,Heading+(I%2?UE_PI:0.f),B->ImageSize*.5-Origin,
+                        G.ToPaintGeometry(Step,FSlateLayoutTransform(FVector2D(N.Rect.Min)+RadarCenter-B->ImageSize*.5+CellOffset)),&Mark,
+                        ESlateDrawEffect::None,Heading+(I%2?UE_PI:0.f),B->ImageSize*.5-CellOffset,
                         FSlateDrawElement::RelativeToElement);
                 }
             }

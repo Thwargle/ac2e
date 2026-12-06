@@ -21,8 +21,16 @@ native tags, checked with an offline execution of Icefire's installed constructo
 Bulk loot/conversion read package identities from the active DAT's WLib instead
 of using stock class IDs on Icefire (`20ef`/`234b` versus `1b58`/`1b59`). Only the
 two reviewed layouts are accepted. The constructor oracle runs independently for
-both DAT sets; completion preserves taken/rejected item lists and leaves bag
-ordinals to authoritative contents updates. Unsupported schemas report an error.
+both DAT sets. Icefire sends Take All on `0x820e0068` and Transmute All on
+`0x820e0065`. Their completions arrive on `0x820e006c` and `0x820e006a`.
+Legions sends `0x820e0068` and `0x820e006c`, with completions on `0x820e006a`
+and `0x820e006d`. Same-pack rearrange requests preserve unsigned slot and
+quantity tags, including slot zero and one-unit stacks. AC2E dispatches the Legions request selectors. Completion
+preserves both item lists and the separate operation and per-item result codes. Authoritative
+contents updates supply bag ordinals. Unsupported schemas report an error.
+The optional `native_target_stop_and_corpse_commands_match_player_interface`
+test uses `AC2_BULK_DAT` to execute the selected DAT's three player methods
+and compare their outgoing messages with the bridge.
 Combat entry sends the current selection; server mode notices update the UI.
 Unknown incremental physics/visual updates are ignored until CreateObject, and
 old-instance health/visual notices cannot corrupt a respawned target.
@@ -30,13 +38,12 @@ old-instance health/visual notices cannot corrupt a respawned target.
 cases without connecting to any server. Live Icefire retesting remains pending.
 
 Inventory-to-world dragging resolves the object under the release position.
-On Icefire, dropping on a living NPC/player sends `give_item`; empty ground sends
-`drop_item`. Invalid or stale recipients cancel instead of falling back to a drop.
-Both use native `WM_Inventory::36` with `InvMoveDesc::3F`'s unsigned IDs and ordinal
-tags. Ground transfers have target IID/slot zero and move type 33; gifts have the
-recipient IID, target slot zero and move type 36, following
-`CInventorySystem::DirectiveMoveItem`. AC2E retains its existing landblock/-1 drop
-descriptor; giving on that profile reports unsupported rather than dropping.
+Both profiles send gifts to a living recipient and drops to the ground using
+`WM_Inventory::36`. A ground drop uses move type 33, target IID zero and target
+slot zero. A gift uses type 36, the recipient IID and target slot zero. The
+server places a ground item at the player's authoritative world position.
+Double-clicking a corpse item sends `Use` for the contained IID. The server
+reports its transfer to the backpack with a type-20 move receipt.
 Only unequipped items can be transferred, currently as whole stacks; the retail
 quantity picker remains unfinished. Successful outgoing transfer replies remove
 ownership once, while refused gifts and split-transfer replies preserve the original
@@ -150,7 +157,7 @@ the password. Failed connections retain the non-secret form settings for retry.
 For the connection instructions supplied by Icefire's administrators:
 
 ```powershell
-.\Launch-AC2.ps1 -Online -DirectLogin -Server icefire.portalspace.net -Port 8610 -Account TestingAC2 -DatDirectory 'D:\Games\Icefire'
+.\Launch-AC2.ps1 -Online -DirectLogin -Server icefire.shelterholds.net -Port 8610 -Account TestingAC2 -DatDirectory 'D:\Games\Icefire'
 ```
 
 Enter the password in the client, not the command line. Direct mode defaults to
@@ -166,8 +173,8 @@ separately from GUN-ticket auth `0x41000001`. `--rodat on` controls the original
 client's DAT access. This client's renderers read archives without modifying them;
 Icefire login updates are published as separate verified snapshots.
 Icefire's original client uses a separate GUN connection on UDP port `2310`.
-The bridge supports the Friends tab on AC2E through the game connection.
-Icefire friend-list synchronization requires its original GUN session protocol.
+The Friends panel reports the retail GUN service as unavailable on both profiles.
+AC2E keeps existing saved rosters on disk until native GUN login is available.
 
 Direct credentials travel in the legacy UDP logon with reversible string encoding,
 not HTTPS or password encryption. The bridge does not yet provide retail RSA
@@ -328,7 +335,8 @@ The auto-target preference is native game-options bit `0x20`; it never replaces
 an existing selection on incoming hits or starts an attack. No new UDP protocol was introduced.
 
 Removal/unselectability uses the native targeted `StopAttacking` request
-(`0x82040025`, one tagged 64-bit IID), exposed internally as `stop_target`.
+(`0x82040020` on Icefire, `0x82040025` on Legions and AC2E). All carry one
+tagged 64-bit IID and are exposed internally as `stop_target`.
 It stops that target's attack without leaving combat stance; a delayed stop for
 another target is ignored. The existing `stop_attack` IPC remains explicit peace
 mode. Changing selection continues an existing basic repeat chain, but does not
@@ -367,7 +375,7 @@ pacing. A missing reply cancels logout instead of reporting the preferences as
 saved. The full acceptance check is `python Network/test_shortcuts.py`; it uses
 a disposable world and stops its own server.
 
-WASD/Shift/Space move. Enter opens server chat (`/say`, `/me`, `/tell Name, message`, `/cg message` for General). T cycles nearby server objects; Z toggles combat/peace; 1 requests repeated attacks. The equipped weapon selects the native melee, missile or magic stance. 2 uses the racial starter magic skill and 3 uses the missile skill; equip a matching weapon first. `/cast <hex skill ID>` sends a learned active skill request; unsupported skills are rejected by the server. `/stop` ends combat. E or `/use` uses the selected world object, including mentors, portals and lifestone binding. Home or `/recall` requests native lifestone recall; a dead character requests resurrection. I opens the native inventory; double-click an item to use/equip it (unequip the current hand item before replacing it). C displays server stats. F4 or Escape → Leave World logs out to character selection. Escape on selection disconnects to sign-in. `/loot` sends the native loot-container request when supported by the connected server.
+WASD/Shift/Space move. Enter opens server chat (`/say`, `/me`, `/tell Name, message`, `/cg message` for General). T cycles nearby server objects. The grave accent key toggles combat stance. Z returns to peace. Escape stops combat after any active dialog is dismissed. A single click selects a creature. Double-clicking a living monster starts a basic attack with the equipped weapon, and double-clicking its corpse opens it for looting. The numbered keys activate their assigned shortcut. The equipped weapon selects the native melee, missile or magic stance. Equip a matching weapon to use the racial starter melee, magic or missile maneuvers. `/cast <hex skill ID>` sends a learned active skill request; unsupported skills are rejected by the server. `/stop` ends combat. E or `/use` uses the selected world object, including mentors, portals and lifestone binding. Home or `/recall` requests native lifestone recall; Icefire automatically receives a resurrection request when it reports the character’s death. The server chooses the destination. I opens the native inventory; double-click an item to use/equip it (unequip the current hand item before replacing it). C displays server stats. F4 or Escape → Leave World logs out to character selection. Escape on selection disconnects to sign-in. `/loot` sends the native loot-container request when supported by the connected server.
 
 The cursor starts visible. Hold RMB to look/steer, drag LMB to orbit, and hold both
 to run; release to restore the pointer. Click a visible creature to select it, then
@@ -462,7 +470,7 @@ qualifying variants at native ground positions. Production saves are never used.
 
 `Build-AC2Network.ps1 -Test` builds the bridge and AC2E and runs their Rust tests. Install Rust with rustup so `cargo` is on PATH; an optional local installation in `Tools/Rust` is also supported. Python defaults to the bundled runtime if present, otherwise `python`; use `-Python` for another installation. Build Unreal with `Launch-AC2.ps1 -Mode Build`.
 
-The bridge uses AC2_Rusted commit `bcf67b4b9ac3ee9eb429d68ba6766cfce47c5a25` in `References/AC2_Rusted`. `Cargo.lock` pins registry dependencies. Initialize it with `git submodule update --init --recursive`, or clone this repository with `--recurse-submodules`. Before a direct Cargo build on a fresh checkout, run `Build-AC2Network.ps1` to apply the reviewed [native login profile patch](Bridge/patches/native-login-profiles.patch) and [story scene codec patch](Bridge/patches/native-story-scenes.patch). The script recognizes previously applied patches and reports conflicting edits.
+The bridge uses AC2_Rusted commit `bcf67b4b9ac3ee9eb429d68ba6766cfce47c5a25` in `References/AC2_Rusted`. `Cargo.lock` pins registry dependencies. Initialize it with `git submodule update --init --recursive`, or clone this repository with `--recurse-submodules`. Before a direct Cargo build on a fresh checkout, run `Build-AC2Network.ps1` to apply the reviewed [native login profile patch](Bridge/patches/native-login-profiles.patch), [story scene codec patch](Bridge/patches/native-story-scenes.patch), and [container selector patch](Bridge/patches/native-container-selectors.patch). The script recognizes previously applied patches and reports conflicting edits.
 
 The patch adds `CNativeFactory`'s native `AppInfoHash` (`0x0f`) and `VisualDesc`
 (`0x71`) codecs for initial inventory profiles. Visual descriptors use the existing

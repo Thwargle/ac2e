@@ -119,10 +119,11 @@ FString StringTable(FAC2DatArchive &Local, uint32 Table, uint32 Key, int32 Depth
     }
     return {};
 }
-FString ReadItemStringInfo(FAC2AssetReader& R,FAC2DatArchive& Local,int32 Depth=0)
+FString ReadItemStringInfo(FAC2AssetReader& R,FAC2DatArchive& Local,int32 Depth=0,uint32* SourceTable=nullptr)
 {
     if(Depth>8){R.Good=false;return {};}
     const uint32 Key=R.Word(),Table=R.Word();
+    if(SourceTable)*SourceTable=Table;
     const int16 Count=int16(R.Short()),Literal=int16(R.Short());
     if(Count>256){R.Good=false;return {};}
     FString Text=Literal?ReadString(R,2):StringTable(Local,Table,Key);
@@ -158,11 +159,14 @@ void ReadItemDescriptor(FAC2DatArchive& Portal,FAC2DatArchive& Local,FAC2ItemDef
     if(R.Word()!=Did || !(Header&1))return;
     // CBaseQualities starts with gmWeenieDesc.
     const uint32 Mask=R.Word();if(Mask&1)R.Word();if(Mask&0x02000000)R.Word();if(Mask&2)R.Word();
-    const FString Name=(Mask&4)?ReadItemStringInfo(R,Local):FString();
+    uint32 NameTable=0;
+    const FString Name=(Mask&4)?ReadItemStringInfo(R,Local,0,&NameTable):FString();
     if(Mask&8)ReadItemStringInfo(R,Local);
     const uint32 Icon=(Mask&16)?R.Word():0;
     if(!R.Good)return;
     if(!Name.IsEmpty())Item.Name=Name;
+    // Teaching stones store their authored lesson alongside the localized noun.
+    if(Item.NativeClass==4946 && NameTable)Item.Description=StringTable(Local,NameTable,0x6c459364);
     if(Icon>>24==0x41)Item.Icon=Icon;
     // Template numbers are reused across releases. Apply the recovered pile/worn
     // pair only to the exact qualities and entity records used by the recovery tool.
@@ -196,6 +200,7 @@ void ReadItemDescriptor(FAC2DatArchive& Portal,FAC2DatArchive& Local,FAC2ItemDef
         if(Stats.Contains(Key))return;
         Stats.Add(Key,Value);
     }
+    if(const uint32* V=Stats.Find(0x14))Item.EntityType=*V;
     if(const uint32* V=Stats.Find(0xfa0))Item.Implement=*V;
     if(const uint32* V=Stats.Find(0x2d0);V && *V<=16)Item.UseTargets=*V;
     if(const uint32* V=Stats.Find(0x113))Item.Slots=*V;
@@ -203,14 +208,10 @@ void ReadItemDescriptor(FAC2DatArchive& Portal,FAC2DatArchive& Local,FAC2ItemDef
     if(const uint32* V=Stats.Find(0x262);V && *V<=MAX_int32){Item.Armor=*V;Item.HasArmor=true;}
 }
 // Entity overrides have typed properties. Unknown script defaults remain unknown instead of fabricated stats.
-void ReadItem(FAC2DatArchive &Portal, FAC2DatArchive &Local, const TMap<uint32, uint32> &Types,
-              FAC2ItemDefinition &Item)
+uint32 RootEntityTemplate(FAC2DatArchive& Portal,uint32 Base)
 {
-    FString Error;
-    TArray<uint8> Bytes;
-    // Closed/Open modes are shared by doors and containers. Resolve the native
-    // EntityDesc base chain so opening a chest never removes its collision.
-    uint32 Base=Item.Id;TSet<uint32> Seen;
+    FString Error;TArray<uint8> Bytes;
+    TSet<uint32> Seen;
     for(int32 Depth=0;Depth<32 && (Base>>24)==0x47;++Depth)
     {
         if(Seen.Contains(Base) || !Portal.Read(Base,Bytes,Error)){Base=0;break;}
@@ -219,7 +220,14 @@ void ReadItem(FAC2DatArchive &Portal, FAC2DatArchive &Local, const TMap<uint32, 
         if(Flags&1)Parent.Word();if(Flags&2)Parent.Word();if(Flags&4)Parent.Take(8);
         Base=(Flags&8)?Parent.Word():0;if(!Parent.Good){Base=0;break;}
     }
-    Item.NativeClass=(Base>>24)==0x47?0:Base;
+    return (Base>>24)==0x47?0:Base;
+}
+void ReadItem(FAC2DatArchive &Portal, FAC2DatArchive &Local, const TMap<uint32, uint32> &Types,
+              FAC2ItemDefinition &Item)
+{
+    FString Error;
+    TArray<uint8> Bytes;
+    Item.NativeClass=RootEntityTemplate(Portal,Item.Id);
     const bool HasEntity=Portal.Read(Item.Id, Bytes, Error);
     ReadItemDescriptor(Portal,Local,Item,HasEntity?TConstArrayView<uint8>(Bytes):TConstArrayView<uint8>());
     if (!HasEntity)
@@ -588,11 +596,14 @@ bool FAC2CharacterCatalog::Open(const FString &Directory, FString &Error)
         }
     }
     for (auto &A : Avatars)
+    {
+        A.BodyVisual=RootEntityTemplate(Portal,A.Physics);
         for (const auto &Label : A.LabelIds)
             A.Labels.Add(Label.Key, StringTable(Local,
                                                 uint32(Label.Value.X) == 0x41000003 ? ChargenStrings
                                                                                     : uint32(Label.Value.X),
                                                 uint32(Label.Value.Y)));
+    }
     // EnumMapper HoldingLocation (base chain): gmAvatarSelectionUI::InitEntities.
     uint32 Mapper = 0x2300001a;
     for (int32 Depth = 0; Mapper && Depth < 8; ++Depth)
@@ -677,6 +688,11 @@ FString FAC2CharacterCatalog::RaceName(uint32 Race)
     case 16:
         return TEXT("Empyrean");
     default:
+        if(Race && !(Race & ~31u)){
+            TArray<FString> Names;
+            for(uint32 Bit=1;Bit<=16;Bit<<=1)if(Race&Bit)Names.Add(RaceName(Bit));
+            return FString::Join(Names,TEXT(", "));
+        }
         return TEXT("Unknown");
     }
 }
@@ -718,6 +734,16 @@ uint32 FAC2CharacterProfile::ClothingMask(const FAC2CharacterCatalog &Catalog) c
                 Mask |= D->Physique;
     return Mask;
 }
+FString FAC2ItemDefinition::EquipError(uint32 Slot, uint32 CharacterRace, int32 CharacterLevel) const
+{
+    if (!Slot || (Slot & (Slot - 1)) || !((Slots ? Slots : Preferred) & Slot))
+        return TEXT("This item cannot be equipped in that slot.");
+    if (Race && CharacterRace && !(Race & CharacterRace))
+        return TEXT("Your race cannot equip this item.");
+    if (CharacterLevel > 0 && CharacterLevel < MinLevel)
+        return FString::Printf(TEXT("You must be level %d to equip this item."), MinLevel);
+    return {};
+}
 bool FAC2CharacterProfile::Equip(int32 Index, const FAC2CharacterCatalog &Catalog, FString &Error)
 {
     if (!Items.IsValidIndex(Index))
@@ -743,12 +769,8 @@ bool FAC2CharacterProfile::Equip(int32 Index, const FAC2CharacterCatalog &Catalo
     else
     {
         const auto *D = Catalog.Items.Find(Proposed[Index].Definition);
-        if (!D || !D->Preferred || !(D->Slots & D->Preferred) || (D->Race && !(D->Race & Race)) ||
-            Level < D->MinLevel)
-        {
-            Error = TEXT("This character cannot equip that item.");
-            return false;
-        }
+        Error = D ? D->EquipError(D->Preferred, Race, Level) : FString(TEXT("Unknown item."));
+        if (!Error.IsEmpty()) return false;
         Proposed[Index].Equipped = D->Preferred;
         Proposed[Index].Cell = INDEX_NONE;
         for (int32 I = 0; I < Proposed.Num(); ++I)
@@ -791,6 +813,11 @@ int32 FAC2CharacterProfile::Damage(const FAC2CharacterCatalog &Catalog) const
                     return D->Damage;
     return 25; // Existing sandbox strike until the item's server script defaults are available.
 }
+FAC2CharacterProfile *FAC2CharacterStore::Active()
+{
+    return Characters.FindByPredicate([&](const auto &C) { return C.Id == ActiveId; });
+}
+#if WITH_DEV_AUTOMATION_TESTS
 bool FAC2CharacterStore::ValidateName(FString &Name, FString &Error)
 {
     Name.TrimStartAndEndInline();
@@ -812,10 +839,6 @@ bool FAC2CharacterStore::ValidateName(FString &Name, FString &Error)
         Separator = !Letter;
     }
     return true;
-}
-FAC2CharacterProfile *FAC2CharacterStore::Active()
-{
-    return Characters.FindByPredicate([&](const auto &C) { return C.Id == ActiveId; });
 }
 bool FAC2CharacterStore::Create(FString Name, uint32 Race, uint32 Sex, float Height, float Build,
                                 const FAC2CharacterCatalog &Catalog, FString &Error,
@@ -963,7 +986,7 @@ bool FAC2CharacterStore::Load(const FString &Path, const FAC2CharacterCatalog &C
     TSharedPtr<FJsonObject> Root;
     FAC2CharacterStore Loaded;
     auto Fail = [&]() {
-        Error = TEXT("Character save could not be read. The original file has been preserved.");
+        Error = TEXT("Your offline character save could not be read. The original file has been preserved. You can still play on a server.");
         return false;
     };
     if (IFileManager::Get().FileSize(*Path) > 1024 * 1024 || !FFileHelper::LoadFileToString(Json, *Path) ||
@@ -1035,3 +1058,4 @@ bool FAC2CharacterStore::Load(const FString &Path, const FAC2CharacterCatalog &C
     *this = MoveTemp(Loaded);
     return true;
 }
+#endif

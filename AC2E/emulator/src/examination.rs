@@ -13,7 +13,7 @@ pub const MAX_LINES: usize = 48;
 /// Runtime inventory state, not inferred ownership or a visual's default stack.
 pub fn item_lines(item:&crate::inventory::Item,location:&str)->Vec<String> {
     let mut lines=vec![location.to_owned(),format!("Quantity: {} / {}",item.quantity,item.stack_limit)];
-    if let Some((_,value))=crate::merchants::sale_value(item){lines.insert(0,format!("Value: {} coins",value*u32::from(item.quantity)));}
+    if let Some((_,value))=crate::merchants::sale_value(item){lines.insert(0,format!("Value: {} coins",u64::from(value)*u64::from(item.quantity)));}
     let slots=[(1,"Head"),(2,"Torso"),(4,"Back"),(8,"Legs"),(16,"Feet"),(32,"Hands"),(0x40,"Main hand"),(0x80,"Off hand"),(0x100,"Ring I"),(0x200,"Ring II"),(0x400,"Neck")];
     let mask=crate::apparel::recovered_slot(item.definition,item.visual).unwrap_or(item.equipment_mask);
     let names:Vec<_>=slots.iter().filter(|(slot,_)|mask&slot!=0).map(|(_,name)|*name).collect();

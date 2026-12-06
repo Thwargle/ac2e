@@ -237,7 +237,27 @@ bool FAC2NativeUI::Add(const FAC2UILayout &L, int32 Index, int32 Parent, FIntPoi
     auto Placement=Ref;
     const bool SkillsWindow=N.Window==T(TEXT("SkillField"));
     const bool QuestWindow=N.Window==T(TEXT("QuestField"));
-    const bool BottomTrim=(SkillsWindow && Ref.Id==0xb6645e9bu) || (QuestWindow && Ref.Id==0xb21c3f68u);
+    const bool OptionsWindow=N.Window==T(TEXT("OptionField"));
+    // In the docked UI these two bitmaps join adjacent windows. The lower
+    // 15 pixels belong to the next window. Detached windows use the upper rail.
+    uint32 FrameImage=0;
+    if(Parent!=INDEX_NONE && Nodes[Parent].Id==N.Window && WindowMinimums.Contains(N.Window))
+        if(const auto* S=State(Ref,T(TEXT("stateless"))))
+            for(int32 Art:S->Media)if(L.Art.IsValidIndex(Art) && L.Art[Art].Kind==3){FrameImage=L.Art[Art].Image;break;}
+    N.DockedSeparator=FrameImage==0x410002cdu || FrameImage==0x410011fcu;
+    const bool BodyAboveSeparator=FrameImage==0x41000970u || FrameImage==0x410011fbu || FrameImage==0x41007119u;
+    if(OptionsWindow && Ref.Id==0xf30bc740u){Placement.Anchors[2]=1;Placement.Anchors[3]=1;}
+    if(OptionsWindow && Parent!=INDEX_NONE &&
+        (Nodes[Parent].Id==T(TEXT("CommandPage")) || Nodes[Parent].Attr(TEXT("referent"))==0xb71c3d14u)){
+        // Command buttons and the three actions below the list keep their native size.
+        Placement.Anchors[2]=2;Placement.Anchors[3]=2;
+    }
+    // Each segmented Icefire rail consists of a fixed left and right cap
+    // and a tiled center. Only the center absorbs the width delta.
+    if(Parent!=INDEX_NONE && N.Attr(TEXT("border_bottom"))){
+        if(FrameImage==0x4100a4cfu)Placement.Anchors[2]=2;
+        if(FrameImage==0x4100a4d0u)Placement.Anchors[0]=2;
+    }
     if(QuestWindow && (Ref.Id==0x85413ff5u || Ref.Id==0x87e7c1f5u ||
         Ref.Id==0x6a170865u || Ref.Id==0x6bc945a5u || Ref.Id==0x5f75e612u)){
         Placement.Anchors[2]=1;
@@ -250,7 +270,7 @@ bool FAC2NativeUI::Add(const FAC2UILayout &L, int32 Index, int32 Parent, FIntPoi
         Placement.Anchors[2]=1;
         Placement.Anchors[3]=1;
     }
-    if((SkillsWindow || QuestWindow) && N.Attr(TEXT("referent"))==0xe104e194u)
+    if(N.Kind==T(TEXT("text")) && WindowMinimums.Contains(N.Window) && N.Attr(TEXT("referent"))==0xe104e194u)
         Placement.Anchors[3]=2; // Header text stays in its authored caption band.
     if(N.Window==T(TEXT("InventoryField"))){
         // The old fixed inventory used stretch anchors even for the portrait
@@ -267,9 +287,11 @@ bool FAC2NativeUI::Add(const FAC2UILayout &L, int32 Index, int32 Parent, FIntPoi
         Placement.Anchors[0]=2;Placement.Anchors[2]=1;Placement.Anchors[3]=2;
     }
     N.Rect = Override ? *Override : Place(Placement, Original(Ref, N.State), OldParent, ParentBox.Size());
-    if(BottomTrim && Parent!=INDEX_NONE){
-        const int32 Height=Original(Ref,N.State).Height()+1;
-        N.Rect=FIntRect(0,ParentBox.Height()-Height,ParentBox.Width(),ParentBox.Height());
+    if(Ref.Id==T(TEXT("NumberDisplay")) && Parent!=INDEX_NONE && Nodes[Parent].Id==T(TEXT("ShortcutTemplate")))
+        N.Rect.Min.X=0;
+    if(BodyAboveSeparator){N.Rect.Max=FIntPoint(ParentBox.Width(),ParentBox.Height()-16);}
+    if(N.DockedSeparator){
+        N.Rect=FIntRect(0,ParentBox.Height()-16,ParentBox.Width(),ParentBox.Height());
         N.Attributes.Add(T(TEXT("max_width")),32768);
     }
     // These panels were capped to the fixed side bar in retail's XML. Once
@@ -309,23 +331,36 @@ bool FAC2NativeUI::Add(const FAC2UILayout &L, int32 Index, int32 Parent, FIntPoi
         if(Parent==INDEX_NONE && WindowMinimums.Contains(Ref.Id))W=FMath::Min(W,FMath::Max(1,Display[Axis]));
         N.Rect.Max[Axis] = N.Rect.Min[Axis] + W;
     }
+    const FIntPoint PlacementSize=Ref.Id==T(TEXT("StatusbarField")) ? VitalsPlacementSize : N.Rect.Size();
     if (!Override)
     {
         if (Parent != INDEX_NONE)
             N.Rect += ParentBox.Min;
         else if(!WindowMinimums.Contains(Ref.Id))
         {
-            FIntPoint Origin(FMath::Clamp(N.Rect.Min.X, 0, FMath::Max(0, Display.X - N.Rect.Width())),
-                             FMath::Clamp(N.Rect.Min.Y, 0, FMath::Max(0, Display.Y - N.Rect.Height())));
+            FIntPoint Origin(FMath::Clamp(N.Rect.Min.X, 0, FMath::Max(0, Display.X - PlacementSize.X)),
+                             FMath::Clamp(N.Rect.Min.Y, 0, FMath::Max(0, Display.Y - PlacementSize.Y)));
             N.Rect += Origin - N.Rect.Min;
+        }
+    }
+    // The DAT chat position overlaps combat controls on short viewports.
+    // Keep the initial layout usable and start a later drag at the displayed position.
+    if (Parent == INDEX_NONE && Ref.Id == T(TEXT("ChatWindow1")) && !RootOffsets.Contains(Ref.Id))
+    {
+        const FIntRect Toolbar = Bounds(TEXT("ToolbarField"));
+        if (Toolbar.Height() > 0 && Toolbar.Min.Y >= PlacementSize.Y && Toolbar.Intersect(N.Rect))
+        {
+            const FIntPoint Shift(0, Toolbar.Min.Y - N.Rect.Max.Y);
+            N.Rect += Shift;
+            DisplayedRootOffsets.Add(Ref.Id, Shift);
         }
     }
     if (Parent==INDEX_NONE && (RootOffsets.Contains(Ref.Id) || WindowMinimums.Contains(Ref.Id)))
         {
             const FIntPoint Offset=RootOffsets.FindRef(Ref.Id);
             N.Rect+=Offset;
-            const FIntPoint Origin(FMath::Clamp(N.Rect.Min.X,0,FMath::Max(0,Display.X-N.Rect.Width())),
-                                  FMath::Clamp(N.Rect.Min.Y,0,FMath::Max(0,Display.Y-N.Rect.Height())));
+            const FIntPoint Origin(FMath::Clamp(N.Rect.Min.X,0,FMath::Max(0,Display.X-PlacementSize.X)),
+                                  FMath::Clamp(N.Rect.Min.Y,0,FMath::Max(0,Display.Y-PlacementSize.Y)));
             // Login can lay out at a provisional viewport before the actual window exists.
             // Start a drag at the visible position without modifying the user's preference.
             DisplayedRootOffsets.Add(Ref.Id,Offset+Origin-N.Rect.Min);
@@ -741,7 +776,7 @@ int32 FAC2NativeUI::Paint(FSlateWindowElementList &Out, int32 Layer, const FGeom
                     Frame.DrawAs=ESlateBrushDrawType::Box;
                     Frame.Margin=FMargin(BorderX/B->ImageSize.X,BorderY/B->ImageSize.Y,BorderX/B->ImageSize.X,BorderY/B->ImageSize.Y);
                     FSlateDrawElement::MakeBox(Out,++Layer,
-                        G.ToPaintGeometry(FVector2D(N.Rect.Size()),FSlateLayoutTransform(Origin)),
+                        G.ToPaintGeometry(FVector2D(N.Rect.Width(),N.DockedSeparator ? B->ImageSize.Y : N.Rect.Height()),FSlateLayoutTransform(Origin)),
                         &Frame,ESlateDrawEffect::None,FLinearColor(1,1,1,N.Float(TEXT("alpha_value"),1)));
                 }
                 else if (Step.X > 0 && Step.Y > 0)

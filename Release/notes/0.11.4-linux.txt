@@ -1,0 +1,9 @@
+AC2:Unreal 0.11.4 for Linux x86_64
+
+Icefire now defaults to icefire.shelterholds.net on port 8610. Existing profiles for the previous public address move to the new host and retain their DAT cache, selected character and shortcuts. Sign in again if the password field is empty.
+
+The grave accent key (backtick) engages or disengages combat. Change it under Options > Core > Key Bindings > Engage / disengage combat. Disengage combat remains a separate binding.
+
+Corpse slots keep the identity of the item displayed when the player double-clicks. Repeated clicks on a pending pickup are ignored, and the client waits for Icefire to identify a lootable corpse during the death animation. Giving a stack of Imbued Digging Tools to the Shelter Scout offers one tool. Icefire controls quest advancement.
+
+Dragging an expanded Quest window updates its position once per frame. Its final position is saved when the mouse button is released.

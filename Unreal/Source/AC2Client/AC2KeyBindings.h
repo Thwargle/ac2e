@@ -10,6 +10,7 @@ struct FAC2KeyBinding
     float Direction = 0;
     uint32 Shortcut = 0;
     bool Hold = false;
+    int32 Slot = INDEX_NONE; // Relative to the first visible hotbar row.
 };
 
 struct FAC2KeyBindings

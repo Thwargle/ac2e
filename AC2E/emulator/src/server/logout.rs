@@ -145,7 +145,6 @@ impl Peer {
         // Validate and retain the whole reply before changing the session. A
         // full fragment window is normal backpressure, not a failed logout.
         self.session.leave_world(character).map_err(other)?;
-        self.friends = Default::default();
         self.logout_pending = Some(Pending { character, selection, exit_sent: false });
         self.clear_scene_outbox();
         self.motion = None;

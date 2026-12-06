@@ -671,11 +671,6 @@ pub enum Event {
         health_change: i32,
         skill: Option<u32>,
     },
-    Item {
-        player: u64,
-        item: crate::inventory::Item,
-        instance: u16,
-    },
     Quest {
         player: u64,
         previous: crate::quests::Book,
@@ -1700,45 +1695,10 @@ impl Encounters {
             let account = character.account.clone();
             let previous = character.progression.clone();
             let previous_quests = character.quests.clone();
-            let quest_drop=crate::shelter::drop(&character.quests,&character.inventory,actor.entity);
-            let loot = if killed && quest_drop.is_some() {
-                character
-                    .inventory
-                    .free_slot()
-                    .filter(|_| character.inventory.dense_bags())
-                    .and_then(|slot| {
-                        store
-                            .next_item_id()
-                            .ok()
-                            .and_then(|id| quest_drop.and_then(|definition| crate::shelter::item(definition, id, slot)))
-                    })
-                    .and_then(|item| {
-                        scene
-                            .admit_inventory_grant(player, item.id)
-                            .ok()
-                            .map(|instance| (item, instance))
-                    })
-            } else {
-                None
-            };
             let shared_previous: Vec<_> = shares.iter()
                 .map(|&(id, xp)| (id, xp, store.characters[&id].progression.clone()))
                 .collect();
-            if let Some((item, instance)) = &loot {
-                store.encounter_transaction_with_shares(
-                    &account,
-                    player,
-                    actor.entity,
-                    &[crate::inventory::Command::Grant(item.clone())],
-                    &commands,
-                    &shares,
-                )?;
-                events.push(Event::Item {
-                    player,
-                    item: item.clone(),
-                    instance: *instance,
-                });
-            } else if killed {
+            if killed {
                 store.encounter_reward_with_shares(&account, player, actor.entity, &commands, &shares)?;
             } else if !commands.is_empty() {
                 store.progression_batch(&account, player, &commands)?;
@@ -1751,10 +1711,7 @@ impl Encounters {
                 });
                 events.push(Event::Note { player: id, text: format!("Fellowship kill: earned {xp} XP.") });
             }
-            if killed && quest_drop.is_some() && loot.is_none() {
-                events.push(Event::Note{player,text:"Quest item not collected: free a backpack slot and defeat another Drudge.".into()});
-            }
-            let corpse_loot=killed && self.loot_enabled && quest_drop.is_none() && loot.is_none();
+            let corpse_loot = killed && self.loot_enabled;
             if corpse_loot {events.push(Event::Loot{actor:attack.target,player,entity:actor.entity,level:actor.rule.level,home:actor.home,ai:actor.ai});}
             if store.characters[&player].quests != previous_quests {
                 events.push(Event::Quest {

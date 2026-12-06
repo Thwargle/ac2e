@@ -675,8 +675,19 @@ bool FAC2WorldStream::InteriorFog(const FVector& Viewer,FAC2SkyKey& Fog) const
     return false;
 }
 
-bool FAC2WorldStream::InteriorLighting(const FVector& Viewer,FAC2PreviewLighting& Lighting) const
+bool FAC2WorldStream::InteriorLighting(const FVector& Viewer,FAC2PreviewLighting& Lighting,uint32 AuthoredCell) const
 {
+    // A wall or ceiling can have its bounding-box centre outside its own room.
+    // Fixed room meshes and furnishings carry their DAT cell through upload.
+    if(AuthoredCell){
+        const uint32 Block=AuthoredCell>>16;
+        const auto* Room=Impl->Blocks.Find(Block);
+        if(!Room)return false;
+        const FVector Origin=AC2::BlockOrigin(Block);
+        Lighting=(*Room)->Assets->InteriorLighting(AuthoredCell,Viewer-Origin);
+        for(auto& Light:Lighting.Lights)Light.Position+=Origin;
+        return true;
+    }
     uint32 Cell=0;
     // Query each model's room; using the player's current cell lights nearby
     // objects with the wrong cell lists across portals and walls.

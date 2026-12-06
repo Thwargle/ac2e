@@ -66,7 +66,7 @@ class FAC2Network
     struct FDamageText { FString Target, Attacker; int64 Damage=0; double Born=0; };
     TArray<FDamageText> DamageTexts;
     int32 MusicGroove() const;
-    void SelectTarget(const FString &Id);
+    bool SelectTarget(const FString &Id);
     void SelectFellow(const FString& Id);
     void ClearTarget();
     FVector PlayerLook(float Delta);
@@ -119,6 +119,7 @@ class FAC2Network
     FString WorldTargetAtRay(const FVector &Origin, const FVector &Direction) const;
     void Attack();
     void SetCombat(bool Enabled);
+    bool RequestedCombat() const {return Time<CombatRequestUntil ? LastCombatRequest : Combat;}
     void CastSkill(uint32 Skill);
     void ChangeSkill(uint32 Skill,FString Action);
     uint64 AvailableXp=0;
@@ -137,6 +138,10 @@ class FAC2Network
     TOptional<uint32> HeldImplement(uint32 Slot) const;
     void MoveItem(int32 Index, int32 Slot);
     void DropItem(int32 Index);
+    TOptional<uint32> DepositChestType() const;
+    void DepositItem(int32 Index,int32 Destination,int32 Quantity);
+    int32 ChestItemQuantity(const FString& Id) const;
+    void WithdrawItem(const FString& Id,int32 Destination,int32 Quantity);
     void GiveItem(int32 Index,const FString& Recipient);
     struct FShopOffer { FString Id,Name; uint32 Entity=0,Icon=0,Currency=0,Stock=0; float Price=0; };
     FString ShopVendor;
@@ -192,6 +197,7 @@ class FAC2Network
         FString FormattedDetail;
         double Bestowal=-1,Received=0,Remaining=0,Retry=0;
         bool Expires=false,MaxedOut=false,Changed=false;
+        bool ShelterHold=false;
         double Seconds(double Now) const {return FMath::Max(0.,(Status==0x10000000?Remaining:Retry)-FMath::Max(0.,Now-Received));}
         uint32 DisplayStatus(double Now) const {return Status==0x10000000 && Expires && Seconds(Now)<=0?0x20000000:Status;}
     };
@@ -203,9 +209,12 @@ class FAC2Network
     TArray<FString> LootItems;
     void LootAll();
     void TransmuteLoot();
-    void TakeLoot(int32 Index);
+    void TakeLoot(const FString& Item);
     void CloseLoot();
     uint32 ItemIcon(const FString& Id) const;
+    bool DirectLogin=false;
+    struct FSelectionVitals { float Health=0, MaxHealth=0, Vigor=0, MaxVigor=0, PKDamage=0, PKVigorLoss=0; };
+    TOptional<FSelectionVitals> SelectedVitals() const;
     bool IsGroundItem(const FString& Id) const;
     TArray<FAC2IconLayer> ItemIconLayers(const FString& Id,FAC2AssetLibrary& Assets) const;
     bool ArrivalCollisionReady() const;
@@ -253,6 +262,12 @@ class FAC2Network
   private:
     TOptional<FAC2ConnectionSettings> HandshakeSettings;
     FString DataCacheRoot;
+    bool PublicIcefire=false;
+    bool AutoResurrectionPending=false;
+    double ResurrectionRetryAt=0;
+    void RequestResurrection();
+    bool HasIncompatibleIcefireData();
+    bool ReceivedQuestList=false;
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FAC2DamageNetworkTest;
     friend class FAC2HeldRunningTest;
@@ -284,6 +299,7 @@ class FAC2Network
     friend class FAC2GeneralChatTest;
     friend class FAC2FriendsTest;
     friend class FAC2RememberCharacterTest;
+    friend class FAC2ServerCharacterManagementTest;
     friend class FAC2LookLifecycleTest;
 #endif
     TUniquePtr<class FAC2MapData> PortalMap;
@@ -309,10 +325,13 @@ class FAC2Network
         int8 Groove=0;
         float EntityScale = 1;
         float Health=-1,MaxHealth=0,DamageFX=-1;
+        TOptional<FSelectionVitals> SelectionVitals;
+        TOptional<int32> ArmorRating;
         TOptional<uint32> RadarShape;
         TOptional<bool> RadarSelectable;
         TOptional<uint32> RadarColor;
         TOptional<int32> UseTargets;
+        TOptional<uint32> EntityType;
         FString Name, Parent, Summoner;
         uint32 Holding=0;
         FVector Scale = FVector::OneVector, Goal = FVector::ZeroVector;
@@ -323,6 +342,7 @@ class FAC2Network
         // Death survives a replacement visual or duplicate create for this
         // incarnation. Otherwise the rebuilt corpse acquires a living idle.
         bool Dead=false;
+        bool CorpseName=false;
         uint32 DeathMode=AC2Motion::Peace;
         float DeathRate=1;
         double DeathStarted=0;
@@ -335,7 +355,7 @@ class FAC2Network
         // Body-local bounds captured when the visual is built. Animation must
         // not move the targeting frame or the name above a living creature.
         FBox PresentationBounds = FBox(ForceInit);
-        bool Content=false, GroundedBody=false, Solid=false, GroundItem=false;
+        bool Content=false, TeachingStone=false, GroundedBody=false, Solid=false, GroundItem=false;
         bool FollowsGround() const
         {
             // Icefire can send the summoner quality after the object itself.
@@ -379,8 +399,24 @@ class FAC2Network
     void ReceiveStoryMissiles(const TSharedPtr<FJsonObject>& Event);
     void LaunchStoryMissiles();
     TArray<FString> RecentActions;
+    struct FShelterAction
+    {
+        uint32 Number;
+        FString Command, Item, From, To, Target;
+    };
+    TArray<FShelterAction> ShelterPending;
+    uint32 ShelterSequence = 0;
+    FString ShelterLogFile;
+    FString ShelterJournal() const;
+    void WriteShelterLog(const FString& Line);
+    void TraceShelterRequest(const TSharedRef<FJsonObject>& Request, const TCHAR* LocalRefusal = nullptr);
+    void TraceShelterReply(const TSharedPtr<FJsonObject>& Reply, const FString& Event);
     FString LastAttackerId;
     TSet<FString> PendingPickupSounds;
+    FString ApproachTarget;
+    float ApproachDistance=0, ApproachSpeed=0;
+    bool ApproachTurn=false, CancelApproachPending=false;
+    void TickInteractionApproach(class AAC2Explorer* Player,float Delta);
     TSet<FString> AcquisitionSounds;
     double LastPickupAnimation=-10,PickupFallbackTime=-10;
     void ConfirmPickup(const FString& Id,bool Requested);
@@ -393,6 +429,8 @@ class FAC2Network
     TMap<FString, TSharedPtr<FJsonObject>> CharacterVisuals;
     TUniquePtr<FAC2DatArchive> Locale;
     double Time = 0, LastMovement = 0, Started = 0;
+    double CombatRequestUntil=0;
+    bool LastCombatRequest=false;
     double LastSceneChange = 0;
     uint64 SceneRevision = 0;
     FAC2ServerClock Clock;

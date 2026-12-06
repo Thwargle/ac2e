@@ -64,6 +64,60 @@ bool FAC2NativeEquipmentTest::RunTest(const FString&)
         TestTrue(TEXT("Actual inventory removal clears the bag"),Mode->Characters.Active()->Items.IsEmpty());
         TestFalse(TEXT("Actual inventory removal clears ownership"),Net.OwnsInventoryItem(ItemId));
         Net.Handle(Event(TEXT("remove"),ItemId));TestFalse(TEXT("Destruction clears the cached object"),Net.Objects.Contains(ItemId));
+        Net.DirectLogin=true;
+        void* Actions=nullptr;
+        if(TestTrue(TEXT("Capture Icefire equipment and resurrection requests"),FPlatformProcess::CreatePipe(Actions,Net.Write,true))){
+            auto* Character=Mode->Characters.Active();Character->Race=4;Character->Level=5;
+            FAC2ItemDefinition Helm;Helm.Id=0x4700ffff;Helm.Slots=Helm.Preferred=1;Helm.Race=16;
+            Mode->CharacterCatalog.Items.Add(Helm.Id,Helm);
+            FAC2InventoryItem Item;Item.Definition=Helm.Id;Item.NetworkId=ItemId;Item.Cell=0;Character->Items.Add(Item);
+            auto Read=[&]{return FPlatformProcess::ReadPipe(Actions);};
+            Net.UseItem(0);TestTrue(TEXT("Tumerok cannot request an Empyrean helm"),Read().IsEmpty() && Mode->Notice.Contains(TEXT("race")));
+            auto& Def=Mode->CharacterCatalog.Items[Helm.Id];Def.Race=4|1;Def.MinLevel=6;
+            Net.UseItem(0);TestTrue(TEXT("Below-level equip stopped before sending"),Read().IsEmpty() && Mode->Notice.Contains(TEXT("level 6")));
+            Character->Level=6;
+            Net.UseItem(0,16);TestTrue(TEXT("Cannot drag a helm onto feet"),Read().IsEmpty());
+            Net.UseItem(0);TestTrue(TEXT("Eligible named slot sent to server"),Read().Contains(TEXT("\"location\":1")));
+            TestEqual(TEXT("Request waits for authoritative equip result"),Character->Items[0].Equipped,0u);
+            Character->Items[0].Equipped=1;Def.Race=16;Net.UseItem(0);
+            TestTrue(TEXT("Incompatible previously equipped item can be removed"),Read().Contains(TEXT("unequip")));
+            Character->Items.Reset();
+            auto Death=Event(TEXT("death"),PlayerId);Death->SetNumberField(TEXT("dead"),1);
+            Net.Handle(Death);Net.Handle(Death);Net.Tick(.016f);
+            const FString First=Read();
+            TestTrue(TEXT("One lifestone request per death"),First.Contains(TEXT("resurrect")) &&
+                First.Find(TEXT("resurrect"))==First.Find(TEXT("resurrect"),ESearchCase::IgnoreCase,ESearchDir::FromEnd));
+            Net.Chat(TEXT("/resurrect"));Net.Recall();Net.Handle(Death);Net.Tick(.016f);
+            TestFalse(TEXT("Duplicate death cannot loop resurrection"),Read().Contains(TEXT("resurrect")));
+            Death->SetNumberField(TEXT("dead"),0);Net.Handle(Death);
+            TestFalse(TEXT("Server controls revival"),Net.Dead);
+            Death->SetNumberField(TEXT("dead"),1);Net.Handle(Death);
+            Net.Chat(TEXT("/resurrect"));Net.Tick(.016f);Net.Recall();
+            const FString Manual=Read();
+            TestTrue(TEXT("An early manual return replaces the automatic request for a new death"),
+                Manual.Contains(TEXT("resurrect")) && Manual.Find(TEXT("resurrect"))==Manual.Find(TEXT("resurrect"),ESearchCase::IgnoreCase,ESearchDir::FromEnd));
+            Net.Time+=11;Net.Chat(TEXT("/resurrect"));
+            TestTrue(TEXT("A still-dead player may retry after a lost response"),Read().Contains(TEXT("resurrect")));
+            Death->SetNumberField(TEXT("dead"),0);Net.Handle(Death);
+            Death->SetNumberField(TEXT("dead"),1);Net.Handle(Death);
+            Death->SetNumberField(TEXT("dead"),0);Net.Handle(Death);Net.Tick(.016f);
+            TestFalse(TEXT("Already revived before tick suppresses the request"),Read().Contains(TEXT("resurrect")));
+            FPlatformProcess::ClosePipe(Actions,Net.Write);Net.Write=nullptr;
+        }
+        bool FoundRetailHelm=false;
+        for(uint32 Did:{0x47000d21u,0x470037d7u}){
+            Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Did);
+            const auto* D=Mode->CharacterCatalog.Items.Find(Did);
+            if(!D || D->Name!=TEXT("Banded Leather Helm"))continue;
+            FoundRetailHelm=true;
+            if(Did==0x47000d21u){
+                TestEqual(TEXT("Icefire helm has an Empyrean race restriction"),D->Race,16u);
+                TestTrue(TEXT("Icefire helm has native head slot"),(D->Slots|D->Preferred)&1u);
+                TestTrue(TEXT("Icefire helm has native armor"),D->HasArmor && D->Armor==10);
+                TestFalse(TEXT("Icefire DAT helm excludes Tumerok"),D->EquipError(1,4,50).IsEmpty());
+            }
+        }
+        TestTrue(TEXT("Installed client resolves Banded Leather Helm by name"),FoundRetailHelm);
         // The same DID is a glyph in Legions and an unrelated item in Icefire.
         // Resolve the active archive's target count, never infer it from the DID.
         uint32 Glyph=0;

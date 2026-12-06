@@ -8,6 +8,7 @@ FKey KeyboardKey(uint32 Semantic)
 {
     const FKey Digits[]={EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::Eight,EKeys::Nine,EKeys::Zero};
     if(Semantic>=0x81000402 && Semantic<=0x8100040b)return Digits[Semantic-0x81000402];
+    if(Semantic==0x81000429)return EKeys::Tilde;
     if(Semantic==0x8100040c)return EKeys::Hyphen;
     if(Semantic==0x8100040d)return EKeys::Equals;
     return EKeys::Invalid;
@@ -16,7 +17,7 @@ FKey KeyboardKey(uint32 Semantic)
 
 bool FAC2ShortcutKeys::IsAction(uint32 Action)
 {
-    return (Action>=0x4100002b && Action<=0x41000040) || (Action>=0x4100005f && Action<=0x41000068);
+    return Action==0x41000013 || (Action>=0x4100002b && Action<=0x41000040) || (Action>=0x4100005f && Action<=0x41000068);
 }
 bool FAC2ShortcutKeys::Decode(TConstArrayView<uint8> Bytes,uint32 Id,bool Shift,bool Control,TArray<FAC2ShortcutKey>& Out)
 {

@@ -221,12 +221,15 @@ void SAC2GameUI::BuildOptions()
     const auto& Layout=Native.Layouts.FindChecked(0x22000001);
     const TCHAR* PageName=OptionsTab==0?TEXT("CommandPage"):OptionsTab==1?TEXT("ClientPage"):OptionsTab==2?TEXT("CharacterPage"):TEXT("ChatPage");
     const auto* PageDesc=Layout.Find(PageName);if(!PageDesc)return;
-    const FIntRect Page(Panel->Rect.Min+PageDesc->Rect.Min,Panel->Rect.Min+PageDesc->Rect.Max+FIntPoint(1,1));
+    const auto* PanelDesc=Layout.Controls.FindByPredicate([](const auto& E){return E.Id==0xf30bc740u;});
+    if(!PanelDesc)return;
+    const FIntPoint Delta=Panel->Rect.Size()-(PanelDesc->Rect.Size()+FIntPoint(1,1));
+    const FIntRect Page(Panel->Rect.Min+PageDesc->Rect.Min,Panel->Rect.Min+PageDesc->Rect.Max+FIntPoint(1,1)+Delta);
     const TCHAR* ListName=OptionsTab==1?TEXT("ClientList"):OptionsTab==2?TEXT("CharacterList"):TEXT("ChatOptionsList");
     const auto Rows=OptionRows(OptionsTab);const auto* ListDesc=Layout.Find(ListName);
     const auto* RowDesc=Layout.Find(TEXT("OptionSlider"));
     OptionRowHeight=RowDesc?RowDesc->Rect.Height()+1:33;
-    OptionsMaxScroll=OptionsTab && ListDesc?FMath::Max(0,Rows.Num()*OptionRowHeight-(ListDesc->Rect.Height()+1)):0;
+    OptionsMaxScroll=OptionsTab && ListDesc?FMath::Max(0,Rows.Num()*OptionRowHeight-(ListDesc->Rect.Height()+1+Delta.Y)):0;
     OptionsScroll=FMath::Clamp(OptionsScroll,0,OptionsMaxScroll);
     const uint32 BarId=OptionsTab?Attribute(ListDesc,TEXT("vertical_scrollbar")):0;
     const auto* BarDesc=Layout.Controls.FindByPredicate([&](const auto& E){return E.Id==BarId;});
@@ -459,7 +462,7 @@ bool SAC2GameUI::OptionAction(FName Name)
     if(Name==TEXT("OptionsApply")){if(OptionsChanged(OptionsTab)){if(OptionsTab==3)AskOptionConfirmation(EOptionConfirmation::Apply);else ApplyOptions(OptionsTab);}return true;}
     if(Name==TEXT("OptionsRecall")){if(OptionsChanged(OptionsTab))AskOptionConfirmation(EOptionConfirmation::Recall);return true;}
     if(Name==TEXT("OptionsDefault")){AskOptionConfirmation(EOptionConfirmation::Default);return true;}
-    if(Name==TEXT("Logout")){if(Frontend){Mode->SignOut();return true;}OptionValues=AppliedOptions;ShowOptions=false;ClosePanels();if(Mode->Network)Mode->Network->Logout();else{Mode->LeaveWorld();Mode->Offline();}return true;}
+    if(Name==TEXT("Logout")){if(Frontend){Mode->SignOut();return true;}OptionValues=AppliedOptions;ShowOptions=false;ClosePanels();if(Mode->Network)Mode->Network->Logout();else Mode->SignOut();return true;}
     if(Name==TEXT("Quit")){if(Mode->Network)Mode->Network->Logout();FPlatformMisc::RequestExit(false);return true;}
     const bool Plus=Key.StartsWith(TEXT("OptionPlus")),Minus=Key.StartsWith(TEXT("OptionMinus"));
     if(Plus||Minus)

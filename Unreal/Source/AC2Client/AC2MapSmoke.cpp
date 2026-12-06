@@ -39,7 +39,7 @@ void AAC2GameMode::MapSmokeTick(float Delta)
     switch (MapStage)
     {
     case 0:
-        OK = HUD->CharacterUI->SmokePreview(0) && HUD->CharacterUI->SmokeCreate(Error);
+        OK = HUD->CharacterUI->SmokePreview(0) && StartSmokeAvatar(Error);
         PC->Map();
         break;
     case 1:

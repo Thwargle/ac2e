@@ -11,7 +11,7 @@ pub const BLOSSOM: u32 = 0x470022f3;
 pub const GARLAND: u32 = 0x47002355;
 pub const SCENTED: u32 = 0x470022f9;
 pub const RECIPE: u32 = 0x6f001fe4;
-pub const YIELD: u16 = 4;
+pub const YIELD: u32 = 4;
 pub const REGROWTH: u64 = 300;
 pub const COST: u32 = 100; // Native Flower Garland m_cost.
 fn bad(s: &str) -> io::Error { io::Error::other(s) }
@@ -82,7 +82,7 @@ pub fn plan(book: &Book, bag: &Inventory, action: Action, first: u64, time: u64)
         return Err(bad("Invalid Nature's Ally inventory or clock."));
     }
     let mut quests = book.clone();
-    let mut spend = BTreeMap::<u64, u16>::new();
+    let mut spend = BTreeMap::<u64, u32>::new();
     let output;
     match action {
         Action::Harvest(node) => {
@@ -171,7 +171,7 @@ mod tests {
         run(&mut q, &mut b, Action::Learn(old), 3).unwrap();
         assert!(q.nature.learned);
         assert!(!b.items().any(|i|i.id==old));
-        assert_eq!(b.items().map(|i| i.quantity).sum::<u16>(), 7);
+        assert_eq!(b.items().map(|i| i.quantity).sum::<u32>(), 7);
         let anchor = id(&b, BLOSSOM);
         run(&mut q, &mut b, Action::Craft([anchor;7]), 4).unwrap();
         assert_eq!(b.items().count(), 1);

@@ -15,7 +15,7 @@ fn usage() {
         pyrealium::licensing::notice()
     );
     println!(
-        "  serve --gun-adapter-bind ADDR|off\n    Unreal Friends uses the authenticated game connection automatically. This option also exposes the same roster to TCP/XML adapter clients. The adapter defaults to off. Developer tickets require loopback. Ticketed adapter clients need a separate single-use ticket. See docs/gun-protocol.md."
+        "  Retail GUN friends are unavailable. Existing configurations may specify --gun-adapter-bind off."
     );
     println!(
         "  serve --initialize-ui true --portals true --game-data PATH\n    Portal routes; enabled by default with --game-data."
@@ -91,14 +91,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut map_travel = false;
     // This is an adapter transport, not the retail UDP service. Never implicitly
     // expose it on the game server's interface or advertise retail compatibility.
-    let mut gun_bind: Option<SocketAddr> = None;
     let mut item_id = None;
     let mut slot = None;
     let mut source_slot = None;
     let mut inventory_request = None;
     let mut progression_event = None;
-    let mut quantity = 1u16;
-    let mut stack_limit = 1u16;
+    let mut quantity = 1u32;
+    let mut stack_limit = 1u32;
     let mut equipment_mask = 0u16;
     while let Some(arg) = args.next() {
         let value = args
@@ -132,8 +131,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--lifestones" => lifestones = Some(value.parse::<bool>()?),
             "--portals" => portals = Some(value.parse::<bool>()?),
             "--test-map-travel" => map_travel = value.parse::<bool>()?,
-            "--gun-adapter-bind" | "--gun-bind" if value == "off" => gun_bind = None,
-            "--gun-adapter-bind" | "--gun-bind" => gun_bind = Some(value.parse()?),
+            "--gun-adapter-bind" | "--gun-bind" if value == "off" => {},
+            "--gun-adapter-bind" | "--gun-bind" => return Err("The custom GUN friends transport is disabled.".into()),
             "--item-id" => {
                 item_id = Some(if let Some(hex) = value.strip_prefix("0x") {
                     u64::from_str_radix(hex, 16)?
@@ -416,7 +415,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     admin_bind,
                 };
             let local_mode = local_accounts.is_some();
-            server::run_with_services(config, auth_data.or(local_accounts), local_mode, gun_bind)?;
+            server::run_with_services(config, auth_data.or(local_accounts), local_mode)?;
         }
         "stop" => {
             if !data.join("server.lock").is_file() {

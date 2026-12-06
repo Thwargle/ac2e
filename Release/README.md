@@ -1,6 +1,6 @@
-# Windows releases
+# Client releases
 
-The public client is the Windows x64 Shipping target. The launcher and game can be installed per user. The launcher stores its DAT folder and update preference in HKCU and launches the game with user-local saves.
+The Windows installer contains the x64 Shipping target. The launcher and game can be installed per user. The launcher stores its DAT folder and update preference in HKCU. Players sign in to a server to manage their characters.
 
 Run `Build-Windows.ps1` from PowerShell on a Windows machine with Unreal Engine 5.8, the Visual C++ toolchain, rustup, Python 3.11 or later, .NET Framework 4.8 and Inno Setup 6. Initialize the submodule first. The script builds the standalone bridges, generates the engine materials, cooks and archives the game, exercises the update verifier, then creates an installer and the matching public page and manifest in `Saved/PublicRelease/<version>/`. The game directory must be dedicated to that build. Supply your data directory when testing the installed game.
 
@@ -10,3 +10,9 @@ The launcher checks the Thwargle HTTPS feed, exact versioned installer URL, tran
 
 `UpdateTests.cs` covers malformed metadata, unexpected destinations, byte counts, altered content and cancellation. For an isolated install without changing shortcuts or uninstall registration, pass `/AC2PORTABLE /DIR="C:\path\to\empty-folder"` to Setup. The launcher preserves portable mode when it updates. After building, install to an empty directory and launch with real DATs. For an upgrade smoke test install an older build in an isolated Windows profile, opt in, and verify the new version opens with the saved preferences.
 
+
+## Linux x86_64
+
+Run `Build-Linux.ps1` with Epic's matching Linux cross-toolchain, the Linux engine platform and WSL Ubuntu with Docker. Initialize the pinned AC2_Rusted submodule first. Both platform builds verify and apply the same codec patches. The script cooks Vulkan shaders and builds the Rust helpers in the official Debian Bookworm Rust image. The resulting tar.gz contains native executables, notices, a per-user launcher and player instructions. Supply original DATs separately.
+
+Build both targets into the same version directory and publish the generated page and feed after both downloads and their checksums have been verified. Supply Release/notes/<version>-linux.txt for the Linux archive. The Linux archive has its own .sha256 file. The existing Windows feed fields and checksum stay compatible with installed Windows launchers.

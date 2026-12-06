@@ -1,0 +1,9 @@
+AC2:Unreal 0.11.3 for Linux x86_64
+
+First native Linux release of the Unreal Engine client. The game uses Vulkan and
+includes native audio and network helpers. The launcher remembers the DAT
+directory, starts offline or online play, and offers verified updates from
+Thwargle. See README-Linux.txt for installation and the update commands.
+
+This release includes the 0.11.3 display gamma, inventory and Options resizing,
+vitals placement, hotbar binding labels and combat disengage changes.

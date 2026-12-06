@@ -37,7 +37,8 @@ def main():
         a,b=login('Loot Owner'),login('Loot Observer');aid=a.id
         mobs=[e for e in a.events if e.get('event')=='object' and e.get('entity')==0x470008bf]
         owned=[]
-        for n,mob in enumerate(mobs[:2]):
+        assert len(mobs)>=3, mobs
+        for n,mob in enumerate(mobs[:3]):
             point=mob['placement'];xyz=point['position'][:];xyz[0]-=1.5
             for p in [a,b]:p.send('move',cell=point['cell'],position=xyz,heading=0,motion=[0,0,0])
             time.sleep(.2);mark=len(a.events);a.send('attack',id=mob['id'])
@@ -78,24 +79,35 @@ def main():
             until(b,bm,'chat',lambda e:'not available to examine' in str(e))
             # Closing and reopening keeps the pending item, without granting it.
             mark=len(a.events);a.send('close_container',id=mob['id'])
-            until(a,mark,'container_state',lambda e:not e['open'])
-            mark=len(a.events);a.send('open_container',id=mob['id'])
-            assert until(a,mark,'container_state',lambda e:e['open'])['items']==opened['items']
+            until(a,mark,'container_state',lambda e:e['id']==mob['id'] and not e['open'] and e['status']==0)
+            mark=len(a.events);a.send('use',item=mob['id'],target='0')
+            assert until(a,mark,'container_state',lambda e:e['id']==mob['id'] and e['open'])['items']==opened['items']
             # Native take and transmute must temporarily enter peace, then
             # restore combat without restarting attacks on the corpse.
             a.send('combat',enabled=True);until(a,mark,'combat',lambda e:e['enabled'])
             time.sleep(.15);mark=len(a.events)
+            if n==2:
+                a.send('loot',id=mob['id'])
+                receipt=until(a,mark,'inventory_bulk',lambda e:not e['transmute'] and e['id']==mob['id'])
+                assert receipt['owner']==a.id and receipt['items']==opened['items'] and not receipt['remaining']
+                assert receipt['status']==receipt['detail']==0
+                until(a,mark,'combat',lambda e:e['enabled'])
+                mark=len(a.events);a.send('loot',id=mob['id'])
+                until(a,mark,'chat',lambda e:'Loot rejected' in str(e))
+                assert not any(e.get('event')=='inventory_bulk' for e in a.events[mark:])
+                continue
             if n==0:a.send('take_item',id=temp,container=mob['id'],**{'from':0})
             else:
                 bm=len(b.events);b.send('transmute_loot',id=mob['id']);until(b,bm,'chat',lambda e:'Loot rejected' in str(e))
                 a.send('transmute_loot',id=mob['id'])
-                until(a,mark,'chat',lambda e:'Loot transmuted for' in str(e))
+                receipt=until(a,mark,'inventory_bulk',lambda e:e['transmute'] and e['id']==mob['id'])
+                assert receipt['status']==0 and temp in receipt['items'] and receipt['owner']==a.id
                 until(a,mark,'combat',lambda e:e['enabled'])
                 states=[e['enabled'] for e in a.events[mark:] if e.get('event')=='combat']
                 assert states==[False,True],states
                 assert not any(e.get('event')=='object' and e.get('container')==a.id for e in a.events[mark:])
                 mark=len(a.events);a.send('transmute_loot',id=mob['id']);until(a,mark,'chat',lambda e:'Loot rejected' in str(e))
-                assert not any('Loot transmuted for' in str(e) for e in a.events[mark:])
+                assert not any(e.get('event')=='inventory_bulk' for e in a.events[mark:])
                 continue
             grant=until(a,mark,'object',lambda e:e.get('container')==a.id and e.get('entity')==item['entity'])
             owned.append(grant['id'])
@@ -103,8 +115,12 @@ def main():
             assert updated.get('items',[])==opened['items'][1:],updated
             until(a,mark,'combat',lambda e:e['enabled'])
             assert [e['enabled'] for e in a.events[mark:] if e.get('event')=='combat']==[False,True]
-            if n==0 and len(opened['items'])>1:a.send('loot',id=mob['id'])
-            until(a,mark,'container_state',lambda e:not e['open'])
+            if len(opened['items'])>1:
+                mark=len(a.events);a.send('loot',id=mob['id'])
+                receipt=until(a,mark,'inventory_bulk',lambda e:not e['transmute'] and e['id']==mob['id'])
+                assert receipt['items']==opened['items'][1:] and not receipt['remaining'] and receipt['status']==0
+            else:
+                until(a,mark,'container_state',lambda e:not e['open'])
             mark=len(a.events);a.send('loot',id=mob['id']);until(a,mark,'chat',lambda e:'Loot rejected' in str(e))
             assert not any(e.get('event')=='object' and e.get('container')==a.id for e in a.events[mark:])
         assert len(owned)==1

@@ -20,6 +20,7 @@ class AAC2Portrait : public AActor
     bool Show(const FString &Directory, uint32 Physics, float Height, float Build,
               const FAC2Appearance &Appearance = {}, uint32 Scene = 0);
     void Rotate(float Degrees);
+    FString LineupError;
     bool ShowLineup(const FString &Directory, const class FAC2CharacterCatalog &Catalog,
                    const TMap<uint32, struct FAC2CharacterDraft>& Drafts);
     bool ShowSelection(const FString &Directory, const TArray<FAC2SelectionFigure> &Figures, int32 Selected, int32 Slots);

@@ -133,6 +133,42 @@ bool FAC2ConcurrentWindowsTest::RunTest(const FString&)
         auto T=[](const TCHAR* S){return FAC2UILayout::Token(S);};
         auto Place=[&](uint32 Id,FIntPoint Origin){const auto* N=UI->Native.Find(Id);if(!N)return;
             UI->Native.RootOffsets.Add(Id,UI->Native.DisplayedRootOffsets.FindRef(Id)+Origin-N->Rect.Min);UI->Rebuild();};
+        const uint32 StatusRoot=T(TEXT("StatusbarField")), Options=T(TEXT("OptionField"));
+        const FIntPoint View(UI->Size.X,UI->Size.Y);
+        Place(StatusRoot,View);
+        if(const auto* Cap=UI->Native.Find(0xe11e3a97u))
+            TestEqual(TEXT("Visible vitals can touch right and bottom screen edges"),Cap->Rect.Max,View);
+        Place(StatusRoot,FIntPoint(0,0));
+        UI->Action(TEXT("Options"));Tick();
+        Place(Options,FIntPoint(120,90));
+        const auto Small=UI->Native.Bounds(TEXT("OptionField"));
+        auto DragEdge=[&](FIntPoint Amount){
+            const auto R=UI->Native.Bounds(TEXT("OptionField"));
+            const FVector2D A(R.Max-FIntPoint(2,2)), B=A+FVector2D(Amount);
+            UI->OnMouseButtonDown(G,Pointer(A,A));
+            UI->OnMouseMove(G,Pointer(B,A));
+            UI->OnMouseButtonUp(G,Pointer(B,B));Tick();
+        };
+        const FIntPoint Growth(140,190);
+        DragEdge(Growth);
+        const auto Big=UI->Native.Bounds(TEXT("OptionField"));
+        TestEqual(TEXT("Options grows through its actual corner"),Big.Size(),Small.Size()+Growth);
+        const auto* OptionRail=UI->Native.Find(0xc96030bdu);
+        TestTrue(TEXT("Options has exactly one detached rail on its bottom edge"),OptionRail && OptionRail->DockedSeparator &&
+            OptionRail->Rect==FIntRect(Big.Min.X,Big.Max.Y-16,Big.Max.X,Big.Max.Y));
+        TestEqual(TEXT("Options commands retain their authored heights"),UI->Native.Bounds(TEXT("LeaveButton")).Height(),30);
+        const auto Core=UI->Native.Bounds(TEXT("KeyBindingsButton"));
+        TestTrue(TEXT("Core commands stay separate after resize"),Core.Min.Y>=UI->Native.Bounds(TEXT("AssistanceButton")).Max.Y);
+        UI->Action(TEXT("OptionsTab1"));Tick();
+        const auto List=UI->OptionsList;
+        TestTrue(TEXT("Options list expands inside the rail"),List.Width()>300 && List.Max.Y>Big.Max.Y-80 && List.Max.Y<Big.Max.Y);
+        TestTrue(TEXT("Action buttons remain separate after widening"),
+            UI->Native.Bounds(TEXT("ApplyButton")).Max.X<=UI->Native.Bounds(TEXT("RecallButton")).Min.X);
+        Capture(FPaths::ProjectSavedDir()/TEXT("Screenshots/AC2-options-expanded.png"));
+        UI->CloseOptions();Tick();UI->Action(TEXT("Options"));Tick();
+        DragEdge(FIntPoint::ZeroValue-Growth);
+        TestEqual(TEXT("Options can shrink after reopening"),UI->Native.Bounds(TEXT("OptionField")).Size(),Small.Size());
+        UI->CloseOptions();Tick();
         Tick();UI->ToggleInventory();UI->Action(TEXT("Skills"));UI->Action(TEXT("Quests"));UI->SocialAction(TEXT("Social"));UI->ToggleStats();UI->Action(TEXT("Options"));Tick();
         UI->RaiseWindow(T(TEXT("ToolbarField")));Tick();
         UI->RaiseWindow(T(TEXT("SocialField")));Tick();
@@ -188,6 +224,18 @@ bool FAC2ConcurrentWindowsTest::RunTest(const FString&)
         TestEqual(TEXT("Inventory expands by dragged amount"),UI->Native.Bounds(TEXT("InventoryField")).Size(),Before.Size()+FIntPoint(130,110));
         TestEqual(TEXT("Resizing the bottom right keeps the top left stationary"),UI->Native.Bounds(TEXT("InventoryField")).Min,Before.Min);
         TestTrue(TEXT("Inventory list follows resized panel"),UI->Native.Bounds(TEXT("ContainerListBox")).Max.X>Before.Max.X-40);
+        const auto Bag=UI->Native.Bounds(TEXT("InventoryField"));
+        if(const auto* Rail=UI->Native.Find(0x523d41c6u)){
+            TestTrue(TEXT("Inventory's docked bitmap displays only its own rail"),Rail->DockedSeparator && Rail->Rect.Height()==16 && Rail->Rect.Max==Bag.Max);
+        }else{
+            const auto* Left=UI->Native.Find(0x2634d8b5u);
+            const auto* Right=UI->Native.Find(0xbadf1bb5u);
+            const auto* Middle=UI->Native.Find(0x5234fbb4u);
+            TestTrue(TEXT("Segmented inventory rail keeps its endcaps at opposite edges"),Left && Right && Middle &&
+                Left->Rect.Min.X==Bag.Min.X && Left->Rect.Width()==158 && Middle->Rect.Min.X==Left->Rect.Max.X &&
+                Middle->Rect.Max.X==Right->Rect.Min.X && Right->Rect.Max==Bag.Max);
+        }
+        Capture(FPaths::ProjectSavedDir()/TEXT("Screenshots/AC2-inventory-expanded.png"));
         UI->ShowSkills=false;Tick();UI->ToggleInventory();UI->ToggleInventory();Tick();
         TestEqual(TEXT("Resized dimensions survive reopening"),UI->Native.Bounds(TEXT("InventoryField")).Size(),Before.Size()+FIntPoint(130,110));
         const uint32 Quest=T(TEXT("QuestField"));

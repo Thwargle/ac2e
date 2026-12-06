@@ -136,7 +136,7 @@ void SAC2GameUI::UpdateHover(const FGeometry& G,double Time)
     if(!PC || !PC->bShowMouseCursor || !VisibleWorld() || Frontend)
     {HoverObject.Reset();HoverMob.Reset();return;}
     Mouse=G.AbsoluteToLocal(FSlateApplication::Get().GetCursorPos())/Scale;
-    if(OwnsPointer(Mouse) || Mouse.X<0 || Mouse.Y<0 || Mouse.X>=Size.X || Mouse.Y>=Size.Y)
+    if(DragWindow || OwnsPointer(Mouse) || Mouse.X<0 || Mouse.Y<0 || Mouse.X>=Size.X || Mouse.Y>=Size.Y)
     {HoverObject.Reset();HoverMob.Reset();return;}
     if(Time<NextHover)return;
     NextHover=Time+.075;
@@ -205,9 +205,9 @@ bool SAC2GameUI::WorldClick(FKey Button,bool DoubleClick)
         }
         if(Id.IsEmpty() && !HasRay)return false;
         if(Id.IsEmpty()){Mode->Network->ClearTarget();return true;}
-        Mode->Network->SelectTarget(Id);
+        const bool Selected=Mode->Network->SelectTarget(Id);
         if(Button==EKeys::RightMouseButton)InspectTarget(Id);
-        else if(DoubleClick)Mode->Network->UseTarget();
+        else if(DoubleClick && Selected)Mode->Network->UseTarget();
         return true;
     }
     if(!HasRay)return false;
@@ -216,6 +216,7 @@ bool SAC2GameUI::WorldClick(FKey Button,bool DoubleClick)
         if(auto* Mob=Cast<AAC2Mob>(Hit.GetActor()))
         {
             Mode->Target=Mob;
+            if (DoubleClick && Button==EKeys::LeftMouseButton && Mob->Health>0) Mode->Attack();
             if(Button==EKeys::RightMouseButton)
             {
                 InspectedMob=Mob;SelectedItem=INDEX_NONE;ExamineScroll=0;ShowStats=true;RaiseWindow(FAC2UILayout::Token(TEXT("ExaminationField")));
@@ -404,7 +405,29 @@ void SAC2GameUI::BuildPointerFeedback()
                 const float Turns[]={2,1,3,0};
                 for(int32 N=Start;N<Native.Nodes.Num();++N)Native.Nodes[N].Rotation=Turns[I]*HALF_PI;
             }
-            DrawWorldLabel(Net->ObjectName(Net->TargetId),FVector2D(Bounds.GetCenter().X,Bounds.Min.Y-Corner.Y-30),true,NameColor(Net->TargetId));
+            double LabelY=Bounds.Min.Y-Corner.Y-30;
+            if (const auto Vitals=Net->SelectedVitals(); Vitals.IsSet())
+            {
+                const auto* Stuff=Native.Layouts[0x22000005].Find(TEXT("SelectionStuff"));
+                if (Stuff)
+                {
+                    const FIntPoint Extent=Stuff->Rect.Size()+FIntPoint(1,1);
+                    const FIntPoint Pos(FMath::Clamp(int32(Bounds.GetCenter().X)-Extent.X/2,0,FMath::Max(0,int32(Size.X)-Extent.X)),
+                        FMath::Clamp(int32(Bounds.Min.Y)-Corner.Y-Extent.Y,0,FMath::Max(0,int32(Size.Y)-Extent.Y)));
+                    auto Meter=[&](const TCHAR* Name,float Value,float Max,bool RightFill=false){
+                        const float Fraction=Max>0?FMath::Clamp(Value/Max,0.f,1.f):0.f;
+                        // gm3DTextUI::DoStuffMeter reverses meters with a right_fill child.
+                        Native.Meters.Add(FAC2UILayout::Token(Name),RightFill?1.f-Fraction:Fraction);
+                    };
+                    Meter(TEXT("SelectionHealthMeter"),Vitals->Health,Vitals->MaxHealth);
+                    Meter(TEXT("SelectionPKDamageMeter"),Vitals->PKDamage,Vitals->MaxHealth,true);
+                    Meter(TEXT("SelectionVigorMeter"),Vitals->Vigor,Vitals->MaxVigor);
+                    Meter(TEXT("SelectionPKVigorlossMeter"),Vitals->PKVigorLoss,Vitals->MaxVigor,true);
+                    Native.Template(0x22000005,TEXT("SelectionStuff"),FIntRect(Pos,Pos+Extent),FIntRect(0,0,Size.X,Size.Y));
+                    LabelY=Pos.Y-30;
+                }
+            }
+            DrawWorldLabel(Net->ObjectName(Net->TargetId),FVector2D(Bounds.GetCenter().X,LabelY),true,NameColor(Net->TargetId));
         }
         if(!DraggingItem && Net->AwaitingItemTarget() && !OwnsPointer(Mouse))
             BuildHint(TEXT("Click the target for this item. Right-click to cancel."),Mouse+FVector2D(18,22));

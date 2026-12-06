@@ -6,17 +6,13 @@ use std::{collections::BTreeMap,io};
 
 mod vault_glyphs;
 
-pub const OPEN:u32=0x820e000c;
-pub const CLOSE:u32=0x820e0047;
-pub const TAKE:u32=0x820e0036;
-pub const ALL:u32=0x820e0069;
-pub const TRANSMUTE:u32=0x820e006e;
-// Older Unreal builds used the descriptor constructors as request endpoints.
-// Keep those bounded payloads readable while accepting the native endpoints.
-const LEGACY_ALL:u32=0x820e0068;
-const LEGACY_TRANSMUTE:u32=0x820e006c;
-pub fn handles(f:u32,b:&[u8])->bool{
-    [OPEN,CLOSE,ALL,TRANSMUTE,LEGACY_ALL,LEGACY_TRANSMUTE].contains(&f) || (f==TAKE && b.get(96..100).is_some_and(|v|u32::from_le_bytes(v.try_into().unwrap())>>16==0x8140))
+// gmCWInterface::UpdateOpen(true/false). Normal corpse opening arrives as Use.
+pub const OPEN:u32=0x820e0047;
+pub const CLOSE:u32=0x820e000c;
+pub const ALL:u32=0x820e0068;
+pub const TRANSMUTE:u32=0x820e006c;
+pub fn handles(function:u32)->bool {
+    [OPEN,CLOSE,ALL,TRANSMUTE].contains(&function)
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum Request {Open(u64),Close(u64),Take{container:u64,player:u64,item:Option<u64>},Transmute{container:u64,player:u64}}
@@ -26,14 +22,13 @@ fn write(out:&mut Vec<u8>,w:impl IntoIterator<Item=u32>){for x in w{out.extend(x
 pub fn decode(function:u32,b:&[u8])->Result<Request,WorldError>{
     let bad=WorldError::InvalidValue;
     let w=words(b);
-    if function==TRANSMUTE || function==LEGACY_TRANSMUTE {
-        if b.len()!=104 || w[..7]!=[5,1,1,0x44000100,0,0x234b0000,15]{return Err(bad)}
+    if function==TRANSMUTE {
+        if b.len()!=104 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..7]!=[0x44000100,0,0x234b0000,15]{return Err(bad)}
         let f=&w[7..22];let container=iid(f,8);let player=iid(f,13);
         let mut expected=[0u32;15];expected[2]=u32::MAX;expected[3]=1;expected[10]=u32::MAX;
         for i in [8,9,13,14]{expected[i]=f[i];}
         let tags=&b[88..103];
-        let valid_tags=tags==[2,2,1,2,2,2,2,2,0x84,0xcd,1,2,2,0x84,0xcd]
-            || tags==[2,2,1,2,2,2,2,2,0x82,0xcd,1,2,2,0x82,0xcd];
+        let valid_tags=tags==[2,2,1,2,2,2,2,2,0x84,0xcd,1,2,2,0x84,0xcd];
         if f!=expected || !valid_tags || b[103]!=0
             || [0,u64::MAX,player].contains(&container) || [0,u64::MAX].contains(&player){return Err(bad)}
         return Ok(Request::Transmute{container,player});
@@ -42,41 +37,16 @@ pub fn decode(function:u32,b:&[u8])->Result<Request,WorldError>{
         if b.len()!=12 || w[0]!=2 || [0,u64::MAX].contains(&iid(&w,1)){return Err(bad)}
         return Ok(if function==OPEN{Request::Open(iid(&w,1))}else{Request::Close(iid(&w,1))});
     }
-    if function==ALL || function==LEGACY_ALL {
-        if b.len()!=100 || w[..7]!=[5,1,1,0x44000100,0,0x20ef0000,14]{return Err(bad)}
+    if function==ALL {
+        if b.len()!=100 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..7]!=[0x44000100,0,0x20ef0000,14]{return Err(bad)}
         let f=&w[7..21];let container=iid(f,6);let player=iid(f,12);
         let mut expected=[0u32;14];expected[2]=1;expected[8]=u32::MAX;expected[11]=u32::MAX;
         for i in [6,7,12,13]{expected[i]=f[i];}
         let tags=&b[84..98];
-        let valid_tags=tags==[2,2,2,2,2,2,0x84,0xcd,1,2,2,1,0x84,0xcd]
-            || tags==[2,2,2,2,2,2,0x82,0xcd,1,2,2,1,0x82,0xcd];
+        let valid_tags=tags==[2,2,2,2,2,2,0x84,0xcd,1,2,2,1,0x84,0xcd];
         if f!=expected || !valid_tags || b[98..]!=[0,0]
             || [0,u64::MAX,player].contains(&container) || [0,u64::MAX].contains(&player){return Err(bad)}
         return Ok(Request::Take{container,player,item:None});
-    }
-    if function==TAKE {
-        if b.len()!=284 || w[..7]!=[5,1,1,0x44000100,0,0x1f80000,51]{return Err(bad)}
-        let f=&w[7..58];let player=iid(f,2);let container=iid(f,16);let item=iid(f,28);
-        let mut expected=[0u32;51];
-        // Native InvMoveDesc repeats fromSlot at fields 1 and 39. Corpse
-        // inventory cells are zero-based; accepting only zero stranded every
-        // item after the first (including appended quest rewards).
-        if f[1]>=32 {return Err(bad)}
-        expected[1]=f[1];expected[39]=f[1];
-        for i in [0,10,13,23,25,26,35,47,49]{expected[i]=1;}
-        for i in [11,24,30,50]{expected[i]=u32::MAX;}
-        for i in [2,8,32]{expected[i]=player as u32;expected[i+1]=(player>>32) as u32;}
-        for i in [16,36]{expected[i]=container as u32;expected[i+1]=(container>>32) as u32;}
-        for i in [28,44]{expected[i]=item as u32;expected[i+1]=(item>>32) as u32;}
-        const TAGS:[u8;51]=[2,2,0x82,0xcd,2,2,2,2,0x82,0xcd,2,2,2,2,2,2,0x82,0xcd,0x82,0xcd,2,2,2,2,2,2,2,2,0x82,0xcd,1,2,0x82,0xcd,2,2,0x82,0xcd,2,2,2,2,2,2,0x82,0xcd,2,2,2,2,2];
-        // Retail InvMoveDesc writes object identities and slot/flag scalars as
-        // unsigned values. Earlier bridge builds wrote the same values signed.
-        let mut native_tags=TAGS;
-        for i in [2,8,16,28,32,36,44]{native_tags[i]=0x84;}
-        for i in [1,11,24,25,26,39,50]{native_tags[i]=4;}
-        if f!=expected || (b[232..283]!=TAGS && b[232..283]!=native_tags) || b[283]!=0 || [0,u64::MAX,player].contains(&container)
-            || [0,u64::MAX].contains(&player) || [0,u64::MAX,player,container].contains(&item){return Err(bad)}
-        return Ok(Request::Take{container,player,item:Some(item)});
     }
     Err(bad)
 }
@@ -84,11 +54,67 @@ fn list(ids:&[u64])->Vec<u8>{
     let mut b=Vec::new();write(&mut b,[5,1,1,0x44000100,0,0xffff003b,ids.len() as u32]);
     for id in ids{b.extend(id.to_le_bytes());}write(&mut b,[0]);b
 }
+/// Retail can report a per-item error while the operation as a whole succeeds.
+#[derive(Clone, Copy, Default)]
+pub struct BulkStatus {
+    pub detail: u32,
+    pub result: u32,
+}
+
+impl BulkStatus {
+    pub fn backpack_full(any_taken: bool) -> Self {
+        Self { detail: 1085, result: if any_taken { 0 } else { 1085 } }
+    }
+}
+
+/// Completed operations carry linked IID lists. An early rejection can leave both references null.
+pub fn bulk_done(container:u64, player:u64, taken:&[u64], remaining:&[u64], gold:Option<u32>, status:BulkStatus)->Result<Vec<u8>,WorldError> {
+    use ac2_net::protocol::*;
+    // Bound allocations by the wire envelope. Retail chest receipts include up to
+    // 40 IIDs in the retained captures; the authored corpse size is separate.
+    if taken.len().saturating_add(remaining.len()) > script::MAX_ARGUMENT_BYTES / 8 {
+        return Err(WorldError::LimitExceeded);
+    }
+    let (function,mut r,lists) = if let Some(amount)=gold {
+        let mut r=InvTransmuteAllDesc::new(container,player).to_reference();
+        let PackedEntry::Heap{object,..}=&mut r.entries[0] else {unreachable!()};
+        object.slots[0]=status.detail;
+        object.slots[7]=status.result;
+        object.slots[4]=amount;
+        object.tags[8]=0x84;
+        object.tags[13]=0x84;
+        (0x820e006d,r,[(2,taken),(10,remaining)])
+    } else {
+        let mut r=InvTakeAllDesc::new(container,player).to_reference();
+        let PackedEntry::Heap{object,..}=&mut r.entries[0] else {unreachable!()};
+        object.slots[0]=status.detail;
+        object.slots[5]=status.result;
+        object.tags[6]=0x84;
+        object.tags[12]=0x84;
+        (0x820e006a,r,[(8,remaining),(11,taken)])
+    };
+    if status.detail == 0 && status.result != 0 && taken.is_empty() && remaining.is_empty() {
+        return script::private_call(function,&pack_values(&[PackValue::Reference(r)]));
+    }
+    for (slot,items) in lists {
+        let handle=r.ids.len() as u32+1;
+        let PackedEntry::Heap{object,..}=&mut r.entries[0] else {unreachable!()};
+        object.slots[slot]=handle;
+        r.ids.push(handle);
+        r.entries.push(PackedEntry::Heap {
+            flags:entry_flags::LOADED|entry_flags::RECURSE|entry_flags::KIND_HEAP,
+            object:HeapObject{pkg_state_id:0,pkg_id:u32::MAX,slots:vec![],tags:vec![],
+                native:Some(NativeObject::List(ScriptList{native_type:ntype::L_LIST,items:items.to_vec()}))}
+        });
+    }
+    script::private_call(function,&pack_values(&[PackValue::Reference(r)]))
+}
+
 pub fn opened(container:u64,item:Option<u64>)->Result<Vec<u8>,WorldError>{
     opened_items(container,&item.into_iter().collect::<Vec<_>>())
 }
 pub fn opened_items(container:u64,items:&[u64])->Result<Vec<u8>,WorldError>{
-    if items.len()>32 {return Err(WorldError::LimitExceeded)}
+    if items.len()>crate::store::CHEST_ITEM_LIMIT {return Err(WorldError::LimitExceeded)}
     let mut b=script::integer(0);b.extend(list(&[]));b.extend(list(items));b.extend(script::identity(container));
     script::private_call(0x820e005d,&b)
 }
@@ -120,6 +146,7 @@ fn observed_bundle<'a>(table: &'a Bundles, random: &mut u64) -> &'a [Item] {
 #[derive(Default)]
 pub struct Catalog {
     supported: BTreeMap<u32, Item>,
+    transmutation: BTreeMap<u32, (bool, Option<u32>)>,
     custom: BTreeMap<crate::world_rules::Target, Bundles>,
     tables: BTreeMap<u32, Bundles>,
     areas: BTreeMap<(u32, u32), Bundles>,
@@ -134,6 +161,67 @@ pub struct Catalog {
     levels: BTreeMap<u32, u16>,
 }
 impl Catalog {
+    /// Resolve the two item properties against the same DAT used for play.
+    /// Missing prices retain the existing AC2E sale policy for supported items.
+    pub(crate) fn load_transmutation(&mut self, directory: &std::path::Path, definitions: impl Iterator<Item=u32>) -> io::Result<()> {
+        let dataset = ac2_dat::DatDataset::open(ac2_dat::DatOpenOptions::for_retail_install(directory))
+            .map_err(io::Error::other)?;
+        let store = ac2_db::ResourceStore::new(dataset);
+        if !ac2_db::install_ac2_property_types(&store).map_err(io::Error::other)? {
+            return Err(io::Error::other("Missing inventory master property table"));
+        }
+        for definition in definitions {
+            let mut did = definition;
+            let mut quest = None;
+            let mut price = None;
+            for _ in 0..32 {
+                let resource = ac2_db::TypedResourceRef::new(ac2_dat::DatFileKind::Portal, ac2_core::DataId::new(did), 0);
+                let Ok(Some(entity)) = store.load_cached_packed::<ac2_assets::Ac2EntityDesc>(resource) else { break };
+                if let Some(bytes) = &entity.properties {
+                    let Ok(groups) = ac2_db::read_ac2_property_groups(&mut ac2_dat::ArchiveCursor::new(bytes)) else { break };
+                    for property in groups.iter().filter(|g| g.name == 0x4000000b).flat_map(|g| &g.properties) {
+                        match property.name {
+                            0x41000279 if quest.is_none() => quest = property.word().map(|v| v != 0),
+                            0x4100009c if price.is_none() => price = property.word(),
+                            _ => {}
+                        }
+                    }
+                }
+                match entity.data.map(|id| id.raw()) {
+                    Some(parent) if parent >> 24 == 0x47 => did = parent,
+                    _ => {
+                        self.transmutation.insert(definition, (quest.unwrap_or(false), price));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transmute_items(&self, items: &[Item]) -> io::Result<(Vec<(u64, u32)>, u32, BulkStatus)> {
+        let mut ids = Vec::new();
+        let mut total = 0u32;
+        let mut detail = 0;
+        for item in items {
+            let Some(&(quest, value)) = self.transmutation.get(&item.definition) else { continue };
+            if quest || matches!(item.definition, crate::shelter::TOOL | crate::shelter::GLYPH)
+                || self.foundry_key_requirement(item.definition).is_some() {
+                detail = 1105;
+                continue;
+            }
+            // Unknown and valueless items stay in place.
+            let Some(unit) = value.or_else(|| crate::merchants::sale_value(item).map(|(_, unit)| unit))
+                .filter(|v| (1..=i32::MAX as u32).contains(v)) else { continue };
+            let overflow = || io::Error::other("Transmutation value exceeds the supported amount.");
+            let amount = unit.checked_mul(item.quantity).ok_or_else(overflow)?;
+            total = total.checked_add(amount).ok_or_else(overflow)?;
+            ids.push((item.id,amount));
+        }
+        let result = if ids.is_empty() { detail } else { 0 };
+        Ok((ids, total, BulkStatus { detail, result }))
+    }
+
     pub(crate) fn foundry_key_requirement(&self, definition: u32) -> Option<(u32,u32)> {
         self.trophies.key_requirements.get(&definition).copied()
     }
@@ -373,7 +461,7 @@ impl Loot {
         if let Some(reward)=self.rewards.get(&container).filter(|r|r.expires>now){return reward.items.len()}
         if self.random==0 {self.random=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 ^ container;}
         let mut items=self.catalog.roll_at_level(container,entity,level,spawn.map(|p|p.cell),ai,&mut self.random);
-        items.retain(|i|!matches!(i.definition,crate::esper_camp::BONE|crate::warder_notebook::NOTEBOOK|crate::arwic_mines::HAMMER|crate::omishan_collection::RAWHIDE|crate::omishan_collection::LEATHER));
+        items.retain(|i|!matches!(i.definition,crate::shelter::TOOL|crate::shelter::GLYPH|crate::esper_camp::BONE|crate::warder_notebook::NOTEBOOK|crate::arwic_mines::HAMMER|crate::omishan_collection::RAWHIDE|crate::omishan_collection::LEATHER));
         if let Some(spawn) = spawn.filter(|_| !ai.loot_proof && self.catalog.loaded()) {
             use crate::world_rules::Target;
             if !self.catalog.custom.contains_key(&Target::Actor(container)) && !self.catalog.custom.contains_key(&Target::Entity(entity)) {
@@ -412,8 +500,14 @@ impl Loot {
         Some(result)
     }
     pub fn inspect_item(&self,item:u64,owner:u64,now:u64,visible:impl Fn(u64)->bool)->Option<&Item>{
-        self.rewards.iter().filter(|(container,r)|r.expires>now&&visible(**container))
-            .find_map(|(_,r)|r.items.iter().find(|i|i.id==item && if r.reserved.contains(&i.id){r.owner==owner}else{r.recipients.contains(&owner)}))
+        self.contained_item(item,owner,now,visible).map(|(_,entry)|entry)
+    }
+    pub fn contained_item(&self,item:u64,player:u64,now:u64,visible:impl Fn(u64)->bool)->Option<(u64,&Item)> {
+        self.rewards.iter().filter(|(_,r)|r.expires>now).find_map(|(&container,r)| {
+            let entry = r.items.iter().find(|i|i.id==item)?;
+            let eligible = if r.reserved.contains(&item) {r.owner==player} else {r.recipients.contains(&player)};
+            (eligible && visible(container)).then_some((container,entry))
+        })
     }
     pub fn contains(&self,container:u64,now:u64)->bool{self.rewards.get(&container).is_some_and(|r|r.expires>now)}
     pub fn remove(&mut self,container:u64){self.rewards.remove(&container);}
@@ -693,8 +787,15 @@ mod tests {
         assert!(loot.get(21,7,200).is_some());loot.remove(21);assert!(loot.get(21,7,200).is_none());
     }
     #[test]
+    fn container_selectors_match_retail_update_open() {
+        let corpse = 0x8130_0000_0000_0001;
+        let iid = script::identity(corpse);
+        assert_eq!(decode(0x820e0047, &iid).unwrap(), Request::Open(corpse));
+        assert_eq!(decode(0x820e000c, &iid).unwrap(), Request::Close(corpse));
+    }
+    #[test]
     fn malformed_container_requests_cannot_supply_inventory_authority(){
-        for f in [OPEN,CLOSE,TAKE,ALL,TRANSMUTE,LEGACY_ALL,LEGACY_TRANSMUTE] {for n in 0..300{assert!(decode(f,&vec![0;n]).is_err());}}
+        for f in [OPEN,CLOSE,ALL,TRANSMUTE] {for n in 0..300{assert!(decode(f,&vec![0;n]).is_err());}}
         let b=script::identity(21);assert_eq!(decode(OPEN,&b).unwrap(),Request::Open(21));
         assert!(decode(OPEN,&script::identity(0)).is_err());
     }
@@ -709,14 +810,17 @@ mod tests {
         let all=fixture(include_str!("../tests/fixtures/InvTakeAllDesc.txt"));
         let transmute=fixture(include_str!("../tests/fixtures/InvTransmuteAllDesc.txt"));
         let take=fixture(include_str!("../tests/fixtures/InvMoveDesc.txt"));
-        assert!(handles(ALL,&all) && handles(TRANSMUTE,&transmute));
+        assert!(handles(ALL) && handles(TRANSMUTE));
         assert_eq!(decode(ALL,&all).unwrap(),Request::Take{container,player,item:None});
         assert_eq!(decode(TRANSMUTE,&transmute).unwrap(),Request::Transmute{container,player});
-        assert_eq!(decode(TAKE,&take).unwrap(),Request::Take{container:0x8000000000000789,player,item:Some(container)});
+        assert!(decode(0x820e0036,&take).is_err());
+        for (wrapper,args) in [(0x820e0069,&all),(0x820e006e,&transmute)] {
+            assert!(!handles(wrapper));
+            assert!(decode(wrapper,args).is_err());
+        }
         // Amount/price/flags and duplicated identities are still authoritative.
         for (function,b,fields) in [(ALL,&all,&[0,1,2,3,4,5,8,9,10,11][..]),
-            (TRANSMUTE,&transmute,&[0,1,2,3,4,5,6,7,10,11,12][..]),
-            (TAKE,&take,&[1,2,8,10,11,16,24,28,32,36,39,44,50][..])] {
+            (TRANSMUTE,&transmute,&[0,1,2,3,4,5,6,7,10,11,12][..])] {
             for &field in fields {
                 let mut invalid=b.clone();invalid[28+field*4]^=1;
                 assert!(decode(function,&invalid).is_err(),"{function:x} field {field}");
@@ -726,33 +830,67 @@ mod tests {
         }
     }
     #[test]
-    fn single_item_loot_accepts_all_native_source_slots_but_not_mismatched_copies() {
-        let player=7u64;let corpse=0x8140000000000021u64;let item=0x8181000000000001u64;
-        let packet=|slot:u32| {
-            let mut b=Vec::new();write(&mut b,[5,1,1,0x44000100,0,0x1f80000,51]);
-            let mut f=[0u32;51];
-            for i in [0,10,13,23,25,26,35,47,49]{f[i]=1;}
-            for i in [11,24,30,50]{f[i]=u32::MAX;}
-            for (indices,id) in [(&[2,8,32][..],player),(&[16,36][..],corpse),(&[28,44][..],item)] {
-                for &i in indices {f[i]=id as u32;f[i+1]=(id>>32) as u32;}
+    #[ignore = "Set AC2_INVENTORY_REPLAY to the output of Network/prepare_inventory_replay.py"]
+    fn stock_bulk_wire_matches_recorded_inventory() {
+        use ac2_net::protocol::*;
+        let file=std::env::var_os("AC2_INVENTORY_REPLAY").unwrap();
+        let trace:serde_json::Value=serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let mut compared=0;
+        for case in trace["cases"].as_array().unwrap() {
+            let b:Vec<u8>=serde_json::from_value(case["wire"].clone()).unwrap();
+            let f=u32::from_le_bytes(b[4..8].try_into().unwrap());
+            if f==CLOSE || f==crate::inventory_request::MOVE {
+                crate::script::decode(f,&b[12..]).unwrap_or_else(|e|
+                    panic!("{}:{} selector {f:08x}: {e:?}",case["capture"],case["ordinal"]));
+                compared+=1;continue;
             }
-            f[1]=slot;f[39]=slot;write(&mut b,f);
-            b.extend([2,2,0x82,0xcd,2,2,2,2,0x82,0xcd,2,2,2,2,2,2,0x82,0xcd,0x82,0xcd,2,2,2,2,2,2,2,2,0x82,0xcd,1,2,0x82,0xcd,2,2,0x82,0xcd,2,2,2,2,2,2,0x82,0xcd,2,2,2,2,2,0]);b
-        };
-        for slot in [0,1,2,31] {
-            let b=packet(slot);assert!(handles(TAKE,&b));
-            assert_eq!(decode(TAKE,&b).unwrap(),Request::Take{container:corpse,player,item:Some(item)});
+            let values=unpack_values(&b[12..]).unwrap();
+            let [PackValue::Reference(r)]=values.as_slice() else {panic!("inventory descriptor")};
+            let PackedEntry::Heap{object,..}=&r.entries[0] else {panic!("root")};
+            if f==0x820e0036 {
+                assert!(matches!(crate::script::decode(f,&b[12..]).unwrap(),
+                    crate::script::Request::InventoryDrop(_) | crate::script::Request::ChestMove(_) | crate::script::Request::InventoryGive(_)));
+                compared+=1;continue;
+            }
+            let transmute=match object.pkg_id {0x20ef=>false,0x234b=>true,_=>continue};
+            if b[..4]==0x10053u32.to_le_bytes() {
+                assert!(decode(f,&b[12..]).is_ok());compared+=1;continue;
+            }
+            let list=|slot:usize| {
+                if object.slots[slot]==u32::MAX {return &[][..];}
+                let index=r.ids.iter().position(|id|*id==object.slots[slot]).unwrap();
+                let PackedEntry::Heap{object,..}=&r.entries[index] else {panic!("list")};
+                let Some(NativeObject::List(list))=&object.native else {panic!("IID list")};
+                list.items.as_slice()
+            };
+            let s=&object.slots;
+            let (source,owner,taken,left)=if transmute {(8,13,2,10)} else {(6,12,11,8)};
+            let status=BulkStatus{detail:s[0],result:s[if transmute {7} else {5}]};
+            let mut wire=bulk_done(iid(s,source),iid(s,owner),list(taken),list(left),transmute.then_some(s[4]),status).unwrap();
+            // Only the handle table and linked handle values are VM-local.
+            let handles_end=20+r.ids.len()*4;
+            wire[20..handles_end].copy_from_slice(&b[20..handles_end]);
+            for slot in [taken,left] {
+                if object.slots[slot]==u32::MAX {continue;}
+                let at=handles_end+16+slot*4;
+                wire[at..at+4].copy_from_slice(&b[at..at+4]);
+            }
+            let difference=wire.iter().zip(&b).position(|(a,b)|a!=b);
+            assert!(difference.is_none() && wire.len()==b.len(),
+                "{}:{} first difference at {:?}, produced {:?}, captured {:?}, lengths {}/{}",
+                case["capture"],case["ordinal"],difference,difference.map(|i|wire[i]),
+                difference.map(|i|b[i]),wire.len(),b.len());
+            compared+=1;
         }
-        assert!(decode(TAKE,&packet(32)).is_err());
-        assert!(decode(TAKE,&packet(u32::MAX)).is_err());
-        let mut b=packet(2);b[(7+39)*4..(7+40)*4].copy_from_slice(&0u32.to_le_bytes());
-        assert!(decode(TAKE,&b).is_err());
+        assert!(compared>0);
+        println!("Compared {compared} stock requests and replies");
     }
+
     #[test]
     fn transmute_rejects_client_price_and_identity_tampering(){
         let mut b=Vec::new();write(&mut b,[5,1,1,0x44000100,0,0x234b0000,15]);
         write(&mut b,[0,0,u32::MAX,1,0,0,0,0,21,0,u32::MAX,0,0,7,0]);
-        b.extend([2,2,1,2,2,2,2,2,0x82,0xcd,1,2,2,0x82,0xcd,0]);
+        b.extend([2,2,1,2,2,2,2,2,0x84,0xcd,1,2,2,0x84,0xcd,0]);
         assert_eq!(decode(TRANSMUTE,&b).unwrap(),Request::Transmute{container:21,player:7});
         for slot in [0,1,4,5,6,7,10,11,12]{let mut tampered=b.clone();tampered[28+slot*4]^=1;assert!(decode(TRANSMUTE,&tampered).is_err());}
         b[28+8*4]=7;assert!(decode(TRANSMUTE,&b).is_err());

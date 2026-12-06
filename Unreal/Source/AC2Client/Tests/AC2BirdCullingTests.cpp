@@ -55,7 +55,7 @@ bool FAC2BirdWingTest::RunTest(const FString&)
             if(Preview)State->Assets->SetPreviewLighting(Lighting,FTransform::Identity);
             // Native small flying bird: five-bone setup 04000003, wing material 31000005.
             TestTrue(TEXT("Draw native scenery bird"),State->Assets->DrawModel(0x1f000003,State->Model,Root));
-            if(!Preview)UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&){return false;});
+            if(!Preview)UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&,uint32){return false;});
             TestTrue(TEXT("Bird has its native animation"),State->Assets->AnimationCount()>0);
             State->Bounds=State->Assets->ModelBounds();
             auto* Camera=World->SpawnActor<AActor>();

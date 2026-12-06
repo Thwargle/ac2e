@@ -1,47 +1,16 @@
-# GUN networking and adapter protocol
+# GUN networking and capture replay
 
 ## Compatibility status
 
-The AC2E Unreal client uses the authenticated game connection for Social →
-Friends. The server opens the account's roster even when the optional adapter
-is disabled. It validates character names on add, stores the list in
-`gun-users.json` and sends presence changes to subscribed clients. Open the
-Friends tab to view online and offline friends, add a selected player, remove
-a saved friend or set your availability.
+Retail GUN uses a separate DirectPlay 8 session. AC2E currently supports
+offline decoding of that transport. The Friends panel reports that the service
+is unavailable. Existing `gun-users.json` files stay on disk for future use.
 
-For separate TCP/XML adapter clients, `--gun-adapter-bind ADDR` enables a
-listener and `--gun-bind ADDR` remains an alias. Both accept `off`. The adapter
-shares the world server's roster store. A local development address is
-`127.0.0.1:12310`.
-
-The original client uses `-gunserver` and `-gunport` with its own
-`GunDll.dll` DirectPlay 8 session. Stock DLL authentication on AC2E and
-Icefire Friends support remain unimplemented.
-
-## AC2E game connection
-
-The network bridge sends an AC2E private script request (`0x7EAC2001`); the
-server delivers replies and updates as ordered private script events
-(`0x7EAC2002`). The argument bytes contain the original little-endian
-`0xC350` opcode and NUL-terminated GUN XML. The bridge selects this path only
-for AC2E. The shared parser/encoder lives in `Network/GunFriends`.
-
-- `GetFriendsList` returns a complete `GetFriendsListRes` with `Cnt` and
-  `FriendStatus` children. Each entry carries `User`, `Mode` and `Location`.
-- `FriendAdd` and `FriendDelete` use `User`. The result echoes `Cx` and gives
-  an `HR` outcome. The client uses the context to identify the original
-  operation. Both `Cx` and `HR` are hexadecimal.
-- `FStart` replaces the roster. `FriendStat` updates a member's presence and
-  may carry a location. Counts, modes and flag values are decimal.
-- The Friends availability selector uses `Flags`, state word 1. The request
-  uses `Word`; `FlagsRes` returns `WhichFlag`. Available, away and unavailable
-  use state values 1, 2 and 4. In-game presence also carries the game bit.
-
-The server derives the roster owner from the authenticated world session.
-The roster supports 256 entries. Each encoded snapshot must also fit the
-64 KiB world message including its 12-byte script header. Legacy adapter
-locations can be omitted from a large world snapshot to preserve its names
-and availability values.
+The world listener and client have retired the AC2E-only friend selectors
+`0x7EAC2001` and `0x7EAC2002`. Both legacy adapter bind flags accept `off`.
+Specifying an address produces a startup error. The original application
+messages include `GetFriendsList`, `FriendAdd`, `FriendDelete`, `Flags`,
+`FStart` and `FriendStat`. The offline decoder lives in `Network/GunFriends`.
 
 ## Retail evidence reviewed (2026-10-31)
 
@@ -164,79 +133,12 @@ child `Val` fields. Finally wire the client callbacks and test a real DLL login,
 friends/ignore changes, presence, tells, packet loss, reconnect and shutdown.
 The captures support this work, but do not by themselves establish the full
 crypto, COM ABI, or reliable-session implementation. The native frame decoder
-is used by the offline replay. The AC2E world gateway uses its application
-messages. Signed DirectPlay connections and native ticket authentication remain
+is used by the offline replay. Signed DirectPlay connections and native ticket authentication remain
 unimplemented.
 
-## Custom adapter framing
+## Historical AC2E adapter
 
-TCP. A frame is a big-endian `u32` payload length (1 to 65536), then that many bytes of UTF-8:
-one XML element. Attributes use double quotes and `&amp; &lt; &gt; &quot;` plus `&#N;` for control
-characters. No declaration, comments or text; children are flat (one level). Requests carry
-`seq="N"` and the answer echoes it. `hr` is `0x%08X`, the `ZT_*` HRESULT (0 is success).
-
-Synthetic adapter frame (`FriendAdd`, seq 3; not a retail capture):
-
-```
-00 00 00 24  <FriendAdd Name="Bob@AC2e" seq="3"/>   (length 0x24 = 36 bytes of text)
-```
-
-## Custom adapter messages
-
-Some element names resemble retail, but fields, correlation and payloads below
-belong to the custom adapter. The formerly cited `decompiled-pdb/gundll/gun_messages.csv`
-is not available in this checkout and is not evidence for this implementation.
-
-| Client sends | Server answers | Notes |
-|---|---|---|
-| `<Connect ProtoVer="1"/>` | `<ConnectRes hr Random="32 hex"/>` | no `seq`; the client then raises `ConnectEv` itself |
-| `<PresentTicketCmd seq Ticket="hex"/>` | `<PresentTicketRes seq hr Status="0" Account/>` | then `<FStart>` with `<Friend/>` children when the account has friends |
-| `<ReleaseTicketCmd seq/>` | `<ReleaseTicketRes seq hr/>` | |
-| `<GetFriendsList seq/>` | `<GetFriendsListRes seq hr><Friend Name Mode Location/>...` | |
-| `<FriendAdd seq Name/>` / `<FriendDelete seq Name/>` | `<FriendAddRes seq hr/>` / `<FriendDeleteRes seq hr/>` | add also pushes `<FriendStat/>` for the new friend |
-| `<GetIgnoredList seq/>` | `<GetIgnoredListRes seq hr><Ignored Name/>...` | |
-| `<IgnoredAdd seq Name/>` / `<IgnoredDelete seq Name/>` | `<IgnoredAddRes/>` / `<IgnoredDeleteRes/>` | |
-| `<Flags seq Op Which Flags/>` | `<FlagsRes seq hr WhichFlag Flags/>` | Op 0 get, 1 set, 2 clear; Which 0 control, 1 state |
-| `<SetLoc seq Flags Location/>` | `<SetLocRes seq hr/>` | the presence mode bits and a place |
-| `<SendToUserEx seq Name Text Flags/>` | `<SendToUserExRes seq hr/>` | the target gets `<UTellEv From Text Flags/>` |
-
-Server events (no `seq`): `<FStart>` (friends snapshot), `<FriendStat Name Mode Location/>` (a
-friend's mode or location changed), `<UTellEv From Text Flags/>`.
-
-Any request before a successful ticket is answered `<NameRes hr="0xC112080B"/>` (`ZT_E_NOT_TICKETED`).
-Mode bits: 1 logged in, 2 away, 4 do not disturb, 8 in game, 16 in chat. A session's mode is its
-`SetLoc` flags plus 1; a character in the world adds 1 and 8.
-Error codes used: `ZT_E_ALREADY_IN_LIST` 0xC1121009, `ZT_E_NOT_IN_LIST` 0xC1121401,
-`ZT_E_AUTH_INVALID_TICKET` 0xC1120806, `ZT_E_ALREADY_TICKETED` 0xC112080C, `ZT_E_INVALID_USER`
-0xC1120012 (tell to someone not here), `ZT_E_INVALID_NAME_LENGTH` 0xC1120019, `ZT_E_TOO_MANY`
-0xC112001A, `ZT_E_INVALID_ARG` 0xC1120013.
-
-## Identity and presence
-
-A ticket is the opaque bytes the client presents. Developer mode (no account store, loopback bind
-only): the account name. With `--auth-data` or `--local-accounts`: `account:token`, a token from the
-account store (`tickets/`), spent once and bound to the connecting IP.
-
-The adapter carries these values in plaintext TCP (hex is encoding, not
-encryption). Use loopback or a protected tunnel for remote development. The
-game login and adapter require separately issued tokens because each is spent
-once; the launcher does not currently obtain an adapter ticket or connect to it.
-
-Friends are keyed by the part of `Name@World` before the `@`, case-insensitive; names come back as
-stored. This adapter has one local world's identity space: it does not route across
-worlds, and changing `@World` does not select another server. A name is online when a GUN session of that account exists, or a character of that name is
-in the world on this server (then its owner's sessions supply away/do-not-disturb). Lists persist in
-`gun-users.json` in the data directory.
-
-ReleaseTicket clears the session identity; further protected requests require a new ticket.
-An ignored character name also blocks tells from its owning account. List changes are
-acknowledged only after persistence succeeds (`0x80004005` on failure). Socket output uses
-bounded queues; slow readers are disconnected without blocking the game loop. Incomplete
-frames expire after ten seconds, and unauthenticated sessions after thirty seconds.
-
-## Not implemented
-
-Native UDP/session/crypto/ticket compatibility, client adapters, cross-world
-routing, chat rooms (`JoinRoom`, `SendToRoomEx`, ...), accounts, news, personas,
-support and matchmaking messages. The captured game chat path must be audited
-separately; a working adapter tell does not prove retail chat routing.
+The former TCP adapter used length-prefixed messages and an AC2E account ticket.
+Its roster and test fixtures document earlier emulator behavior. Production
+builds expose only the native capture decoder. Existing roster files can be
+preserved when upgrading.

@@ -348,13 +348,143 @@ The work still needed before calling this a fully functional game includes:
   Stock and Icefire reports and frame evidence are under
   `Saved/IcefireInteraction/render-story-*` and
   `Unreal/Saved/Screenshots/StoryMissiles/` (ignored by Git).
-- **Unresolved:** the reported Icefire corpse GUID errors and Shelter Scout
-  missing replies have not been reproduced or fixed by this offline pass.
-  Requests match the installed DAT constructors; that does not establish
-  correct state/timing or server behavior. Future client GUID-error logs now
+- The initial constructor checks left the corpse errors and Scout dialogue
+  unresolved. The subsequent capture comparison below identified differences
+  in object movement, single-item pickup and the NPC recipient field. Client GUID-error logs
   include the last twelve whitelisted gameplay requests with timestamps and
   numeric object IDs, excluding credentials, names and chat. No live Icefire
   login or player message was performed in this pass.
+
+### Icefire Human tutorial in 0.11.5
+
+One continuous retail session now covers the Human route from the Drudge Digger
+to the overworld. The source is `pkt_2017-1-22_1485083221_log.pcap`, SHA-256
+`5a53b1c9ac8c50b0d6cf8aaf318d5efb9e5b4e97121dcf2e199c047b108ae407`.
+The following numbers are zero-based reassembled game-message ordinals. The
+replay compares complete outbound script descriptors after remapping VM-local
+reference indices. It feeds the recorded replies through the native-profile
+bridge decoder. The English strings below come from the Icefire installation.
+
+1. **Drudge and tool, messages 1040–1080.** The Digger has a distinct corpse
+   in cell `0298010B`. Opening the corpse lists the Imbued Digging Tool
+   (`47001AF1`). The client uses the contained item's instance with no target
+   (`82160016`). The server sends an approach and stop, advances quest
+   `40000088` to phase 4, then confirms the same item moved from corpse to
+   backpack with status 0 and direction 20. The reported Icefire room is
+   `0299010B`. In Icefire's `cell_1.dat`, the Digger room, Scout room, portal
+   room and vault (suffixes `010B`, `0112`, `0118` and `014D`) have identical
+   payloads in blocks `0298` and `0299` after the four-byte record ID.
+2. **Scout, messages 1338–1391.** Talking to the Scout and giving her the tool
+   are separate actions. The give (`820E0036`) carries the same tool instance,
+   the player's confirmed bag slot, quantity one, and the Scout's instance
+   (`47002E03`, recipient type `0002004F`). The server confirms direction 36,
+   sends the Scout's acknowledgement (`25002884/11DED2D4`), grants three
+   distinct items, and advances the journal to phase 5, “Fight the Drudge
+   Sentinels.” The DAT also has the Guard referral. The successful hand-in
+   selects a different line.
+3. **Glyph, messages 1904–2310.** Taking the Sentinel's Menhir Glyph
+   (`47001AED`) advances phase 6. Using the backpack glyph with the Menhir
+   Portal (`47001CE8`) as its single target advances phase 7. The server
+   places the player in the vault (`0298014D`), consumes the same glyph and
+   returns success. The client UI test exercises double-clicking the glyph and
+   then clicking the portal.
+4. **Shard, messages 2346–2679.** Speaking to the Advance Shelter Scout advances
+   phase 8. Using the Menhir Shard (`47001BFF`) itself with no target starts
+   scene `40000021`. The server moves the same player outdoors to `75B90031`
+   and marks the shelter quest complete. The client subsequently acknowledges
+   the scene. An older Human recording ends in `74BA0008`. The destination is
+   supplied by the server in both recordings.
+
+Independent retail recordings cover a Digger kill in `combat/brief.fight.1.elog`,
+single-item looting in `quests/quest.step.begin.brief.fight.item.loot.msgbox.elog`,
+and an NPC gift in `quests/ac2_quest_stepp_itemgive_to_npc_with_lvlup.elog`.
+The gift descriptor agrees with retail `gm3DItemsUI` and the Icefire
+`CInventorySystem` bytecode. Loot All uses a separate `820E0068` request in
+`combat/brieft.fight.and.loot.elog`.
+
+**Opening and closing a corpse.** In the January 2017 capture, client messages
+1055 and 1904 use the Digger and Sentinel corpses with no target (`82160016`).
+The server replies with contents (`820E005D`). Closing the loot window sends
+`820E000C` with the corpse IID (1082 and 1942) and receives `820E0060` for
+the same IID (1084 and 1944). The December 2005 quest-item capture has the
+same exchange at messages 116, 157, 187 and 189. In both installed DATs,
+`gmCWInterface::UpdateOpen(true)` sends `820E0047` for an explicit open,
+and `UpdateOpen(false)` sends `820E000C`. The 2005 sample can be added to
+the replay below with `--loot-2005 <path-to-quest.step.begin.brief.fight.item.loot.msgbox.elog>`.
+
+**Reported errors.** In Icefire's usage table, 57 means the approach to the item
+failed (`25000014/C88E374B`). In the inventory table, 1047 means that the
+item was absent from the specified source container (`250004A9/C05FD0FE`).
+Neither occurred in the January 22 tutorial recording. The retained Icefire
+client log `AC2Play-20261125-022543` records a 57 during an overworld session.
+A separate January 16 retail capture links a 57 to an overworld object use in
+block `9CBE`. Neither identifies the reporter's transaction. The available
+play logs contain neither of the reported GUIDs nor a matching 1047 reply.
+Tests inject both rejections during a pending pickup and check retry and
+ownership handling.
+
+The instrumented 0.11.5 client writes `ShelterIntro-*.log` during the tutorial.
+The Windows launcher uses `%LOCALAPPDATA%\AC2Unreal\Saved\Logs` and the Linux
+launcher uses `~/.config/Epic/AC2Unreal/Saved/Logs/`. For a failure report,
+attach the file from that session.
+Each request line records the quest phase, item instance and template, source
+and destination containers, bag slot, actual recipient, and Scout instance
+where applicable. A transfer reply records both item IDs when a stack splits.
+Use the reply's `requests=` field to find the numbered send and its original
+phase, even if the player has since closed the corpse or selected another NPC.
+The numbers are assigned by the client. Identical outstanding requests are
+listed together. Missing ownership or target fields are marked partial when
+one request fits. A GUID-only server notice has no request assignment.
+A `local_refusal` identifies an attempt stopped before sending.
+
+**Reproduce offline.** From the client checkout, prepare the reviewed subset
+of the external recording in an existing local output directory and run the
+opt-in bridge test.
+
+```powershell
+python Network/prepare_human_intro_replay.py <path-to-the-pcap> Saved/human-intro-replay.json
+$env:AC2_HUMAN_INTRO_REPLAY = (Resolve-Path Saved/human-intro-replay.json).Path
+cargo test --locked --manifest-path Network/Bridge/Cargo.toml --bin ac2-network-bridge recorded_human_intro_matches_pickup_gift_glyph_and_exit -- --ignored
+```
+
+Before the diagnostic change, the installed Windows 0.11.5 game and network
+bridge matched the original Shipping artifacts by SHA-256. Ten Unreal automation tests passed with the Icefire DATs,
+covering backpack input, inventory ordering, the journal, glyph targeting, the
+shard camera and portal arrival. The replay establishes the recorded retail
+server's decisions and the client's handling of them. The public Icefire
+server's quest decision for the affected character remains unknown.
+
+### AC2E comparison with the Human recording
+
+The stock and Icefire DATs use different templates for the same interaction.
+The stock Digging Tool is `47001587` and the Scout is `47001580`. Their Icefire
+counterparts are `47001AF1` and `47002E03`. The bridge reads the active
+DAT's inventory script packages for bulk loot, transmutation, and stopping an
+attack. Account-service authentication alone does not identify the DAT family.
+
+AC2E puts the tool and glyph in the eligible killer's corpse loot. Taking the
+listed item, giving the tool, using the glyph on the portal and using the shard
+are distinct actions. The journal reports phases 3–8 along that route and phase
+0 on completion. It reconstructs the tool and glyph objectives from saved
+inventory on login. The stock quest keeps its existing AC2E journal identity.
+The server validates the actual backpack slot, item, recipient, range, and
+quest state before exchanging the tool for three potions. The Scout replies by
+localized tell. The client records the teller IID supplied by the server.
+
+Both server profiles use the contained item's native Use request. AC2E also
+accepts a conversation hand-in for clients that predate giving. Its corpse
+currently reuses the dead creature instance and its temporary loot IID changes
+on pickup. The move receipt includes both the corpse item and the owned item so
+reports can be followed across that change.
+
+`Network/test_starters.py` exercises this sequence on loopback with the stock
+DAT. For the independent capture check, run `Network/prepare_human_intro_replay.py`
+with the recording and a local output path, set `AC2_HUMAN_INTRO_REPLAY` to
+that output, and run the ignored bridge test
+`recorded_human_intro_matches_pickup_gift_glyph_and_exit` and server test
+`recorded_scout_gift_decodes_and_returns_the_captured_receipt`. The latter
+compares the pickup and Scout receipts byte for byte apart from the VM's local
+reference ID.
 
 ## Verification and reproduction
 
@@ -554,3 +684,174 @@ Limits: no live Icefire connection was made. The GUID correlation does not prove
 that examination caused the server exception, nor that every Drudge death or
 loot transaction is fixed. Icefire's exception trace for that GUID is still
 needed to determine the underlying server failure.
+
+## Retail inventory packet comparison, November 27, 2026
+
+The local capture sweep deduplicated 773 files by SHA-256. The reassembler
+recovered application messages from 760. It reported 17,260 invalid fragment
+bounds, 915 incomplete assemblies at end of file and three unsupported
+containers. The two client/server script envelopes accounted for 90 distinct
+request selectors and 125 reply selectors. The numbers below apply
+to recovered messages in these inputs. They do not establish what the entire
+shutdown archive contains.
+
+- All 655 captured ground-drop requests used `0x820e0036`, move type 33, a
+  zero target IID and destination slot zero. AC2E now uses its authoritative
+  player position for placement. A checked-in request/reply pair from
+  `dropping.item.elog` verifies the type-33 `0x820e005e` receipt.
+  The 374 observed NPC gifts used move type 36. The bridge now builds the
+  same drop and gift descriptors for both login paths.
+- A corpse opens with `Use` on the corpse IID. Picking up one item sends
+  `Use` on that item's IID with target zero. Closing sends `0x820e000c`
+  with the container IID. The sweep counted 2,286 closes. Both normal double-click and the explicit
+  bridge open command send Use. The bridge and AC2E
+  have retired the HTTP login flag that previously selected the single-item
+  pickup protocol.
+- All 1,626 backpack rearrange requests used the same 51 field tags. Source
+  slot and quantity are typed unsigned even at slot zero or quantity one.
+  The request leaves icon, definition and physical appearance unset. Retail
+  sends counts up to 100,000 on ground drops. AC2E now decodes the full wire
+  quantity and validates against its inventory when applying the request.
+  Saved quantities are 32-bit and AC2E has 78 backpack slots.
+- The sweep found 166 take-all requests, 25 Legions transmute-all requests
+  and 3,384 Icefire transmute-all requests. The shared selector numbers have
+  different meanings across the two WLibs. AC2E uses the Legions selectors.
+  The bridge verified 12,091 captured inventory messages. The AC2E comparison
+  covered 5,016 applicable messages, validating request decoding and reproducing
+  the reply payloads after substituting the capture's VM handles. The replay
+  includes complete and partial results, independent per-item and operation
+  codes, retained items, and an early rejection with null list references.
+- All 42 recovered character-creation submissions used queue 4. The bridge
+  selects that queue for character creation and uses the codec's queue for
+  other messages. An equip reply can contain a nonzero value in slot zero
+  during a successful equipment swap. The bridge now reads the equipped
+  location and no longer reports that value as a rejection.
+- Eleven backpack-to-chest deposits used move type 34. The retained examples include
+  `dropping.item.into.chest.elog` and `drop.item.into.chest.and.pick.it.up.again.elog`.
+  The two recorded recipient types are `0x103` and `0x20103`.
+  Four deposits moved 100,000 units. Single-item pickup used `Use` on the
+  stored IID and a type 20 move receipt. AC2E journals each whole-stack
+  transfer between the backpack and an open, unlocked placed chest. The
+  server honors `Container_MaxItems` in the DAT (40, 50 or 100 on the
+  placed chest templates with overrides). It uses a local replication bound
+  of 256 when that property is absent. The Legions DATs give
+  24 materials an individual stack limit of 1,000,000.
+  `Network/test_chest_storage.py` exercises shared visibility, journal
+  compaction, restart and pickup by a second player over loopback UDP.
+- The Icefire capture set contains 159 Take All requests / 157 replies
+  (`820E0068` / `820E006C`) and 3,384 Transmute All requests / 3,375
+  replies (`820E0065` / `820E006A`). Legions contains seven Take All
+  exchanges (`820E0068` / `820E006A`) and 25 Transmute All exchanges
+  (`820E006C` / `820E006D`). These are observed messages from 760 readable
+  captures out of 773 distinct files.
+- In the Legions capture with SHA-256 beginning `589419aa`, Take All moves
+  five items, returns 33 individual type-20 move failures (1085, target slot
+  78), then reports detail 1085 and overall success with both IID lists.
+  Both DATs map 1085 to backpack capacity (`250004A9/1DD93C43`) and 1105
+  to quest-item protection (`250004A9/3BA435C6`). The fully occupied AC2E
+  test applies the recorded all-items-refused convention to 1085. The replay
+  contains no Take All completion with overall status 1085.
+- `ac2_loot_allmoney_btn.elog` shows a contain event, a type-20 money-bag
+  move, a gold balance update and an item removal for each sale, followed by
+  the bulk result and backpack contents. AC2E now commits placed-chest bulk
+  moves in one journal record. It reads the DAT item value and quest flag,
+  uses an existing AC2E sale price where the DAT value is absent, and retains
+  items without a supported price. A full pack can transmute eligible items
+  without allocating a slot. The bridge distinguishes money-bag moves from
+  acquisitions and decodes the receipt's gold amount. The Icefire capture
+  `quest bestow.pcapng` also records the money-bag move. The per-item
+  wire fixtures include both DAT families.
+  `Network/test_chest_storage.py` exercises partial and full packs, a second
+  viewer, retained quest loot, retries and restart over local UDP.
+- Partial chest deposits use the same quantity-bearing type-34 request. Across
+  the 11 captured deposits, ten Legions replies and one Icefire reply moved a
+  whole stack or item with its original IID. The Icefire request/reply is
+  69680/69688 in `pkt_2017-1-26_1485420790_log.pcap`. Its optional second
+  heap object is present in the retail reply. Running the constructor and
+  move-type setter on both installed DATs reproduced the 70,001-unit request
+  used by the regression. The test supplies the captured recipient type and
+  normalizes the VM-local heap handle.
+- The direct chest split and merge receipts are inferred from the shared
+  `InvMoveDesc` representation. Legions `splitting.a.stack.elog` (2/4)
+  and `stacking.items.elog` (1/2) show backpack splits/merges. Icefire
+  `pkt_2017-1-29_1485726704_log.pcap` (6654) shows a 5,000-unit split,
+  and `pkt_2017-1-14_1484442361_log.pcap` (6188) shows a seven-unit
+  merge. Split receipts carry a new IID in field 28 and the source IID
+  in field 44. Merges clear field 28, leave the existing destination IID
+  in place and send its quantity as public integer quality `0x106`.
+  Icefire also uses the split/source IID pair in cross-owner moves
+  (`pkt_2017-1-27_1485555779_log.pcap`, 94420). Retail `gmStackUI` and
+  `gm3DItemsUI` pass the selected quantity to `MoveItem`.
+- AC2E merges only at the requested slot when the item definition, appearance,
+  roll and stack rules match. A full chest can accept that merge. AC2E rejects
+  quantities above the source count or destination capacity without changing
+  either stack. Previous whole-stack journal records retain their original
+  insertion behavior. A new split or merge commits both quantities and IIDs
+  in one record. The two-player restart test follows 100,000 Hide through an
+  initial 70,001-unit split, a 12,345-unit merge, a final 17,654-unit merge
+  and pickup by the other player.
+- Chest-to-backpack double-click uses `Use`. Legions
+  `drop.item.into.chest.and.pick.it.up.again.elog` #67 and #103 show two units
+  moving with the original IID. Icefire `pkt_2017-1-29_1485705509_log.pcap`
+  #184840 and #184850–184853 show a pickup absorbed into an existing stack:
+  the type-20 receipt names the chest source, property `0x106` updates the
+  destination, and the server destroys the source. Icefire Take All shows the
+  same sequence in `pkt_2017-1-27_1485500185_log.pcap` #111952–111955.
+  The two absorbed receipts have byte-level regression fixtures.
+- For a quantity chosen by dragging, retail `ContainerDisplay::FinishListBoxDrop`
+  supplies the source and destination containers, both slots and the count to
+  `MoveItem`. The Icefire and Legions DAT classifiers select type 20 for a
+  chest-to-player move. Both native constructors were checked with 70,001
+  units. The recovered captures have no client-originated type-20 drag or
+  type-20 receipt retaining a partial source. The explicit split implementation
+  uses the DAT request layout and the observed inventory split/merge conventions.
+- AC2E journals both sides before acknowledging a withdrawal. A split into a
+  free cell retains the chest IID and gives the backpack portion a new IID.
+  A merge keeps the backpack IID. With a full backpack, a compatible stack
+  can receive units up to its cap. A move requiring a new cell returns 1085.
+  Take All can absorb multiple stacks and leave incompatible items in the
+  chest. The two-player UDP regression checks counts, IIDs, observer state,
+  retries and journal replay after server restarts.
+- At the stack limit, Icefire `pkt_2017-1-24_1485308826_log.pcap`
+  #94009–94012 shows Take All increasing a Shadow Totem stack from 9 to
+  its DAT cap of 10 and destroying the source IID. At #185094–185096 the
+  next totem keeps its own IID and changes owner to the player. Single
+  pickup #188997–188999 increases that second stack from 1 to 2 while
+  the first stays at 10. Single pickup of a Singularity Key also shows
+  9 to 10 in `pkt_2017-1-29_1485680694_log.pcap` #25112–25113.
+- The overflow review included variable-length move receipts with optional
+  appearance data. All 772 successful single pickups and 375 successful
+  Take All item receipts in the reviewed Icefire set moved one unit
+  (type 20, excluding sales). Legions has six two-unit pickups of the
+  Eater of Souls Token (`470033f5`, native cap 25) in
+  `drop.item.into.chest.and.pick.it.up.again.elog`. The captures do not
+  establish retail behavior when two incoming units compete for one unit
+  of headroom. Legions does establish the capacity reply: `589419aa…`
+  #3814 and #26284 report 1085 for single pickup with target slots 11,
+  24 and 50 all set to 78 and flag 41 set to 1. Bulk failures in the same
+  file (e.g. #2823) use 78 with flag 41 cleared.
+- For this unobserved crossing, AC2E keeps an automatic pickup whole.
+  Single Use and Take All look for a compatible stack that fits the
+  entire quantity, then for a free cell. With neither available, the
+  source stays in the chest. The UDP regression starts with 24 tokens
+  in the backpack and two in the chest, and checks counts and both IIDs
+  after restarting for each pickup method and capacity. It also checks
+  an exact fit and a second compatible stack in a full backpack.
+- Native DirectPlay GUN login
+  remains unimplemented. AC2E and Unreal have retired the custom friends
+  world transport. Neither private selector appeared in the recovered calls.
+  The account website and launcher are separate services.
+
+To reproduce the comparisons, run
+`python Network/prepare_inventory_replay.py <capture inputs> --output inventory-replay.json`
+and set `AC2_INVENTORY_REPLAY` to the absolute output path. Run the ignored
+Cargo tests `recorded_inventory_requests_and_bulk_results` in the bridge and
+`stock_bulk_wire_matches_recorded_inventory` in the emulator. The JSON
+contains the selected inventory messages and source digests for local testing.
+Each reported replay ordinal refers to a reassembled application message.
+The three extensionless captures under `Veg_AC2_Packets` were passed as
+individual inputs alongside the extracted directory. No live Icefire login
+was used. Unreal automation exercised giving/dropping, inventory ordering
+and the Friends panel with Legions and the saved Icefire DAT revision
+`1794814197304811200`. The Icefire diagnostic test intentionally injects a
+server error to exercise its logging path.

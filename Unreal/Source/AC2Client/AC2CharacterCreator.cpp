@@ -19,6 +19,7 @@
 #include "Widgets/SCanvas.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/SWindow.h"
+#include "Widgets/Text/STextBlock.h"
 
 namespace
 {
@@ -325,10 +326,10 @@ void SAC2CharacterUI::BuildCreatorLayout()
         CreatorLayout.Root(0x22000002, TEXT("Viewport"));
         CreatorLayout.Root(0x22000002, TEXT("PortalViewport"));
         CreatorLayout.Visibility.Add(T(TEXT("RestoreButton")),false);
-        CreatorLayout.States.Add(T(TEXT("DeleteButton")),T(Mode->Characters.Active()?TEXT("normal"):TEXT("ghosted")));
-        const bool Connected=!Mode->Network || Mode->Network->IsSelection();
+        const bool Connected = Mode->Network && Mode->Network->IsSelection();
+        CreatorLayout.States.Add(T(TEXT("DeleteButton")),T(Connected && Mode->Characters.Active()?TEXT("normal"):TEXT("ghosted")));
         CreatorLayout.States.Add(T(TEXT("CreateButton")),
-                                 T(Connected && Mode->Characters.Characters.Num() < (Mode->Network?Mode->Network->AllowedCharacters:8) ? TEXT("normal") : TEXT("ghosted")));
+                                 T(Connected && Mode->Characters.Characters.Num() < Mode->Network->AllowedCharacters ? TEXT("normal") : TEXT("ghosted")));
         CreatorLayout.States.Add(T(TEXT("EnterButton")),
                                  T(Connected && Mode->Characters.Active() ? TEXT("normal") : TEXT("ghosted")));
         CreatorLayout.Positions.Add(0xb9d70117, float(Page)/FMath::Max(1,Mode->Characters.Characters.Num()-5));
@@ -436,7 +437,7 @@ void SAC2CharacterUI::BuildCreatorLayout()
 int32 SAC2CharacterUI::CharacterAt(FVector2D Point) const
 {
     if (Screen != EScreen::Select || ShowSelectionOptions || !DeletePending.IsEmpty() ||
-        (Mode->Network && !Mode->Network->IsSelection())) return INDEX_NONE;
+        (!Mode->Network || !Mode->Network->IsSelection())) return INDEX_NONE;
     for (int32 I = 0; I < SelectionRows.Num(); ++I)
     {
         const auto& R = SelectionRows[I];
@@ -547,23 +548,16 @@ void SAC2CharacterUI::CreatorAction(uint32 Id)
             {
                 FString CharacterId=MoveTemp(DeletePending);DeletePending.Empty();
                 if (Mode->Network) {Mode->Network->DeleteCharacter(CharacterId);Message=TEXT("Deleting character...");}
-                else
-                {
-                    const auto Previous=Mode->Characters;
-                    Mode->Characters.Characters.RemoveAll([&](const auto &C){return C.Id==CharacterId;});
-                    Mode->Characters.ActiveId=Mode->Characters.Characters.IsEmpty()?FString():Mode->Characters.Characters[0].Id;
-                    if (Persist(Previous)) Open(EScreen::Select);
-                }
             }
             return;
         }
-        if (Is(TEXT("DeleteButton")) && Mode->Characters.Active())
+        if (Is(TEXT("DeleteButton")) && Mode->Network && Mode->Network->IsSelection() && Mode->Characters.Active())
         {DeletePending=Mode->Characters.ActiveId;return;}
         if (Is(TEXT("CreditsButton")))
         {Screen=EScreen::Credits;CreditsStart=FPlatformTime::Seconds();Refresh();return;}
         if (Is(TEXT("OptionsButton")))
         {ShowSelectionOptions=true; Refresh(); return;}
-        if (Is(TEXT("CreateButton")) && Mode->Characters.Characters.Num() < (Mode->Network?Mode->Network->AllowedCharacters:8))
+        if (Is(TEXT("CreateButton")) && Mode->Network && Mode->Network->IsSelection() && Mode->Characters.Characters.Num() < Mode->Network->AllowedCharacters)
         {
             Open(EScreen::Create);
             return;
@@ -668,6 +662,11 @@ TSharedRef<SWidget> SAC2CharacterUI::Creation()
             LineupBrush.ImageSize = FVector2D(1024, 619);
             LineupBrush.DrawAs = ESlateBrushDrawType::Image;
         }
+        else
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Avatar preview failed: %s"),
+                Lineup.IsValid() ? *Lineup->LineupError : TEXT("Could not create preview actor"));
+        }
     }
     BuildCreatorLayout();
     auto View =
@@ -744,6 +743,13 @@ TSharedRef<SWidget> SAC2CharacterUI::Creation()
             });
     auto Overlay = SNew(SOverlay);
     Overlay->AddSlot()[View];
+    if (Screen == EScreen::Create && CreationStep == 0 && !LineupBrush.GetResourceObject())
+    {
+        FString Detail = TEXT("The avatar preview could not be loaded.");
+        if (Lineup.IsValid() && !Lineup->LineupError.IsEmpty()) Detail += TEXT("\n") + Lineup->LineupError;
+        Overlay->AddSlot().HAlign(HAlign_Center).VAlign(VAlign_Center)
+            [SNew(STextBlock).WrapTextAt(640).Justification(ETextJustify::Center).Text(FText::FromString(Detail))];
+    }
     if (ShowSelectionOptions)
         Overlay->AddSlot()[SAssignNew(SelectionOptions,SAC2GameUI).Mode(Mode.Get()).Frontend(true)
             .OnClose_Lambda([this]{ShowSelectionOptions=false; Refresh();FSlateApplication::Get().SetKeyboardFocus(AsShared());})];
@@ -855,7 +861,8 @@ bool SAC2CharacterUI::SmokeAvatarPicking(int32 Step, FString& Error)
 {
     auto Fail=[&](const FString& Why){Error=Why;return false;};
     if(!Mode.IsValid() || !CreatorView || !Lineup.IsValid() || !Lineup->Ready)
-        return Fail(TEXT("Creation lineup unavailable"));
+        return Fail(FString::Printf(TEXT("Creation lineup unavailable (mode=%d view=%d actor=%d): %s"),
+            Mode.IsValid(), CreatorView.IsValid(), Lineup.IsValid(), Lineup.IsValid() ? *Lineup->LineupError : TEXT("missing preview actor")));
     // Fixed points on visible bodies in the native 1024x768 page, taken from
     // the rendered lineup, not generated by the picker or projected bounds.
     // The first reproduces the reported Empyrean/Tumerok rectangle overlap.
@@ -875,6 +882,32 @@ bool SAC2CharacterUI::SmokeAvatarPicking(int32 Step, FString& Error)
     if(CreationStep!=0)return Fail(TEXT("Hover unexpectedly left avatar selection"));
     const auto R=CreatorLayout.Bounds(TEXT("AvatarSelectionViewport"));
     const auto Pick=[&](FVector2D P){return Lineup->PickAvatar((P-FVector2D(R.Min))/FVector2D(R.Size()));};
+    if (Step == 2)
+    {
+        // Picking alone also succeeds when a cooked material fails to composite the
+        // scene. Sample the displayed widget at the same ten visible body locations.
+        TArray<FColor> Pixels;
+        FIntVector Size(0);
+        if (!FSlateApplication::Get().TakeScreenshot(CreatorView.ToSharedRef(), Pixels, Size))
+            return Fail(TEXT("Could not read the displayed avatar chooser"));
+        TSet<uint32> Colors;
+        for(const auto& Probe:Probes)
+        {
+            const int32 X = FMath::RoundToInt(Probe.Point.X * Size.X / 1024);
+            const int32 Y = FMath::RoundToInt(Probe.Point.Y * Size.Y / 768);
+            bool Visible = false;
+            for (int32 Dy = -2; Dy <= 2; ++Dy)
+                for (int32 Dx = -2; Dx <= 2; ++Dx)
+                {
+                    const FColor& Pixel = Pixels[FMath::Clamp(Y + Dy, 0, Size.Y - 1) * Size.X +
+                                                 FMath::Clamp(X + Dx, 0, Size.X - 1)];
+                    Colors.Add(Pixel.ToPackedARGB());
+                    Visible |= FMath::Max3(Pixel.R, Pixel.G, Pixel.B) > 12;
+                }
+            if (!Visible) return Fail(FString::Printf(TEXT("Avatar %08x is black on screen"), Probe.Race | Probe.Sex));
+        }
+        if (Colors.Num() < 10) return Fail(TEXT("Avatar chooser has no visible scene detail"));
+    }
     if(Step==0)
     {
         TSet<int32> Seen;

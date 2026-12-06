@@ -34,7 +34,9 @@ pub enum Request {
     Resurrect,
     Emote(u32),
     InventoryMove(crate::inventory_request::MoveRequest),
+    ChestMove(crate::inventory_request::ChestRequest),
     InventoryDrop(crate::inventory_request::DropRequest),
+    InventoryGive(crate::inventory_request::GiveRequest),
     UseObject(crate::equipment::UseRequest),
     Equip(crate::equipment::EquipRequest),
     UnEquip(crate::equipment::UnEquipRequest),
@@ -112,7 +114,7 @@ impl Reader<'_> {
 
 pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
     if let Some(action)=crate::allegiance::membership::decode(function,bytes){return action.map(Request::AllegianceAction);}
-    if crate::loot::handles(function,bytes){return crate::loot::decode(function,bytes).map(Request::Loot);}
+    if crate::loot::handles(function){return crate::loot::decode(function,bytes).map(Request::Loot);}
     if bytes.len() > MAX_ARGUMENT_BYTES {
         return Err(WorldError::LimitExceeded);
     }
@@ -126,6 +128,14 @@ pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
             }
             r.pos = bytes.len();
             Request::StoryScenesDone
+        }
+        crate::inventory_request::DROP if bytes.get(76..80)==Some(&36u32.to_le_bytes()) => {
+            let request=crate::inventory_request::GiveRequest::arguments(bytes)?;
+            r.pos=bytes.len();Request::InventoryGive(request)
+        }
+        crate::inventory_request::DROP if matches!(bytes.get(76), Some(20 | 34)) => {
+            let request=crate::inventory_request::ChestRequest::arguments(bytes,u32::from(bytes[76]))?;
+            r.pos=bytes.len(); Request::ChestMove(request)
         }
         crate::inventory_request::DROP => {
             let request=crate::inventory_request::DropRequest::arguments(bytes)?;
@@ -189,7 +199,7 @@ pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
             let item = r.iid()?;
             let merchant = r.iid()?;
             if quantity == 0
-                || quantity > u32::from(u16::MAX)
+                || quantity > crate::inventory::MAX_STACK
                 || [0, u64::MAX].contains(&item)
                 || [0, u64::MAX, item].contains(&merchant)
             {
@@ -426,6 +436,12 @@ mod tests {
         let mut long = integer(0);
         long.extend(literal(&"x".repeat(513)).unwrap());
         assert!(decode(SAY, &long).is_err());
+    }
+    #[test]
+    fn retired_friend_selectors_are_unknown_to_world_dispatch() {
+        for function in [0x7eac2001,0x7eac2002] {
+            assert_eq!(decode(function,&[]),Err(WorldError::UnsupportedOpcode(function)));
+        }
     }
     #[test]
     fn native_combat_start_preserves_target_and_requires_exact_lint_encoding() {

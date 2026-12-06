@@ -83,6 +83,31 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
     Net.Objects[Enemy]->Entity=Net.Objects[Other]->Entity=Monster;
     Net.Objects[Enemy]->Health=Net.Objects[Other]->Health=-1;
     TestEqual(TEXT("Replacement eligibility uses installed monster inheritance"),Net.SelectionLook(Monster).Category,uint32(AC2Radar::Monsters));
+    {
+        // Both templates have the NPCTable_DrudgeStraw property in their respective DATs.
+        const bool Icefire=Net.SelectionLook(0x47002e03).Category==AC2Radar::NPCs;
+        TGuardValue<uint32> Dummy(Net.Objects[Enemy]->Entity,Icefire?0x470023b5u:0x470013afu);
+        TGuardValue<FString> Selected(Net.TargetId,Enemy);
+        TestFalse(TEXT("A vanished label cannot select the previous attack target"),Net.SelectTarget(TEXT("no-longer-placed")));
+        for(bool Native : {false,true}){
+            TGuardValue<bool> Profile(Net.DirectLogin,Native);
+            Net.UseTarget();
+            const FString Attack=Read();
+            TestTrue(TEXT("Activating a living monster sends the selected attack target"),
+                Attack.Contains(TEXT("\"command\":\"attack\"")) && Attack.Contains(Enemy) && !Attack.Contains(TEXT("\"command\":\"use\"")));
+            Net.Objects[Enemy]->Dead=true;Net.UseTarget();
+            TestTrue(TEXT("A corpse keeps its ordinary use action"),Read().Contains(TEXT("\"command\":\"use\"")));
+            Net.Objects[Enemy]->Dead=false;
+            auto Renamed=MakeShared<FJsonObject>();Renamed->SetStringField(TEXT("event"),TEXT("quality"));
+            Renamed->SetStringField(TEXT("id"),Enemy);Renamed->SetNumberField(TEXT("table"),10);Renamed->SetNumberField(TEXT("key"),0x100);
+            auto Corpse=MakeShared<FJsonObject>();Corpse->SetNumberField(TEXT("key"),0x509a8ff6);
+            Renamed->SetObjectField(TEXT("value"),Corpse);Net.Handle(Renamed);Net.UseTarget();
+            TestTrue(TEXT("Corpse rename before death or vitals still uses the container"),Read().Contains(TEXT("\"command\":\"use\"")));
+            Net.LootContainer=Enemy;Net.UseTarget();
+            TestTrue(TEXT("Double clicking the open corpse sends no second request"),Read().IsEmpty());
+            Net.LootContainer.Reset();Renamed->SetObjectField(TEXT("value"),MakeShared<FJsonObject>());Net.Handle(Renamed);
+        }
+    }
     auto Quality=[&](const FString& Id,uint32 Table,uint32 Key,int32 Value,int32 Stamp){
         auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("event"),TEXT("quality"));J->SetStringField(TEXT("id"),Id);
         J->SetNumberField(TEXT("table"),Table);J->SetNumberField(TEXT("key"),Key);J->SetNumberField(TEXT("value"),Value);
@@ -107,6 +132,19 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
     Quality(Other,1,0x270,1,12);Net.Objects[Other]->Health=60;
     Net.Objects[Other]->Actor->SetActorLocation(Focus+FVector(100,0,0));
     TestEqual(TEXT("Nearest candidate wins"),Net.ReplacementTarget(TEXT("missing")),Other);
+    Net.DirectLogin=true;Net.TargetId.Reset();Net.SetCombat(true);
+    const FString StartAttack=Read();
+    TestTrue(TEXT("Starting combat selects the nearest foe before sending the stance"),
+        Net.TargetId==Other && StartAttack.Contains(Other) && StartAttack.Contains(TEXT("\"command\":\"combat\"")) &&
+        StartAttack.Find(Other)<StartAttack.Find(TEXT("\"command\":\"combat\"")));
+    Net.SetCombat(false);Read();
+    const FVector Before=PC->GetPawn()->GetActorLocation();
+    PC->GetPawn()->SetActorLocation(Before+FVector(30000,0,0));
+    Net.ClearTarget();Read();Net.SetCombat(true);
+    TestTrue(TEXT("No nearby foe still sends the native stance request"),
+        Net.TargetId.IsEmpty() && Read().Contains(TEXT("\"enabled\":true")));
+    PC->GetPawn()->SetActorLocation(Before);
+    Net.SetCombat(false);Read();Net.DirectLogin=false;
     Net.Objects[Other]->Summoner=Net.PlayerId;
     TestEqual(TEXT("Summoned companions are excluded from PvE replacement"),Net.ReplacementTarget(TEXT("missing")),Enemy);
     Net.Objects[Other]->Summoner.Reset();Net.Objects[Other]->Entity=0;

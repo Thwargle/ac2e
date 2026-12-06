@@ -15,6 +15,7 @@ public class AC2Client : ModuleRules
         // DAT layout trees and bitmap fonts are presented with Slate; local profiles use versioned JSON.
         PrivateDependencyModuleNames.AddRange(new[] { "ApplicationCore", "Json", "RenderCore", "Renderer", "RHI", "ImageWrapper", "ImageCore", "Slate", "SlateCore" });
         if(Target.Platform==UnrealTargetPlatform.Win64)PublicSystemLibraries.AddRange(new[] { "winhttp.lib", "advapi32.lib" });
+        if (Target.Platform == UnrealTargetPlatform.Linux) AddEngineThirdPartyPrivateStaticDependencies(Target, "libcurl");
         if (Target.bBuildEditor) PrivateDependencyModuleNames.AddRange(new[] { "UnrealEd", "UMG" }); // Offscreen Slate regression captures.
     }
 }

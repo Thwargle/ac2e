@@ -11,7 +11,7 @@ void SAC2GameUI::BuildAllegiance(const FIntRect& Box,const FIntRect& Clip,uint32
     const auto* Monarch=Net->Lieges.FindByPredicate([&](const auto& M){return M.Id==Net->AllegianceMonarch;});
     Native.Text.Add(T(TEXT("MonarchName")),Monarch?Monarch->Name:FString());
     const FString BreakTarget=SelectedLiege.IsEmpty()?Net->AllegiancePatron:SelectedLiege;
-    const bool CanBreak=BreakTarget==Net->AllegiancePatron&&!BreakTarget.IsEmpty()||Net->Lieges.ContainsByPredicate([&](const auto& M){return M.Id==BreakTarget&&M.Role==TEXT("Vassal");});
+    const bool CanBreak=(BreakTarget==Net->AllegiancePatron&&!BreakTarget.IsEmpty())||Net->Lieges.ContainsByPredicate([&](const auto& M){return M.Id==BreakTarget&&M.Role==TEXT("Vassal");});
     Native.States.Add(T(TEXT("BreakButton")),T(CanBreak?TEXT("normal"):TEXT("ghosted")));
     Native.States.Add(T(TEXT("SwearButton")),T(Net->AllegiancePatron.IsEmpty()&&!Net->TargetId.IsEmpty()&&Net->TargetId!=Net->PlayerId?TEXT("normal"):TEXT("ghosted")));
     Native.Template(0x22000001,TEXT("AllegiancePage"),FIntRect(Box.Min+FIntPoint(0,20),Box.Max),Clip,Parent);

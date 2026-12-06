@@ -18,7 +18,7 @@ fn free_game_address() -> String {
 }
 
 #[test]
-fn custom_adapter_is_opt_in_and_legacy_explicit_option_still_works() {
+fn server_starts_without_custom_transports_and_rejects_listener_options() {
     let root = std::env::temp_dir().join(format!(
         "gun-startup-{}-{}",
         std::process::id(),
@@ -53,21 +53,10 @@ fn custom_adapter_is_opt_in_and_legacy_explicit_option_still_works() {
         let result = cmd.output().unwrap();
         let stdout = String::from_utf8_lossy(&result.stdout);
         let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success(), "{case}: {stdout}\n{stderr}");
-        assert_eq!(
-            stdout.contains("GUN adapter listening on TCP"),
-            enabled,
-            "{stdout}"
-        );
-        assert!(!stdout.contains("GUN service listening"), "{stdout}");
-        if enabled {
-            assert!(
-                stdout.contains("incompatible with stock GunDll.dll"),
-                "{stdout}"
-            );
-        } else {
-            assert!(!root.join(case).join("gun-users.json").exists());
-        }
+        assert_eq!(result.status.success(), !enabled, "{case}: {stdout} {stderr}");
+        assert!(!stdout.contains("GUN adapter listening"));
+        if enabled {assert!(stderr.contains("custom GUN friends transport is disabled"), "{stderr}");}
+        assert!(!root.join(case).join("gun-users.json").exists());
     }
     // An explicitly requested listener must not be silently skipped.
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();

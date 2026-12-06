@@ -40,7 +40,7 @@ def main():
             assert server.poll() is None, (run/'server.log').read_text()
             for area in catalog['areas']:
                 p = Peer(); peers.append(p)
-                p.send('connect', host='127.0.0.1', port=19546, account='local');p.wait('characters')
+                p.send('connect', host='127.0.0.1', port=19546, account='local',dat_directory=str(DAT_DIRECTORY));p.wait('characters')
                 p.send('create', name=area['name']+' Shelter', start_area=0, race=area['race'], sex=4096, physical=[[1,1],[2,1]])
                 p.id=p.wait('created')['character']['id'];p.send('enter',id=p.id);p.wait('player')
                 spawn=p.wait('object',lambda e:e['id']==p.id)
@@ -61,12 +61,23 @@ def main():
                     return mark
                 def phase(mark, expected):
                     words={1:'Lieutenant',2:'Sentry',3:'Digging Tool',4:'Menhir Glyph',5:'Advance Shelter Scout',6:'Use the Menhir Shard',7:'complete'}
-                    return until(p,mark,'quests',lambda e:any(q['id']==0x4000ff05 and words[expected] in str(q['journal']) for q in e['items']))
+                    return until(p,mark,'quests',lambda e:any(q['id']==0x4000ff05 and q['phase']=={1:1,2:2,3:3,4:5,5:7,6:8,7:0}[expected] and words[expected] in str(q['journal']) for q in e['items']))
                 def kill(role, definition):
                     at(role);mark=len(p.events);p.send('attack',id=iid(role))
-                    item=until(p,mark,'object',lambda e:e.get('container')==p.id and e.get('entity')==definition,timeout=40)
+                    until(p,mark,'quality',lambda e:e.get('id')==iid(role) and e.get('key')==0x102 and e.get('value')==0,timeout=40)
+                    assert not any(e.get('event')=='object' and e.get('container')==p.id and e.get('entity')==definition for e in p.events[mark:])
                     p.send('combat',enabled=False);until(p,mark,'combat',lambda e:not e['enabled'])
-                    return item['id']
+                    mark=use(role)
+                    listed=until(p,mark,'container_state',lambda e:e['id']==iid(role) and e['open'])
+                    item=until(p,mark,'object',lambda e:e.get('container')==iid(role) and e.get('entity')==definition)
+                    assert item['id'] in listed['items']
+                    p.send('take_item',id=item['id'],container=iid(role),**{'from':listed['items'].index(item['id'])})
+                    owned=until(p,mark,'object',lambda e:e.get('container')==p.id and e.get('entity')==definition)
+                    acquired=until(p,mark,'inventory_acquired',lambda e:e['id']==owned['id'] and e['owner']==p.id)
+                    assert acquired['from']==iid(role) and acquired['source_item']==item['id'],acquired
+                    expected,text=(4,'Shelter Scout') if role=='digger' else (6,'Menhir Portal')
+                    until(p,mark,'quests',lambda e:any(q['id']==0x4000ff05 and q['phase']==expected and text in str(q['journal']) for q in e['items']))
+                    return owned['id'],acquired['slot']
                 # An early portal visit must point to the missing quest stage,
                 # rather than telling a new character to use an unobtainable glyph.
                 at('menhir-portal');mark=use('menhir-portal')
@@ -84,19 +95,33 @@ def main():
                     until(p, mark, 'combat', lambda e: not e['enabled'])
                     time.sleep(3.2)
                     assert not any(e.get('event') == 'hit' and e.get('attacker') == dummy for e in p.events[mark:]), 'Straw Drudge fought back'
-                tool=kill('digger',0x47001587)
-                mark=use('digger')
-                until(p,mark,'chat',lambda e:'Imbued Digging Tool is already in your backpack' in str(e))
-                assert not any('Additional scripted actions' in str(e) for e in p.events[mark:])
-                at('scout');mark=use('scout');phase(mark,4)
+                tool,slot=kill('digger',0x47001587)
+                if area['name']=='Human':
+                    mark=len(p.events);p.send('logout',id=p.id);until(p,mark,'selection')
+                    mark=len(p.events);p.send('enter',id=p.id);until(p,mark,'player');p.send('ready')
+                    until(p,mark,'inventory')
+                    until(p,mark,'quests',lambda e:any(q['id']==0x4000ff05 and q['phase']==4 and
+                          'Shelter Scout' in str(q['journal']) for q in e['items']))
+                def give(recipient,source_slot):
+                    mark=len(p.events)
+                    p.send('give_item',id=tool,target=iid(recipient),quantity=1,recipient_type=0x2004f,**{'from':source_slot})
+                    return mark
+                at('sentry')
+                until(p,give('sentry',slot),'chat',lambda e:'Give the Imbued Digging Tool to the Shelter Scout' in str(e))
+                at('scout')
+                until(p,give('scout',slot+1),'chat',lambda e:'selected backpack slot' in str(e))
+                mark=give('scout',slot);phase(mark,4)
+                handed=until(p,mark,'inventory_acquired',lambda e:e['id']==tool and e['owner']==iid('scout'))
+                assert handed['from']==p.id and handed['status']==0
+                acknowledgement=until(p,mark,'chat',lambda e:e.get('text',{}).get('key')==0x11ded2d4)
+                assert acknowledgement['format']=='tell' and acknowledgement['speaker_id']==iid('scout')
+                assert acknowledgement['speaker']['table']==0x2500164b and acknowledgement['speaker']['key']==0xa8607cec
                 until(p,mark,'inventory_remove',lambda e:e['id']==tool)
                 for definition in [0x47001583,0x47001584,0x47001585]:
                     until(p,mark,'object',lambda e:e.get('container')==p.id and e.get('entity')==definition)
                 mark=use('scout');until(p,mark,'chat',lambda e:e.get('text',{}).get('key')==0x8b6b1867)
                 assert not any(e.get('event')=='object' and e.get('container')==p.id for e in p.events[mark:])
-                glyph=kill('sentinel',0x47001582)
-                mark=use('sentinel')
-                until(p,mark,'chat',lambda e:'Menhir Glyph is already in your backpack' in str(e))
+                glyph,_=kill('sentinel',0x47001582)
                 at('menhir-portal');mark=use('menhir-portal')
                 until(p,mark,'chat',lambda e:'glyph' in str(e).lower())
                 mark=use(glyph,iid('menhir-portal'));phase(mark,5)

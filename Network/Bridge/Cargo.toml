@@ -11,7 +11,6 @@ name = "ac2-capture-decode"
 path = "src/capture_decode.rs"
 
 [dependencies]
-ac2-gun-friends = { path = "../GunFriends" }
 ac2-net = { path = "../../References/AC2_Rusted/crates/ac2-net" }
 ac2-dat = { path = "../../References/AC2_Rusted/crates/ac2-dat" }
 ac2-core = { path = "../../References/AC2_Rusted/crates/ac2-core" }

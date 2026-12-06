@@ -393,11 +393,10 @@ void AAC2Explorer::UpdateWater(bool Present,double Level)
 }
 bool AAC2Explorer::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool Hold)
 {
-    if(Mode)NativeMode=Mode;
-    // A mode packet and its first behavior often arrive in the same frame.
-    // Use the pending native mode immediately, before the next animation tick.
+    // BehaviorParams.mode chooses this clip. DoMode/SetMode own the persistent stance.
+    const uint32 ClipMode=Mode?Mode:NativeMode;
     if(bSwim && Behavior!=AC2Motion::Death && Behavior!=AC2Motion::Hit)return false;
-    return Model && Model->PlayBehavior(Behavior,AC2Locomotion::AnimationMode(bSwim?AC2Motion::Water:AC2Motion::Ground,NativeMode),Rate,Hold);
+    return Model && Model->PlayBehavior(Behavior,AC2Locomotion::AnimationMode(bSwim?AC2Motion::Water:AC2Motion::Ground,ClipMode),Rate,Hold);
 }
 void AAC2Explorer::StopBehavior(uint32 Behavior){if(Model)Model->StopBehavior(Behavior);}
 void AAC2Explorer::ReleaseBehavior(uint32 Behavior){if(Model)Model->ReleaseBehavior(Behavior);}

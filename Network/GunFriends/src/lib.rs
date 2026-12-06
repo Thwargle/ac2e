@@ -1,18 +1,11 @@
-//! Retail GUN friend requests and events. AC2E carries the native application
-//! message inside an authenticated world-session event. The two outer IDs are
-//! specific to AC2E, and are never sent to a stock GUN or Icefire endpoint.
+//! Retail GUN friend application messages carried by the native DirectPlay service.
 
 pub mod element;
 pub mod envelope;
 
 use element::Elem;
 
-pub const REQUEST_ID: u32 = 0x7eac_2001;
-pub const EVENT_ID: u32 = 0x7eac_2002;
 pub const MAX_MESSAGE: usize = 65_536;
-// A private script call adds three u32s (message type, function ID and size)
-// before the native GUN payload. The world transport fragments that whole call.
-pub const MAX_WORLD_PAYLOAD: usize = MAX_MESSAGE - 12;
 pub const MAX_LIST: usize = 256;
 pub const MAX_NAME: usize = 63;
 
@@ -124,11 +117,7 @@ fn result(tag: &str, cx: u32, hr: u32) -> Elem {
 }
 
 fn encode_message(element: &Elem) -> Result<Vec<u8>, &'static str> {
-    let payload = envelope::encode(element).map_err(|_| "invalid GUN message")?;
-    if payload.len() > MAX_WORLD_PAYLOAD {
-        return Err("GUN message exceeds world transport limit");
-    }
-    Ok(payload)
+    envelope::encode(element).map_err(|_| "invalid GUN message")
 }
 
 fn decode_message(payload: &[u8]) -> Result<Elem, &'static str> {

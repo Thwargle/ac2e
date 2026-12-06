@@ -171,7 +171,6 @@ fn drop_action(store: &mut Store) -> item_motion::Action {
     let item = crate::training_kit::item(crate::inventory::ITEM_NAMESPACE + 1, 0);
     store.inventory_command("local", 1, crate::inventory::Command::Grant(item.clone())).unwrap();
     item_motion::Action::Drop(crate::inventory_request::DropRequest {
-        landblock: Placement::HUMAN_START.cell & 0xffff0000,
         moved: crate::inventory_request::MoveRequest {
             owner: 1, item: item.id, source: 0, destination: 0, quantity: 1,
         },

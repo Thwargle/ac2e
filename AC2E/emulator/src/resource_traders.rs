@@ -37,7 +37,7 @@ impl Merchandise {
             id,
             definition: d.id,
             visual: d.visual,
-            quantity: self.quantity,
+            quantity: u32::from(self.quantity),
             stack_limit: d.stack,
             equipment_mask: 0,
             location: Location::Bag(slot),
@@ -115,7 +115,7 @@ pub(super) fn load(portal: &mut Dat) -> io::Result<Shelves> {
                 let price = f64::from(quantity) * offer.unit_price;
                 if !(1.0..=f64::from(u32::MAX)).contains(&price)
                     || price.fract() != 0.0
-                    || quantity > d.stack
+                    || u32::from(quantity) > d.stack
                 {
                     return Err(io::Error::other("invalid resource bundle"));
                 }

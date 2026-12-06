@@ -85,12 +85,11 @@ class SAC2GameUI : public SCompoundWidget
     FAC2CursorIcon CursorAt(FVector2D ScreenPoint) const;
     void InspectTarget(const FString& Id);
     void ClickWorldCenter(FKey Button,bool DoubleClick=false);
-    bool ClosePanels();
+    bool ClosePanels(bool EscapePressed=false);
     bool InventoryOpen() const
     {
         return ShowInventory;
     }
-    bool SmokeEquip();
     bool HasChatFocus() const
     {
         return Editing && Entry && Entry->HasKeyboardFocus();
@@ -133,6 +132,7 @@ class SAC2GameUI : public SCompoundWidget
     int32 FpsFrames=0, MeasuredFps=0;
     FIntPoint WindowOffset;
     bool BeginWindowDrag(bool PanelsOnly=false);
+    void UpdateWindowDrag();
     void EndWindowDrag();
     uint32 ResizeWindow=0;
     uint8 ResizeEdges=0;
@@ -149,6 +149,13 @@ class SAC2GameUI : public SCompoundWidget
     TSharedPtr<FAC2Font> BodyFont, TitleFont, ChatFont;
     TSharedPtr<SAC2TextEntry> Entry;
     TSharedPtr<SAC2TextEntry> FellowshipEntry;
+    TSharedPtr<SWidget> ChestQuantityPanel;
+    FString DepositSource, DepositChest, DepositTarget, DragChest;
+    bool WithdrawingStack=false;
+    int32 WithdrawSlot=INDEX_NONE;
+    int32 DepositAmount=1, DepositMaximum=1;
+    void BeginChestDeposit(int32 Index,int32 Destination);
+    void FinishChestDeposit(bool Confirm);
     FAC2ChatLog Log;
     FString LastNotice;
     mutable TMap<FName, FSlateRect> Buttons;
@@ -215,6 +222,7 @@ class SAC2GameUI : public SCompoundWidget
     void BindNative(uint32 Id,FName Action);
     void UpdateScrollbar(uint32 Id,int32 Offset,int32 Maximum,FIntRect& Bar,FIntRect& Thumb,FName Up,FName Down);
     int32 JournalScroll=0,QuestTab=0,SkillTab=0,LootRow=0;
+    TArray<FString> DisplayedLootItems;
     int32 JournalMaxScroll=0;
     FIntRect JournalBar,JournalThumb;
     float JournalGrab=0;

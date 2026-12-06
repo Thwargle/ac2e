@@ -186,7 +186,8 @@ bool SAC2GameUI::HandleShortcutAction(uint32 Action)
     LoadShortcuts();
     // Legions 7160 gmShortcutUI::ListenToMessage (00438AC0). The second
     // row requires two visible rows and cannot extend beyond binding 100.
-    if(Action<=0x41000034)ActivateShortcut(int32(Action-0x4100002b));
+    if(Action==0x41000013) Mode->SetCombat(!(Mode->Network ? Mode->Network->RequestedCombat() : Mode->InCombat()));
+    else if(Action<=0x41000034)ActivateShortcut(int32(Action-0x4100002b));
     else if(Action<=0x4100003e)SelectShortcutSet(int32(Action-0x41000035));
     else if(Action==0x4100003f)SelectShortcutSet(ShortcutTopRow+1);
     else if(Action==0x41000040)SelectShortcutSet(ShortcutTopRow-1);
@@ -222,7 +223,7 @@ void SAC2GameUI::UseShortcutBinding(int32 Index)
     const uint32 Skill=Binding.Skill;
     if(!Mode->Network){if(Index%10==0)Mode->Attack();else if(Index%10==1)Mode->CastBurst(Mode->PreviewEffect);return;}
     if(!ShortcutAllowed(Skill))return;
-    if(Skill==0xb0 || Skill==0x166 || Skill==0x2cc)Mode->Network->Attack();
+    if(!Mode->Network->DirectLogin && (Skill==0xb0 || Skill==0x166 || Skill==0x2cc))Mode->Network->Attack();
     else if(Skill==0x343)Mode->Network->Recall();else Mode->Network->CastSkill(Skill);
 }
 int32 SAC2GameUI::ShortcutItemIndex(const FString& Id) const
@@ -344,6 +345,19 @@ void SAC2GameUI::BuildShortcuts()
     const int32 ColumnWidth=Area.Width()/FAC2ShortcutGrid::Columns;
     const int32 VisibleRows=FMath::DivideAndRoundUp(View%RowHeight+Area.Height(),RowHeight);
     const uint32 SavedHover=Native.Hovered,SavedPress=Native.Pressed;
+    const auto* PC=Cast<AAC2PlayerController>(Mode->GetWorld()->GetFirstPlayerController());
+    FString KeyLabels[50], KeyHints[50];
+    bool ChangedDigit[10]={};
+    if(PC)for(const auto& Action:PC->GameplayKeys().Rows){
+        if(Action.Slot<0 || Action.Slot>=50)continue;
+        if(Action.Slot<10)ChangedDigit[Action.Slot]=Action.Chord!=Action.Default;
+        if(!Action.Chord.Key.IsValid())continue;
+        const auto& C=Action.Chord;
+        KeyHints[Action.Slot]=C.GetInputText().ToString();
+        const FString Label=(C.bCtrl?FString(TEXT("C+")):FString())+(C.bAlt?TEXT("A+"):TEXT(""))+
+            (C.bShift?TEXT("S+"):TEXT(""))+(C.bCmd?TEXT("M+"):TEXT(""))+C.Key.GetDisplayName().ToString();
+        KeyLabels[Action.Slot]=Label;
+    }
     for(int32 I=0;I<VisibleRows*10 && ColumnWidth>0;++I){
         const FIntPoint Origin=Area.Min+FIntPoint((I%10)*ColumnWidth,(ShortcutTopRow+I/10)*RowHeight-View);
         const FIntRect Rect(Origin,Origin+FIntPoint(ColumnWidth,RowHeight));
@@ -368,7 +382,7 @@ void SAC2GameUI::BuildShortcuts()
         Native.Meters.Add(T(TEXT("TimeLeftMeter")),EquipmentBlocked?0.f:ServerNow.IsSet()?Reset.Position(ServerNow.GetValue()):1.f);
         // gmShortcutUI::MakeElement labels empty slots when enabled. These
         // small corner labels are separate from the fixed digits in 41008D29.
-        Native.Text.Add(T(TEXT("NumberDisplay")),ShowShortcutNumbers && Index!=INDEX_NONE && Binding.IsEmpty()?FString::FromInt((I+1)%10):FString());
+        Native.Text.Add(T(TEXT("NumberDisplay")),ShowShortcutNumbers && Index!=INDEX_NONE && Binding.IsEmpty() && I<50?KeyLabels[I]:FString());
         Native.Text.Add(T(TEXT("AliasText")),Binding.Text);
         const bool Pending=Binding.Skill && Net && Net->SkillPending(Binding.Skill);
         const bool Active=Binding.Skill && Net && Net->SkillActive(Binding.Skill);
@@ -379,18 +393,24 @@ void SAC2GameUI::BuildShortcuts()
         Native.Hovered=UnderPointer?T(TEXT("ShortcutButton")):0;
         Native.Pressed=UnderPointer && PressedAction==Key && (DragShortcut==INDEX_NONE || DragShortcut==Index)?T(TEXT("ShortcutButton")):0;
         const int32 First=Native.Nodes.Num();Native.Template(0x22000001,TEXT("ShortcutTemplate"),Rect,Area,T(TEXT("ShortcutListBox")));
+        if(I<10 && ChangedDigit[I] && Native.Nodes.IsValidIndex(First))
+            Native.Nodes[First].HidePrintedShortcutDigit=true;
         for(int32 J=First;J<Native.Nodes.Num();++J)if(Native.Nodes[J].Id==T(TEXT("ShortcutIcon"))){
             const auto& N=Native.Nodes[J];
             for(const auto& Layer:ShortcutLayers(Binding))Icons.Add({N.Rect,N.Clip,Layer.Image,1,FLinearColor(FColor(Layer.Color))*(Available?1.f:.45f),J});
         }
-        if(Binding.IsEmpty())continue;
+        const FString Hint=I<50?KeyHints[I]:FString();
+        if(Binding.IsEmpty()){
+            if(!Hint.IsEmpty())Hints.Add(Key,Hint);
+            continue;
+        }
         FString Name=!Binding.Text.IsEmpty()?TEXT("Alias: ")+Binding.Text:Binding.Recipe?TEXT("Recipe unavailable"):Binding.Skill?SkillData.Get(Binding.Skill).Name:TEXT("Waiting for item data...");
         if(Binding.Recipe && Available)Mode->Network->CraftCatalog.FindRef(Binding.Recipe)->TryGetStringField(TEXT("name"),Name);
         if(ItemIndex!=INDEX_NONE){const auto& Item=P->Items[ItemIndex];
             if(const auto* Definition=Mode->CharacterCatalog.Items.Find(Item.Definition))Name=Definition->Name;
             if(Item.Quantity>1)Name+=FString::Printf(TEXT(" (%d)"),Item.Quantity);
         }
-        Hints.Add(Key,Name+(Remaining>0?FString::Printf(TEXT("\nReady in %.1f seconds"),Remaining):FString())+(Equipment.IsEmpty()?FString():TEXT("\n")+Equipment)+(!Binding.Text.IsEmpty()?TEXT("\nClick to submit text."):Binding.Recipe?TEXT("\nClick to open recipe; right-click to examine."):TEXT("\nClick to use; right-click to examine."))+
+        Hints.Add(Key,Name+(Hint.IsEmpty()?FString():TEXT("\n")+Hint)+(Remaining>0?FString::Printf(TEXT("\nReady in %.1f seconds"),Remaining):FString())+(Equipment.IsEmpty()?FString():TEXT("\n")+Equipment)+(!Binding.Text.IsEmpty()?TEXT("\nClick to submit text."):Binding.Recipe?TEXT("\nClick to open recipe; right-click to examine."):TEXT("\nClick to use; right-click to examine."))+
             (ShortcutLocked?TEXT("\nHold Shift and drag to move or remove this shortcut."):TEXT("\nDrag to move; drag into the world to remove the shortcut.")));
     }
     Native.Hovered=SavedHover;Native.Pressed=SavedPress;

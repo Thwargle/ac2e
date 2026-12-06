@@ -96,14 +96,14 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
     if (P) { P->SetActorHiddenInGame(true); P->SetHeld(true); }
     if (auto *H = Cast<AAC2HUD>(PC->GetHUD()))
     { H->bShowHUD=false; if(H->GameUI) H->GameUI->SetVisibility(EVisibility::Collapsed); }
-    auto View = [&](FVector Eye, FVector Target, float FieldOfView=60.f) {
+    auto View = [&](FVector Eye, FVector LookAt, float FieldOfView=60.f) {
         if (!EnvironmentCamera.IsValid())
         {
             auto *Camera = GetWorld()->SpawnActor<ACameraActor>();
             Camera->GetCameraComponent()->SetFieldOfView(FieldOfView);
             EnvironmentCamera=Camera;
         }
-        EnvironmentCamera->SetActorLocationAndRotation(Eye, (Target-Eye).Rotation());
+        EnvironmentCamera->SetActorLocationAndRotation(Eye, (LookAt-Eye).Rotation());
         PC->SetViewTarget(EnvironmentCamera.Get());
     };
     auto Capture = [&](const TCHAR *Name) {

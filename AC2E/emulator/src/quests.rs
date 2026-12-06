@@ -304,7 +304,8 @@ impl Book {
         script::private_call(UPDATE, &arguments)
     }
     /// The gmQuestInfoList argument used by UI_Load for saved journal restoration.
-    pub fn list_graph(&self) -> Result<Vec<u8>, WorldError> {
+    pub fn list_graph(&self) -> Result<Vec<u8>, WorldError> {self.list_with_inventory(None)}
+    pub fn list_with_inventory(&self,inventory:Option<&crate::inventory::Inventory>) -> Result<Vec<u8>, WorldError> {
         let now = crate::recovered_quests::now();
         let mut payload = Vec::new();
         word(&mut payload, u32::from(self.training.is_some()) + u32::from(self.supplies.is_some()) + u32::from(self.potion != 0) + u32::from(self.journey != 0) + u32::from(self.shelter != 0) + self.recovered.0.len() as u32 + self.exploration.0.len() as u32 + self.hunting.0.len() as u32 + u32::from(self.arwic.phase>0) + self.windmill.entries().len() as u32 + self.esper.entries().len() as u32 + self.warder.0.len() as u32 + self.notebook.entries().len() as u32);
@@ -314,7 +315,7 @@ impl Book {
         if let Some(claimed) = self.supplies { payload.extend(supplies_payload(claimed, false)?); }
         if self.potion != 0 { payload.extend(self.lesson_payload(false, false)?); }
         if self.journey != 0 { payload.extend(self.lesson_payload(true, false)?); }
-        if self.shelter != 0 { payload.extend(self.shelter_payload(false)?); }
+        if self.shelter != 0 { payload.extend(self.shelter_payload(false,inventory)?); }
         self.visit_native_entries(now, |entry| {
             payload.extend(entry.payload(now, false)?);
             Ok(())
@@ -412,6 +413,9 @@ impl Book {
     /// on every kill grows traffic with journal history and can fill the GUN
     /// reliable queue. Login still sends the complete list_graph snapshot.
     pub fn updates_since(&self, previous:&Self) -> Result<Vec<Vec<u8>>, WorldError> {
+        self.updates_with_inventory(previous,None)
+    }
+    pub fn updates_with_inventory(&self,previous:&Self,inventory:Option<&crate::inventory::Inventory>) -> Result<Vec<Vec<u8>>, WorldError> {
         let now = crate::recovered_quests::now();
         let mut events = Vec::new();
         for entry in self.windmill.entries().into_iter().chain(self.esper.entries()).chain(self.notebook.entries()) {
@@ -442,10 +446,7 @@ impl Book {
             }
         }
         if self.shelter != 0 && self.shelter!=previous.shelter {
-            let mut args=script::integer(0);
-            args.extend(native_graph(0xa0,&self.shelter_payload(true)?));
-            args.extend(script::integer(UNDERWAY));
-            events.push(script::private_call(UPDATE,&args)?);
+            events.push(self.shelter_update(inventory)?);
         }
         if self.training.is_some() && self.training!=previous.training { events.push(self.update()?); }
         if let Some(claimed) = self.supplies.filter(|_|self.supplies!=previous.supplies) {
@@ -509,12 +510,36 @@ pub fn validate_supplies_exchange(book: &Book, bag: &crate::inventory::Inventory
 }
 
 impl Book {
-    fn shelter_payload(&self, play_fx: bool) -> Result<Vec<u8>, WorldError> {
+    // The journal distinguishes carrying the tool/glyph from hunting for it.
+    // Derive these two steps from durable inventory so older saves also resume correctly.
+    fn shelter_objective(&self,bag:Option<&crate::inventory::Inventory>)->(u32,&'static str) {
+        use crate::shelter::{owned,guidance,TOOL,GLYPH};
+        match self.shelter {
+            3 if bag.and_then(|b|owned(b,TOOL)).is_some() => (4,"Give the Imbued Digging Tool to the Shelter Scout. Leave room for three potions."),
+            4 if bag.and_then(|b|owned(b,GLYPH)).is_some() => (6,"Select the Menhir Portal and use the Menhir Glyph from your backpack."),
+            1..=3 => (u32::from(self.shelter),guidance(self.shelter)),
+            4 => (5,guidance(4)), 5 => (7,guidance(5)), 6 => (8,guidance(6)),
+            _ => (0,guidance(self.shelter)),
+        }
+    }
+    pub fn shelter_inventory_update(&self,before:&crate::inventory::Inventory,after:&crate::inventory::Inventory)
+        -> Result<Option<Vec<u8>>,WorldError> {
+        if self.shelter_objective(Some(before))==self.shelter_objective(Some(after)) {return Ok(None);}
+        self.shelter_update(Some(after)).map(Some)
+    }
+    fn shelter_update(&self,bag:Option<&crate::inventory::Inventory>)->Result<Vec<u8>,WorldError> {
+        let mut args=script::integer(0);
+        args.extend(native_graph(0xa0,&self.shelter_payload(true,bag)?));
+        args.extend(script::integer(UNDERWAY));
+        script::private_call(UPDATE,&args)
+    }
+    fn shelter_payload(&self, play_fx: bool,bag:Option<&crate::inventory::Inventory>) -> Result<Vec<u8>, WorldError> {
+        let (phase,objective)=self.shelter_objective(bag);
         let mut bytes=Vec::new(); word(&mut bytes,crate::shelter::JOURNAL);
         bytes.extend(world::literal_name("Rescue the Shelter Hold")?);
         bytes.extend(world::literal_name(crate::shelter::guidance(self.shelter))?);
-        word(&mut bytes,ICON); word(&mut bytes,if self.shelter==7 {COMPLETED} else {UNDERWAY}); word(&mut bytes,1);
-        bytes.extend(world::literal_name(crate::shelter::guidance(self.shelter))?);
+        word(&mut bytes,ICON); word(&mut bytes,if self.shelter==7 {COMPLETED} else {UNDERWAY}); word(&mut bytes,phase);
+        bytes.extend(world::literal_name(objective)?);
         word(&mut bytes,1); bytes.extend((-1.0f64).to_le_bytes()); bytes.extend((-1.0f64).to_le_bytes());
         word(&mut bytes,0); bytes.extend(0f64.to_le_bytes()); bytes.extend(0f64.to_le_bytes());
         word(&mut bytes,u32::from(play_fx)); Ok(bytes)

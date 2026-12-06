@@ -1,0 +1,11 @@
+AC2:Unreal 0.11.3 for Windows x64
+
+The Windows client now displays the world's native lighting with the same gamma as the development client. Spatial anti-aliasing remains enabled.
+
+Inventory and Options resize their content and keep a single bottom rail. Options can be shrunk after reopening it with Escape. The vitals bar can be positioned against the screen edges, with room for active effects.
+
+Hotbar slots display their assigned keys. The first row defaults to digits and the second row to Shift plus digits. Rows three through five start unbound. Set or change their keys in Options > Core > Key Bindings.
+
+Click the primary combat button again to disengage. Z returns the character to peace.
+
+Use Check for updates in the launcher or run the Windows installer.

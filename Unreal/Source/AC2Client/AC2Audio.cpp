@@ -39,7 +39,9 @@ bool FAC2Audio::Open(UWorld* World,const FString& Directory)
 {
     if(!World || FParse::Param(FCommandLine::Get(),TEXT("nosound")))return false;
     FString GM=FPlatformMisc::GetEnvironmentVariable(TEXT("AC2_GM_DLS"));
+#if PLATFORM_WINDOWS
     if(GM.IsEmpty())GM=FPlatformMisc::GetEnvironmentVariable(TEXT("SystemRoot"))/TEXT("System32/drivers/gm.dls");
+#endif
     if(!Impl->Mixer.Open(Directory, GM)){UE_LOG(LogTemp,Warning,TEXT("AC2 audio player could not start or read the DATs"));return false;}
     Impl->Output.Reset(NewObject<USoundWaveProcedural>());
     Impl->Output->SetSampleRate(44100);Impl->Output->NumChannels=2;

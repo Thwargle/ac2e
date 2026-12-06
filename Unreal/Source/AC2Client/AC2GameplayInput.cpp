@@ -35,7 +35,7 @@ void AAC2PlayerController::ApplyGameplayKeys(const FAC2KeyBindings& NewKeys)
                 const auto& Chord = Binding.Chord;
                 // Held movement works alongside other keys. For shortcuts and
                 // chorded commands use retail's exact modifier layer.
-                if (!Binding.Hold && !Chord.Key.IsModifierKey() && (Binding.Shortcut || Chord.HasAnyModifierKeys()) &&
+                if (!Binding.Hold && !Chord.Key.IsModifierKey() && (Binding.Shortcut || Binding.Slot!=INDEX_NONE || Chord.HasAnyModifierKeys()) &&
                     (PlayerInput->IsShiftPressed() != bool(Chord.bShift) || PlayerInput->IsCtrlPressed() != bool(Chord.bCtrl) ||
                      PlayerInput->IsAltPressed() != bool(Chord.bAlt) || PlayerInput->IsCmdPressed() != bool(Chord.bCmd))) return;
                 DispatchGameplayKey(Binding, Event == IE_Pressed);
@@ -63,11 +63,15 @@ void AAC2PlayerController::DispatchPointerKey(FKey Key, const FModifierKeysState
         if (Binding.Chord == Chord) { DispatchGameplayKey(Binding, true, Amount); return; }
     // Preserve plain wheel/autorun while walking, unless the modifier has its own binding.
     for (const auto& Binding : Keys.Rows)
-        if (Binding.Chord == FInputChord(Key) && !Binding.Shortcut) { DispatchGameplayKey(Binding, true, Amount); return; }
+        if (Binding.Chord == FInputChord(Key) && !Binding.Shortcut && Binding.Slot==INDEX_NONE) { DispatchGameplayKey(Binding, true, Amount); return; }
 }
 
 void AAC2PlayerController::DispatchGameplayKey(const FAC2KeyBinding& Binding, bool Pressed, float Amount)
 {
+    if(Binding.Slot!=INDEX_NONE){
+        if(auto* H=Cast<AAC2HUD>(GetHUD());H && H->GameUI)H->GameUI->ActivateShortcut(Binding.Slot);
+        return;
+    }
     if (Binding.Shortcut)
     {
         if (auto* H = Cast<AAC2HUD>(GetHUD()); H && H->GameUI) H->GameUI->HandleShortcutAction(Binding.Shortcut);

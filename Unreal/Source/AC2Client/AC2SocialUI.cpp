@@ -29,8 +29,10 @@ void SAC2GameUI::UpdateScrollbar(uint32 Id,int32 Offset,int32 Maximum,FIntRect& 
             const FIntPoint Delta(0,Bar.Min.Y+FMath::RoundToInt(FMath::Max(0,Bar.Height()-Native.Nodes[J].Rect.Height())*(Maximum?float(Offset)/Maximum:0))-Native.Nodes[J].Rect.Min.Y);
             for(int32 K=J;K<Native.Nodes.Num();++K){int32 P=K;while(P!=J && Native.Nodes.IsValidIndex(P))P=Native.Nodes[P].Parent;
                 if(P==J){Native.Nodes[K].Rect+=Delta;Native.Nodes[K].Clip=Native.Nodes[K].Rect;Native.Nodes[K].Clip.Clip(Bar);}}
-            Thumb=Native.Nodes[J].Rect;break;
-        }break;
+            Thumb=Native.Nodes[J].Rect;
+            break;
+        }
+        break;
     }
 }
 void SAC2GameUI::DragExamine(float Y)

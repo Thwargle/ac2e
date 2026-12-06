@@ -14,6 +14,9 @@ struct FAC2AvatarChoice
     uint32 Race = 1, Sex = 4096, Physics = 0, Appearance = 0;
     // Position in the creation scene, not a starting area in the server world.
     uint32 HoldingLocation = 0;
+    // Keep the original lineup field in place. The roster's resolved mesh ID
+    // occupies the former padding before the first container.
+    uint32 BodyVisual = 0;
     TMap<uint32,uint32> PreviewHeldObjects; // native holding location -> entity DID
     TArray<float> Heights, Builds;
     TMap<uint32, TArray<FAC2AppearanceKey>> Choices;
@@ -43,12 +46,13 @@ struct FAC2ItemDefinition
     // gmEntity::IsMultiItemUse reads IntStat 0x2D0, not a fixed item DID.
     int32 UseTargets = 0;
     // Native IntStats::ImplementType (0xFA0), not the entity script class.
-    TOptional<uint32> Implement;
+    TOptional<uint32> Implement, EntityType;
     FString Name, Description;
     int32 Armor = 0, Damage = 0, MinLevel = 1;
     bool HasArmor = false, HasDamage = false;
     uint32 Physique = 0;
     bool StartsEquipped = false;
+    FString EquipError(uint32 Slot, uint32 CharacterRace, int32 CharacterLevel) const;
 };
 class FAC2CharacterCatalog
 {
@@ -96,12 +100,15 @@ class FAC2CharacterStore
   public:
     TArray<FAC2CharacterProfile> Characters;
     FString ActiveId;
+    FAC2CharacterProfile *Active();
+#if WITH_DEV_AUTOMATION_TESTS
+    // Legacy file-format fixtures are only available to automation.
     bool Load(const FString &Path, const FAC2CharacterCatalog &Catalog, FString &Error);
     bool Save(const FString &Path, FString &Error) const;
     bool Create(FString Name, uint32 Race, uint32 Sex, float Height, float Build,
                 const FAC2CharacterCatalog &Catalog, FString &Error,
                 const TMap<uint32, int32> *Appearance = nullptr);
-    FAC2CharacterProfile *Active();
     static bool ValidateName(FString &Name, FString &Error);
     static bool Validate(const FAC2CharacterProfile &Profile, const FAC2CharacterCatalog &Catalog);
+#endif
 };

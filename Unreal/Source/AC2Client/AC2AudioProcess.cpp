@@ -8,9 +8,10 @@ FAC2AudioProcess::~FAC2AudioProcess()
 }
 bool FAC2AudioProcess::Open(const FString& Directory, const FString& Bank)
 {
-    FString Exe = FPaths::Combine(FPlatformProcess::BaseDir(), TEXT("ac2-audio-player.exe"));
+    const TCHAR* HelperName = PLATFORM_WINDOWS ? TEXT("ac2-audio-player.exe") : TEXT("ac2-audio-player");
+    FString Exe = FPaths::Combine(FPlatformProcess::BaseDir(), HelperName);
     if (!FPaths::FileExists(Exe))
-        Exe = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("../Audio/Bridge/target/release/ac2-audio-player.exe"));
+        Exe = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir() / TEXT("../Audio/Bridge/target/release") / HelperName);
     void* ChildInput = nullptr;
     void* ChildOutput = nullptr;
     if (FPaths::FileExists(Exe) && FPlatformProcess::CreatePipe(ReadPipe, ChildOutput) &&
@@ -19,7 +20,7 @@ bool FAC2AudioProcess::Open(const FString& Directory, const FString& Bank)
         FString Dir = Directory;
         FPaths::NormalizeDirectoryName(Dir);
         const FString Args = FString::Printf(TEXT("\"%s\" \"%s\""), *Dir, *Bank);
-        Process = FPlatformProcess::CreateProc(*Exe, *Args, false, true, true, nullptr, 0, nullptr, ChildOutput, ChildInput);
+        Process = FPlatformProcess::CreateProc(*Exe, *Args, false, true, true, nullptr, 0, nullptr, ChildOutput, ChildInput, nullptr);
     }
     FPlatformProcess::ClosePipe(ChildInput, ChildOutput);
     uint32 Version = 0;

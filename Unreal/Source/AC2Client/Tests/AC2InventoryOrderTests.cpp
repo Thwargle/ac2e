@@ -34,7 +34,7 @@ bool FAC2InventoryOrderTest::RunTest(const FString&)
             {MakeShared<FJsonValueString>(TEXT("a")),MakeShared<FJsonValueString>(TEXT("b"))});
         Bag->SetArrayField(TEXT("equipment"),{});Net.Handle(Bag);
         TestEqual(TEXT("Snapshot adopts cached metadata"),Mode->Characters.Active()->Items.Num(),2);
-        Net.LootContainer=TEXT("corpse");Net.LootItems={TEXT("loot")};Net.TakeLoot(0);
+        Net.LootContainer=TEXT("corpse");Net.LootItems={TEXT("loot")};Net.TakeLoot(TEXT("loot"));
         auto Contain=Event(TEXT("contain"),TEXT("loot"));Contain->SetNumberField(TEXT("position_stamp"),1);Net.Handle(Contain);
         TestTrue(TEXT("Contain before pickup keeps metadata"),Net.Objects.Contains(TEXT("loot")));
         auto Acquired=Event(TEXT("inventory_acquired"),TEXT("loot"));Acquired->SetStringField(TEXT("owner"),Profile.Id);
@@ -64,7 +64,9 @@ bool FAC2InventoryOrderTest::RunTest(const FString&)
         auto Bulk=Event(TEXT("inventory_bulk"),TEXT("corpse"));Bulk->SetStringField(TEXT("owner"),Profile.Id);
         Bulk->SetBoolField(TEXT("transmute"),false);Bulk->SetNumberField(TEXT("status"),0);
         Bulk->SetArrayField(TEXT("items"),{MakeShared<FJsonValueString>(TEXT("taken"))});
-        Bulk->SetArrayField(TEXT("remaining"),{MakeShared<FJsonValueString>(TEXT("remaining"))});Net.Handle(Bulk);Net.Handle(Bulk);
+        Bulk->SetArrayField(TEXT("remaining"),{MakeShared<FJsonValueString>(TEXT("remaining"))});
+        Bulk->SetNumberField(TEXT("detail"),0x43d);Net.Handle(Bulk);Net.Handle(Bulk);
+        TestTrue(TEXT("Partial receipt reports the secondary code"),Mode->Notice.Contains(TEXT("1085")));
         TestTrue(TEXT("Bulk reply keeps rejected items in corpse"),Net.LootItems==TArray<FString>{TEXT("remaining")});
         TestTrue(TEXT("Bulk reply settles pending transfers"),Net.PendingPickupSounds.IsEmpty());
         Order({TEXT("a"),TEXT("late"),TEXT("loot")});

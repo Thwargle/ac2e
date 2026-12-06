@@ -104,6 +104,26 @@ bool FAC2DamageNetworkTest::RunTest(const FString&)
     TestEqual(TEXT("Remote death has final wounds"),Hash(TEXT("202")),Dead);
     Quality(TEXT("101"),0x102,100);Quality(TEXT("202"),0x102,100);
     TestEqual(TEXT("Respawn clears persistent wounds"),Hash(TEXT("202")),Clean);
+    Network.TargetId=TEXT("202");
+    auto Selected=Event(TEXT("selection_vitals"),TEXT("202"));
+    Selected->SetNumberField(TEXT("health"),45);Selected->SetNumberField(TEXT("max_health"),100);
+    Selected->SetNumberField(TEXT("vigor"),38);Selected->SetNumberField(TEXT("max_vigor"),50);
+    Network.Handle(Selected);
+    TestEqual(TEXT("Selected target snapshot applies real wounds"),Hash(TEXT("202")),Injured);
+    Create(TEXT("202"),true);
+    TestEqual(TEXT("Duplicate create of this instance preserves its health"),Hash(TEXT("202")),Injured);
+    const auto Vitals=Network.SelectedVitals();
+    TestTrue(TEXT("Target panel receives authoritative health and vigor"),
+        Vitals.IsSet() && Vitals->Health==45 && Vitals->Vigor==38);
+    Quality(TEXT("202"),0x103,20);Quality(TEXT("202"),0x10d,3);
+    const auto Updated=Network.SelectedVitals();
+    TestTrue(TEXT("New public vigor and PK damage reach the reticle"),
+        Updated.IsSet() && Updated->Vigor==20 && Updated->PKDamage==3);
+    Quality(TEXT("202"),0x102,51);
+    TestTrue(TEXT("A subsequent healing update reaches the same meter"),
+        Network.SelectedVitals().GetValue().Health==51);
+    Network.TargetId=TEXT("303");Network.Handle(Selected);
+    TestFalse(TEXT("Old selection cannot populate new target meters"),Network.SelectedVitals().IsSet());
     Quality(TEXT("101"),0x102,15);Network.ClearWorld();
     TestEqual(TEXT("Logout removes wounds from retained pawn"),Player->DamageAppearanceFingerprint(),Clean);
     TestEqual(TEXT("Logout clears previous character maximum"),Network.MaxHealth,0.f);

@@ -152,7 +152,7 @@ fn malformed_messages_never_expose_partial_rosters() {
 }
 
 #[test]
-fn a_full_world_roster_fits_in_one_reliable_message() {
+fn a_full_roster_fits_in_one_native_envelope() {
     let friends = (0..MAX_LIST)
         .map(|i| Friend {
             name: format!("Character{i:023}"),
@@ -166,6 +166,6 @@ fn a_full_world_roster_fits_in_one_reliable_message() {
         friends,
     };
     let encoded = roster.encode().unwrap();
-    assert!(encoded.len() <= MAX_WORLD_PAYLOAD);
+    assert!(encoded.len() <= MAX_MESSAGE);
     assert_eq!(Event::decode(&encoded).unwrap(), roster);
 }

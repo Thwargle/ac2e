@@ -13,6 +13,10 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Rendering/DrawElements.h"
 #include "Widgets/SCanvas.h"
+#include "Widgets/Layout/SBorder.h"
+#include "Widgets/Input/SButton.h"
+#include "Widgets/Input/SSpinBox.h"
+#include "Widgets/Text/STextBlock.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Brushes/SlateColorBrush.h"
 
@@ -122,7 +126,23 @@ void SAC2GameUI::Construct(const FArguments &Args)
              .RenderTransformPivot(FVector2D::ZeroVector).RenderTransform_Lambda([this](){return FSlateRenderTransform(Scale);})
              .Visibility_Lambda([this](){return !OptionConfirmationOpen() && ShowSocial && SocialTab==0 && Mode->Network && Mode->Network->Fellows.IsEmpty() && (Mode->Network->FellowshipInviter.IsEmpty() || FPlatformTime::Seconds()>=Mode->Network->FellowshipInvitationUntil)?EVisibility::Visible:EVisibility::Collapsed;})
              .OnEnter_Lambda([this](){SocialAction(TEXT("FellowshipCreateButton"));FSlateApplication::Get().ClearKeyboardFocus();})
-             .OnEscape_Lambda([](){FSlateApplication::Get().ClearKeyboardFocus();})]];
+             .OnEscape_Lambda([](){FSlateApplication::Get().ClearKeyboardFocus();})]
+        + SCanvas::Slot()
+            .Position_Lambda([this](){return (Size*Scale-FVector2D(250,100))*.5;})
+            .Size(FVector2D(250,100))
+            [SAssignNew(ChestQuantityPanel,SBorder).Padding(8)
+             .Visibility_Lambda([this](){return DepositSource.IsEmpty()?EVisibility::Collapsed:EVisibility::Visible;})
+             [SNew(SVerticalBox)
+              + SVerticalBox::Slot().AutoHeight()[SNew(STextBlock).Text_Lambda([this](){return FText::FromString(WithdrawingStack?TEXT("Quantity to take"):TEXT("Quantity to deposit"));})]
+              + SVerticalBox::Slot().AutoHeight().Padding(0,4)[SNew(SSpinBox<int32>).MinValue(1)
+                  .MaxValue_Lambda([this](){return TOptional<int32>(DepositMaximum);})
+                  .Value_Lambda([this](){return DepositAmount;})
+                  .OnValueChanged_Lambda([this](int32 Amount){DepositAmount=Amount;})]
+              + SVerticalBox::Slot().AutoHeight()[SNew(SHorizontalBox)
+                  + SHorizontalBox::Slot().FillWidth(1)[SNew(SButton).Text_Lambda([this](){return FText::FromString(WithdrawingStack?TEXT("Take"):TEXT("Deposit"));})
+                      .OnClicked_Lambda([this](){FinishChestDeposit(true);return FReply::Handled();})]
+                  + SHorizontalBox::Slot().FillWidth(1)[SNew(SButton).Text(FText::FromString(TEXT("Cancel")))
+                      .OnClicked_Lambda([this](){FinishChestDeposit(false);return FReply::Handled();})]]]]];
     SetVisibility(TAttribute<EVisibility>::CreateLambda([this]() {
         if (!VisibleWorld())
             return EVisibility::Collapsed;
@@ -152,6 +172,8 @@ FSlateRect SAC2GameUI::ChatRect() const
 }
 void SAC2GameUI::Tick(const FGeometry &G, double Time, float Delta)
 {
+    if(!DepositSource.IsEmpty() && (!Mode.IsValid() || !Mode->Network || !Mode->Network->IsWorld() ||
+        Mode->Network->Dead || Mode->Network->LootContainer!=DepositChest))FinishChestDeposit(false);
     ShortcutTime=Time;
     if(ShowFps && Delta>0){
         FpsInterval+=Delta;
@@ -337,7 +359,7 @@ void SAC2GameUI::Rebuild()
     {
         Native.Visibility.Add(Token(TEXT("OptionField")),true);
         Native.Visibility.Add(Token(TEXT("ExaminationField")),false);
-        Native.Root(0x22000001,LeftPanelRoot());
+        Native.Root(0x22000001,TEXT("OptionField"));
         BuildWindowContent(Token(TEXT("OptionField")),[&]{BuildOptions();});
         RaiseWindow(Token(TEXT("OptionField")));
         BuildOptionChoiceMenu();
@@ -382,10 +404,9 @@ void SAC2GameUI::Rebuild()
     }
     Show(TEXT("HealthText"), HealthNumbers);
     Show(TEXT("VigorText"), VigorNumbers);
-    // gmShortcutUI::CheckAttackButtons: keep both native buttons, ghost the
-    // unavailable action, and update from the server's acknowledged attack state.
+    // The primary combat control toggles stance; the dedicated stop control only disengages.
     const bool Combat=Mode->InCombat();
-    Native.States.Add(Token(TEXT("StartAttackButton")),Token(Combat?TEXT("ghosted"):TEXT("normal")));
+    Native.States.Add(Token(TEXT("StartAttackButton")),Token(TEXT("normal")));
     Native.States.Add(Token(TEXT("StopAttackButton")),Token(Combat?TEXT("normal"):TEXT("ghosted")));
     const auto *P = Mode->Characters.Active();
     if(P && ModeHasNetwork && !SelectedNetworkItem.IsEmpty())
@@ -427,6 +448,23 @@ void SAC2GameUI::Rebuild()
     const uint32 Conflict=Status ? Status->PKStatus : 0;
     Native.States.Add(Token(TEXT("PKStatusField")),Token(Conflict<UE_ARRAY_COUNT(ConflictStates)?ConflictStates[Conflict]:ConflictStates[0]));
     Native.Visibility.Add(Token(TEXT("Overlay")),ShowStats && InspectedObject==TEXT("status:vitae"));
+    // The 666x256 layout includes an empty activity queue and room for future
+    // effects. Keep DAT anchors intact and constrain only the occupied rows.
+    if(const auto* Layout=Native.Layouts.Find(0x2200002b)){
+        const auto* Cap=Layout->Controls.FindByPredicate([](const auto& C){return C.Id==0xe11e3a97u;});
+        const auto* Effects=Layout->Find(TEXT("EffectListBox"));
+        if(Cap)Native.VitalsPlacementSize=Cap->Rect.Max+FIntPoint(1,1);
+        if(Status && Effects){
+            int32 Count=0;
+            const auto Now=Status->ServerTime();
+            for(const auto& Pair:Status->StatusEffects){
+                const auto& E=Pair.Value;
+                if(!(E.Flags&6) || E.Duration<=0 || !Now.IsSet() || E.Cast+E.Duration>*Now)++Count;
+            }
+            const int32 Columns=FMath::Max(1,(Effects->Rect.Width()+1)/32);
+            Native.VitalsPlacementSize.Y+=FMath::Min(Effects->Rect.Height()+1,FMath::DivideAndRoundUp(Count,Columns)*38);
+        }
+    }
     Native.Root(0x2200002b, TEXT("StatusbarField"));
     Native.Visibility.Remove(Token(TEXT("Overlay")));
     BuildWindowContent(Token(TEXT("StatusbarField")),[&]{BuildStatusIndicators();});
@@ -474,7 +512,7 @@ void SAC2GameUI::Rebuild()
     Bind(TEXT("OptionButton"), TEXT("Options"));
     Bind(TEXT("StartAttackButton"), TEXT("StartAttack"));
     Bind(TEXT("StopAttackButton"), TEXT("StopAttack"));
-    Hints.Add(TEXT("StartAttackButton"),TEXT("Enter combat. Select a creature to attack."));
+    Hints.Add(TEXT("StartAttackButton"),Combat?TEXT("Return to peace."):TEXT("Enter combat. Select a creature to attack."));
     Hints.Add(TEXT("StopAttackButton"),TEXT("Return to peace."));
     Bind(TEXT("SkillButton"), TEXT("Skills"));
     Bind(TEXT("SocialButton"), TEXT("Social"));
@@ -637,7 +675,7 @@ void SAC2GameUI::Rebuild()
                      FString::Printf(TEXT("Health: %.0f / %.0f"), P->Health,MaxHealth),
                      FString::Printf(TEXT("Vigor: %.0f / %.0f"), P->Vigor,MaxVigor),
                      FString::Printf(TEXT("Known armor: %d"), P->Armor(Mode->CharacterCatalog)),
-                     Mode->Network ? TEXT("Server character profile") : TEXT("Offline character profile")};
+                     TEXT("Character profile")};
             if(Net && Net->QuestPoints.IsSet())Lines.Add(FString::Printf(TEXT("Quest points: %u"), *Net->QuestPoints));
         }
         for(const auto& Line:Lines)Examination.Add({Line});
@@ -704,6 +742,14 @@ int32 SAC2GameUI::OnPaint(const FPaintArgs &Args, const FGeometry &G, const FSla
     const FGeometry P = G.MakeChild(Size, FSlateLayoutTransform(Scale));
     auto PaintChat = [&](const FAC2NativeNode& Node, int32 ChatLayer)
     {
+        if(Node.HidePrintedShortcutDigit){
+            // Both DAT hotbar bitmaps print the original digits on black.
+            // Preserve the slot edges while replacing an obsolete printed key.
+            static const FSlateColorBrush Blank(FLinearColor::Black);
+            const FIntRect InsideSlot(Node.Rect.Min+FIntPoint(1,1),Node.Rect.Max-FIntPoint(1,1));
+            FSlateDrawElement::MakeBox(Out,++ChatLayer,P.ToPaintGeometry(FVector2D(InsideSlot.Size()),
+                FSlateLayoutTransform(FVector2D(InsideSlot.Min))),&Blank);
+        }
         const int32 NodeIndex=int32(&Node-Native.Nodes.GetData());
         for(const auto& Icon:Icons)if(Icon.NativeNode==NodeIndex)
             if(const auto* Brush=Native.Brush(Icon.Image))
@@ -808,11 +854,17 @@ int32 SAC2GameUI::OnPaint(const FPaintArgs &Args, const FGeometry &G, const FSla
             ESlateDrawEffect::None,FLinearColor(0,0,0,.68f));
         BodyFont->Draw(Out,++Layer,P,FString::Printf(TEXT("%d FPS"),MeasuredFps),Origin+FVector2D(5,2),FLinearColor::White);
     }
-    return Native.Paint(Out,Layer+1,P,Fonts,{},OptionDialogNodesStart);
+    Layer=Native.Paint(Out,Layer+1,P,Fonts,{},OptionDialogNodesStart);
+    if(!DepositSource.IsEmpty()){
+        FArrangedChildren Children(EVisibility::Visible);ChildSlot.GetWidget()->ArrangeChildren(G,Children);
+        for(int32 I=0;I<Children.Num();++I)if(Children[I].Widget==ChestQuantityPanel)
+            Layer=Children[I].Widget->Paint(Args.WithNewParent(this),Children[I].Geometry,Cull,Out,Layer+1,Style,Enabled);
+    }
+    return Layer;
 }
 bool SAC2GameUI::WindowResizeAt(FVector2D Point,uint32& Root,uint8& Edges) const
 {
-    if(Frontend || MapUI.OwnsPointer(Point))return false;
+    if(!Frontend && MapUI.OwnsPointer(Point) && !WindowAt(Point))return false;
     if(const uint32 Window=WindowAt(Point))if(const auto* N=Native.Find(Window);N && N->Attr(TEXT("allow_resize")) && Window!=Token(TEXT("ShortcutField"))){
         const int32 Grip=6;Edges=0;
         if(Point.X<N->Rect.Min.X+Grip)Edges|=1;else if(Point.X>=N->Rect.Max.X-Grip)Edges|=2;
@@ -918,6 +970,11 @@ bool SAC2GameUI::BeginWindowDrag(bool PanelsOnly)
     }
     return false;
 }
+void SAC2GameUI::UpdateWindowDrag()
+{
+    const FVector2D Delta=Mouse-WindowPress;
+    Native.RootOffsets.Add(DragWindow,WindowOffset+FIntPoint(FMath::RoundToInt(Delta.X),FMath::RoundToInt(Delta.Y)));
+}
 void SAC2GameUI::EndWindowDrag()
 {
     if(!DragWindow)return;
@@ -957,9 +1014,9 @@ FReply SAC2GameUI::OnMouseMove(const FGeometry &G, const FPointerEvent &E)
     if(ResizeWindow){ResizeWindowTo(Mouse);return FReply::Handled();}
     if(DragWindow)
     {
-        const FVector2D D=Mouse-WindowPress;
-        Native.RootOffsets.Add(DragWindow,WindowOffset+FIntPoint(FMath::RoundToInt(D.X),FMath::RoundToInt(D.Y)));
-        Rebuild();return FReply::Handled();
+        // Tick lays out the latest pointer position once per rendered frame.
+        UpdateWindowDrag();
+        return FReply::Handled();
     }
     if(DraggingExamine){DragExamine(Mouse.Y);return FReply::Handled();}
     if(DraggingIngredients){DragIngredients(Mouse.Y);return FReply::Handled();}
@@ -1012,8 +1069,45 @@ FReply SAC2GameUI::OnPreviewMouseButtonDown(const FGeometry &G, const FPointerEv
         return OnMouseButtonDown(G,E);
     return FReply::Unhandled();
 }
+void SAC2GameUI::BeginChestDeposit(int32 Index,int32 Destination)
+{
+    auto& Net=*Mode->Network;
+    if(!Net.DepositChestType().IsSet())return;
+    const auto& Item=Mode->Characters.Active()->Items[Index];
+    if(Item.Equipped || Item.NetworkId.IsEmpty() || Item.Quantity<=0)return;
+    if(Item.Quantity==1){Net.DepositItem(Index,Destination,1);return;}
+    WithdrawingStack=false;
+    DepositSource=Item.NetworkId;
+    DepositChest=Net.LootContainer;
+    const int32 DepositSlot=FMath::Clamp(Destination,0,Net.LootItems.Num());
+    DepositTarget=Net.LootItems.IsValidIndex(DepositSlot)?Net.LootItems[DepositSlot]:FString();
+    DepositAmount=DepositMaximum=Item.Quantity;
+}
+
+void SAC2GameUI::FinishChestDeposit(bool Confirm)
+{
+    const FString Source=MoveTemp(DepositSource);
+    if(!Confirm || Source.IsEmpty() || !Mode.IsValid() || !Mode->Network)return;
+    auto& Net=*Mode->Network;
+    if(Net.LootContainer!=DepositChest)return;
+    const auto* P=Mode->Characters.Active();
+    if(!P)return;
+    if(WithdrawingStack){
+        const auto* Target=P->Items.FindByPredicate([&](const auto& I){return !I.Equipped && I.NetworkId==DepositTarget;});
+        const bool StillEmpty=!P->Items.ContainsByPredicate([&](const auto& I){return !I.Equipped && I.Cell==WithdrawSlot;});
+        if(Target || (DepositTarget.IsEmpty() && StillEmpty))
+            Net.WithdrawItem(Source,Target?Target->Cell:WithdrawSlot,DepositAmount);
+        return;
+    }
+    // Re-resolve both ends when confirming. Other chest viewers may have moved the target.
+    const int32 Index=P->Items.IndexOfByPredicate([&](const auto& I){return I.NetworkId==Source;});
+    const int32 Slot=DepositTarget.IsEmpty()?Net.LootItems.Num():Net.LootItems.IndexOfByKey(DepositTarget);
+    if(Index!=INDEX_NONE && Slot!=INDEX_NONE)Net.DepositItem(Index,Slot,DepositAmount);
+}
+
 FReply SAC2GameUI::OnMouseButtonDown(const FGeometry &G, const FPointerEvent &E)
 {
+    if(!DepositSource.IsEmpty())return FReply::Handled();
     OnMouseMove(G, E);
     if(OptionConfirmationOpen()){
         if(E.GetEffectingButton()==EKeys::LeftMouseButton)for(const auto& B:Buttons)if(Inside(B.Value,Mouse)){
@@ -1083,7 +1177,7 @@ FReply SAC2GameUI::OnMouseButtonDown(const FGeometry &G, const FPointerEvent &E)
             if (AllowsPanelButton(B.Key,Mouse) && Inside(B.Value, Mouse))
             {
                 PressedAction = B.Key;
-                ItemPressPoint=Mouse;DragItem.Reset();DragBinding={};DragShortcut=INDEX_NONE;
+                ItemPressPoint=Mouse;DragItem.Reset();DragChest.Reset();DragBinding={};DragShortcut=INDEX_NONE;
                 ShortcutDragStarted=ShortcutDragAttempted=false;
                 if(Mode->Network)
                 {
@@ -1091,6 +1185,13 @@ FReply SAC2GameUI::OnMouseButtonDown(const FGeometry &G, const FPointerEvent &E)
                     const int32 Index=Key.StartsWith(TEXT("Item"))?FCString::Atoi(*Key.Mid(4)):
                         Key.StartsWith(TEXT("Cell"))&&P?P->Items.IndexOfByPredicate([&](const auto& I){return !I.Equipped && I.Cell==FCString::Atoi(*Key.Mid(4));}):INDEX_NONE;
                     if(P && P->Items.IsValidIndex(Index))DragItem=P->Items[Index].NetworkId;
+                    if(Key.StartsWith(TEXT("LootItem")) && Mode->Network->DepositChestType().IsSet()){
+                        const int32 LootIndex=FCString::Atoi(*Key.Mid(8));
+                        if(DisplayedLootItems.IsValidIndex(LootIndex)){
+                            DragItem=DisplayedLootItems[LootIndex];
+                            DragChest=Mode->Network->LootContainer;
+                        }
+                    }
                     if(Key.StartsWith(TEXT("LearnedSkill"))){
                         const uint32 Id=FCString::Atoi(*Key.Mid(12));
                         const auto* Node=SkillData.Panel(SkillPanel).Nodes.FindByPredicate([&](const auto& N){return N.Id==Id;});
@@ -1122,7 +1223,8 @@ FReply SAC2GameUI::OnMouseButtonDown(const FGeometry &G, const FPointerEvent &E)
     if(E.GetEffectingButton()==EKeys::RightMouseButton)
         for(const auto& B:Buttons)if(B.Key.ToString().StartsWith(TEXT("LootItem")) && AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse)){
             const int32 Index=FCString::Atoi(*B.Key.ToString().Mid(8));
-            if(Mode->Network && Mode->Network->LootItems.IsValidIndex(Index))InspectTarget(Mode->Network->LootItems[Index]);
+            if(Mode->Network && DisplayedLootItems.IsValidIndex(Index) && Mode->Network->LootItems.Contains(DisplayedLootItems[Index]))
+                InspectTarget(DisplayedLootItems[Index]);
             return FReply::Handled();
         }
     if(E.GetEffectingButton()==EKeys::RightMouseButton)
@@ -1152,6 +1254,7 @@ FReply SAC2GameUI::OnMouseButtonDown(const FGeometry &G, const FPointerEvent &E)
 
 FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
 {
+    if(!DepositSource.IsEmpty())return FReply::Handled();
     Mouse = G.AbsoluteToLocal(E.GetScreenSpacePosition()) / Scale;
     if(OptionConfirmationOpen()){
         if(E.GetEffectingButton()==EKeys::LeftMouseButton){
@@ -1182,7 +1285,7 @@ FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
     if(DraggingChat && E.GetEffectingButton()==EKeys::LeftMouseButton)
     {DragChat(Mouse.Y);DraggingChat=false;return FReply::Handled().ReleaseMouseCapture();}
     if(DragWindow && E.GetEffectingButton()==EKeys::LeftMouseButton)
-    {EndWindowDrag();return FReply::Handled().ReleaseMouseCapture();}
+    {UpdateWindowDrag();EndWindowDrag();Rebuild();return FReply::Handled().ReleaseMouseCapture();}
     if(CameraLeft || CameraRight)return CameraButtonUp(E);
     if(RotatingPortrait && E.GetEffectingButton()==EKeys::LeftMouseButton)
     {RotatingPortrait=false;return FReply::Handled().ReleaseMouseCapture();}
@@ -1202,6 +1305,24 @@ FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
         {
             const auto* P=Mode->Characters.Active();
             const int32 Index=P?P->Items.IndexOfByPredicate([&](const auto& I){return I.NetworkId==DragItem;}):INDEX_NONE;
+            if(!DragChest.IsEmpty()){
+                auto& Net=*Mode->Network;
+                if(P && DragChest==Net.LootContainer && Net.DepositChestType().IsSet())
+                    for(const auto& B:Buttons)if(B.Key.ToString().StartsWith(TEXT("Cell")) && AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse)){
+                        const int32 Cell=FCString::Atoi(*B.Key.ToString().Mid(4));
+                        const int32 Quantity=Net.ChestItemQuantity(DragItem);
+                        if(Quantity==1)Net.WithdrawItem(DragItem,Cell,1);
+                        if(Quantity>1){
+                            WithdrawingStack=true;DepositSource=DragItem;DepositChest=DragChest;WithdrawSlot=Cell;
+                            const auto* Target=P->Items.FindByPredicate([&](const auto& I){return !I.Equipped && I.Cell==Cell;});
+                            DepositTarget=Target?Target->NetworkId:FString();
+                            DepositAmount=DepositMaximum=Quantity;
+                        }
+                        break;
+                    }
+                DragChest.Reset();DragItem.Reset();PressedAction=NAME_None;Native.Pressed=0;
+                return FReply::Handled().ReleaseMouseCapture();
+            }
             if(Index!=INDEX_NONE)for(const auto& B:Buttons)if(B.Key.ToString().StartsWith(TEXT("CraftIngredient")) && AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse)){
                 Mode->Network->SetCraftIngredient(FCString::Atoi(*B.Key.ToString().Mid(15)),DragItem);
                 DragItem.Reset();PressedAction=NAME_None;Native.Pressed=0;return FReply::Handled().ReleaseMouseCapture();
@@ -1211,7 +1332,19 @@ FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
                 Mode->Network->SellItem(Index);DragItem.Reset();PressedAction=NAME_None;Native.Pressed=0;
                 return FReply::Handled().ReleaseMouseCapture();
             }
-            if(Index!=INDEX_NONE)
+            if(Index!=INDEX_NONE && WindowOwns(Token(TEXT("ExternalContainerField")),Mouse))
+            {
+                const auto* Container=Native.Find(TEXT("ExternalContainer"));
+                const auto* List=Container?Native.Descendant(*Container,TEXT("ContainerListBox")):nullptr;
+                const FIntPoint Point(Mouse.X,Mouse.Y);
+                if(List && List->Clip.Contains(Point))
+                {
+                    const FIntPoint Offset=Point-List->Clip.Min;
+                    const int32 Columns=FMath::Max(1,List->Clip.Width()/36);
+                    BeginChestDeposit(Index,(LootRow+Offset.Y/36)*Columns+FMath::Min(Offset.X/36,Columns-1));
+                }
+            }
+            else if(Index!=INDEX_NONE)
             {
                 for(const auto& B:Buttons)if(B.Key.ToString().StartsWith(TEXT("Cell")) && AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse))
                     {Mode->Network->MoveItem(Index,FCString::Atoi(*B.Key.ToString().Mid(4)));break;}
@@ -1250,6 +1383,11 @@ FReply SAC2GameUI::OnMouseButtonDoubleClick(const FGeometry &G, const FPointerEv
 {
     if(OptionConfirmationOpen() || OpenOptionChoice!=INDEX_NONE)return OnMouseButtonDown(G,E);
     Mouse = G.AbsoluteToLocal(E.GetScreenSpacePosition()) / Scale;
+    if(E.GetEffectingButton()==EKeys::LeftMouseButton){
+        const FName CombatButton(TEXT("StartAttackButton"));
+        if(const auto* R=Buttons.Find(CombatButton);R && Inside(*R,Mouse) && AllowsPanelButton(CombatButton,Mouse))
+            return OnMouseButtonDown(G,E);
+    }
     if(E.GetEffectingButton()==EKeys::LeftMouseButton && Mode->Network)
         for(const auto& B:Buttons)if(AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse)){
             const FString Key=B.Key.ToString();
@@ -1260,7 +1398,11 @@ FReply SAC2GameUI::OnMouseButtonDoubleClick(const FGeometry &G, const FPointerEv
                 DragBinding={};DragItem.Reset();DragShortcut=INDEX_NONE;ShortcutDragStarted=ShortcutDragAttempted=false;
                 PressedAction=NAME_None;Native.Pressed=0;AddSkillShortcut(Skill);
                 return FReply::Handled().ReleaseMouseCapture();}
-            if(Key.StartsWith(TEXT("LootItem"))){Mode->Network->TakeLoot(FCString::Atoi(*Key.Mid(8)));return FReply::Handled();}
+            if(Key.StartsWith(TEXT("LootItem"))){
+                const int32 Index=FCString::Atoi(*Key.Mid(8));
+                if(DisplayedLootItems.IsValidIndex(Index))Mode->Network->TakeLoot(DisplayedLootItems[Index]);
+                return FReply::Handled();
+            }
         }
     if (E.GetEffectingButton() == EKeys::LeftMouseButton && MapUI.DoubleClick(Mouse))
     {
@@ -1330,6 +1472,7 @@ FReply SAC2GameUI::OnMouseWheel(const FGeometry &G, const FPointerEvent &E)
 }
 FReply SAC2GameUI::OnKeyDown(const FGeometry &, const FKeyEvent &E)
 {
+    if(!DepositSource.IsEmpty()){if(E.GetKey()==EKeys::Escape)FinishChestDeposit(false);return FReply::Handled();}
     if(OpenOptionChoice!=INDEX_NONE){
         if(E.GetKey()==EKeys::Escape){CloseOptionChoice();Rebuild();}
         return FReply::Handled();
@@ -1397,7 +1540,8 @@ void SAC2GameUI::Action(FName Name)
         EndChat();
     if (Name == TEXT("StartAttack") || Name == TEXT("StopAttack"))
     {
-        Mode->SetCombat(Name==TEXT("StartAttack"));
+        const bool Active=Mode->Network ? Mode->Network->RequestedCombat() : Mode->InCombat();
+        Mode->SetCombat(Name==TEXT("StartAttack") && !Active);
         return;
     }
     if(Name==TEXT("Skills") || Name==TEXT("Quests"))
@@ -1435,20 +1579,8 @@ void SAC2GameUI::Action(FName Name)
                 P->Items.IndexOfByPredicate([&](const auto &I) { return !I.Equipped && I.Cell == Cell; });
             if (Index != INDEX_NONE)
                 SelectItem(Index);
-            else if (P->Items.IsValidIndex(SelectedItem))
-            {
-                if(Mode->Network) {Mode->Network->MoveItem(SelectedItem,Cell);return;}
-                auto Previous = Mode->Characters;
-                FString Error;
-                if (P->Move(SelectedItem, Cell, Error) &&
-                    Mode->Characters.Save(Mode->CharacterSavePath, Error))
-                    UpdatePortrait();
-                else
-                {
-                    Mode->Characters = Previous;
-                    Log.Add(EAC2ChatType::Error, Error);
-                }
-            }
+            else if (Mode->Network && P->Items.IsValidIndex(SelectedItem))
+                Mode->Network->MoveItem(SelectedItem, Cell);
         }
         return;
     }
@@ -1482,7 +1614,7 @@ void SAC2GameUI::ToggleStats()
         PC->SetCursor(!PC->WantsMouseLook() || ShowInventory || ShowStats || (Mode.IsValid() && Mode->bMap));
     Rebuild();
 }
-bool SAC2GameUI::ClosePanels()
+bool SAC2GameUI::ClosePanels(bool EscapePressed)
 {
     if (Mode.IsValid() && Mode->Network && Mode->Network->AwaitingItemTarget())
     {
@@ -1495,6 +1627,11 @@ bool SAC2GameUI::ClosePanels()
     if(Mode.IsValid() && Mode->Network && Mode->Network->OpenCraftRecipe){Mode->Network->CloseCraft();return true;}
     if(Mode.IsValid() && Mode->Network && !Mode->Network->LootContainer.IsEmpty()){Mode->Network->CloseLoot();return true;}
     if(Mode.IsValid() && Mode->Network && !Mode->Network->ShopVendor.IsEmpty()){Mode->Network->CloseShop();return true;}
+    if (EscapePressed && Mode.IsValid() && (Mode->Network ? Mode->Network->RequestedCombat() : Mode->InCombat()))
+    {
+        Mode->SetCombat(false);
+        return true;
+    }
     if (!ShowInventory && !ShowSkills && !ShowQuests && !ShowSocial && !ShowStats && !ShowOptions && (!Mode.IsValid() || !Mode->bMap))
         return false;
     if (Mode.IsValid()) Mode->bMap = false;
@@ -1553,38 +1690,8 @@ void SAC2GameUI::UpdatePortrait()
 }
 void SAC2GameUI::EquipSelected(bool PickWorldTarget)
 {
-    if(Mode.IsValid() && Mode->Network) {Mode->Network->UseItem(SelectedItem,0,PickWorldTarget);return;}
-    auto Previous = Mode->Characters;
-    FString Error;
-    if (auto *P = Mode->Characters.Active())
-        if (P->Equip(SelectedItem, Mode->CharacterCatalog, Error))
-        {
-            if (Mode->Characters.Save(Mode->CharacterSavePath, Error))
-            {
-                UpdatePortrait();
-                if (auto *PC = Controller(Mode))
-                    if (auto *Pawn = Cast<AAC2Explorer>(PC->GetPawn()))
-                        if (const auto *A = Mode->CharacterCatalog.Avatar(P->Race, P->Sex))
-                            Pawn->ApplyAvatar(
-                                A->Physics, P->Height, P->Build,
-                                A->Resolve(P->Appearance, P->ClothingMask(Mode->CharacterCatalog)));
-                Log.Add(EAC2ChatType::System, TEXT("Equipment saved."));
-                return;
-            }
-            Mode->Characters = Previous;
-        }
-    if (!Error.IsEmpty())
-        Log.Add(EAC2ChatType::Error, Error);
-}
-bool SAC2GameUI::SmokeEquip()
-{
-    auto *P = Mode->Characters.Active();
-    if (!P || P->Items.IsEmpty())
-        return false;
-    SelectedItem = 0;
-    uint32 Before = P->Items[0].Equipped;
-    EquipSelected();
-    return Mode->Characters.Active()->Items[0].Equipped != Before;
+    if (Mode.IsValid() && Mode->Network)
+        Mode->Network->UseItem(SelectedItem, 0, PickWorldTarget);
 }
 void SAC2GameUI::BeginChat()
 {
@@ -1701,9 +1808,10 @@ void SAC2GameUI::Submit(const FString &Input)
                 uint32 Block = 0;
                 const FVector P = Pawn->GetActorLocation();
                 AC2::WorldBlock(P, Block);
-                Log.Add(EAC2ChatType::System,
-                        FString::Printf(TEXT("Block %04X | position %.1f, %.1f, %.1f m"), Block, P.X / 100,
-                                        P.Y / 100, P.Z / 100));
+                FString Location=FString::Printf(TEXT("Block %04X | position %.1f, %.1f, %.1f m"),Block,P.X/100,P.Y/100,P.Z/100);
+                if(Mode->Network && Mode->Network->IsWorld() && (Mode->Network->Cell & 0xffff)>=0x100)
+                    Location+=FString::Printf(TEXT(" | interior cell %08X"),Mode->Network->Cell);
+                Log.Add(EAC2ChatType::System,Location);
             }
         break;
     default:
@@ -1780,7 +1888,7 @@ bool SAC2GameUI::Smoke(FString &Error)
     if(DraggingChat || Scroll!=0){Error=TEXT("Chat thumb did not return to newest history and release capture");return false;}
     Log.Lines=SavedLines;Native.RootOffsets.Add(ChatId,SavedChatOffset);Rebuild();
     // Leave native text shortcut examples visible in the following rendered HUD
-    // capture. This fixture owns a disposable offline character; never save them.
+    // capture. The rendering test uses an in-memory avatar.
     TestingShortcuts=true;ShortcutSet=0;ShortcutInstantScroll=true;Rebuild();
     TestingAliases=true;
     Submit(TEXT("/alias ;wave /me waves"));

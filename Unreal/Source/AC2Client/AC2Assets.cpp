@@ -2638,7 +2638,7 @@ struct FAC2AssetLibrary::FImpl
             C->SetMaterial(J, Material);
             if(Animating && ModelRoot.IsValid() && !SkyMode)
                 AppearanceBindings.Add({C,J,F.Material,F.OriginalMaterial?F.OriginalMaterial:F.Material,G->Type,F.Material,F.BaseAtoms});
-            if(!SkyMode && !PreviewMode) RegisterAC2WorldMaterial(Cast<UMaterialInstanceDynamic>(Material),C,Draw.Structural);
+            if(!SkyMode && !PreviewMode) RegisterAC2WorldMaterial(Cast<UMaterialInstanceDynamic>(Material),C,Draw.Structural,DrawingCell);
             if (InvisibleMaterials.Contains(F.Material) || (Authored && Authored->AppearanceOpacity <= 0.f))
                 C->SetMeshSectionVisible(J, false);
             ++Stats.ScenerySections;

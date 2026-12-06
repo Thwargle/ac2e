@@ -1,0 +1,34 @@
+diff --git a/crates/ac2-net/src/protocol/gameplay/mod.rs b/crates/ac2-net/src/protocol/gameplay/mod.rs
+--- a/crates/ac2-net/src/protocol/gameplay/mod.rs
++++ b/crates/ac2-net/src/protocol/gameplay/mod.rs
+@@ -99,12 +99,12 @@
+     /// C->S, `WM_Inventory` stub 0x5B (`CInventorySystem` 0xA, `DirectiveUnEquipItem`): an
+     /// `InvEquipDesc`.
+     pub const UNEQUIP_ITEM: u32 = 0x820E_0015;
+-    /// C->S, `WM_Inventory` stub 0x52 (`CInventorySystem` 0x11, from `CContainer` 0x9): open a
+-    /// container (long int).
+-    pub const OPEN_CONTAINER: u32 = 0x820E_000C;
+-    /// C->S, `WM_Inventory` stub 0x54 (`CInventorySystem` 0x18, from `CContainer` 0x3): close a
+-    /// container (long int).
+-    pub const CLOSE_CONTAINER: u32 = 0x820E_0047;
++    /// C->S, `gmCWInterface::UpdateOpen(true)`: `CContainer` 0x3 -> `CInventorySystem` 0x18
++    /// -> `WM_Inventory` stub 0x54 (container IID). World corpses are opened with `USE`.
++    pub const OPEN_CONTAINER: u32 = 0x820E_0047;
++    /// C->S, `gmCWInterface::UpdateOpen(false)`: `CContainer` 0x9 -> `CInventorySystem` 0x11
++    /// -> `WM_Inventory` stub 0x52 (container IID).
++    pub const CLOSE_CONTAINER: u32 = 0x820E_000C;
+     /// C->S, `WM_Inventory` stub 0x69 (`CInventorySystem` 0x1C, from `CPlayer` 0x157
+     /// `LootAllFromContainer`): an `InvTakeAllDesc`.
+     pub const LOOT_ALL: u32 = 0x820E_0068;
+diff --git a/crates/ac2-weenie/src/session/inventory.rs b/crates/ac2-weenie/src/session/inventory.rs
+--- a/crates/ac2-weenie/src/session/inventory.rs
++++ b/crates/ac2-weenie/src/session/inventory.rs
+@@ -73,7 +73,7 @@
+         Ok(())
+     }
+ 
+-    /// `gmCWInterface::UpdateOpen` -> `CContainer` 0x9 / 0x3 -> `CInventorySystem` 0x11 / 0x18:
++    /// `gmCWInterface::UpdateOpen` -> `CContainer` 0x3 / 0x9 -> `CInventorySystem` 0x18 / 0x11:
+     /// open or close `container`.
+     pub fn set_container_open(&mut self, container: u64, open: bool) {
+         let request = if open {

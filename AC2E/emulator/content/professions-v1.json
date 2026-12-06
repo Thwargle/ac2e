@@ -281926,7 +281926,7 @@
       "name": "Iron",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -281944,7 +281944,7 @@
       "name": "Bone",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282016,7 +282016,7 @@
       "name": "Tallow",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282106,7 +282106,7 @@
       "name": "Coal",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282115,7 +282115,7 @@
       "name": "Steel",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282124,7 +282124,7 @@
       "name": "Hide",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282133,7 +282133,7 @@
       "name": "Flawless Pyreal",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282151,7 +282151,7 @@
       "name": "Stone",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282160,7 +282160,7 @@
       "name": "Tukalite",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282223,7 +282223,7 @@
       "name": "Silver",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282232,7 +282232,7 @@
       "name": "Dramastic",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282241,7 +282241,7 @@
       "name": "Chitin",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282304,7 +282304,7 @@
       "name": "Wood",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282313,7 +282313,7 @@
       "name": "Runewood",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282376,7 +282376,7 @@
       "name": "Crystal",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282385,7 +282385,7 @@
       "name": "Moonglass",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282448,7 +282448,7 @@
       "name": "Sinew",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282772,7 +282772,7 @@
       "name": "Gathered Deruwood",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -282799,7 +282799,7 @@
       "name": "Imbued Obsidian",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -289576,7 +289576,7 @@
       "name": "Granite",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -289585,7 +289585,7 @@
       "name": "Gypsum",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -289594,7 +289594,7 @@
       "name": "Kaolin",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -289603,7 +289603,7 @@
       "name": "Oak",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {
@@ -289612,7 +289612,7 @@
       "name": "Slate",
       "damage": 0,
       "armor": 0,
-      "stack": 65535,
+      "stack": 1000000,
       "dye": null
     },
     {

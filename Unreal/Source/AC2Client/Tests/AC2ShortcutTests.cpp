@@ -29,6 +29,16 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
     World->SetGameMode(FURL());World->InitializeActorsForPlay(FURL());
     auto* Mode=World->GetAuthGameMode<AAC2GameMode>();Mode->FrontEnd=false;
     Mode->DatDirectory=AC2::ResolveDatDirectory(TEXT(""));
+    FString CatalogError;
+    TestTrue(TEXT("Load active item definitions"),Mode->CharacterCatalog.Open(Mode->DatDirectory,CatalogError));
+    uint32 PotionDid=0,BootDid=0;
+    for(uint32 Did:{0x47001745u,0x47000b3eu}){
+        Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Did);
+        if(const auto* D=Mode->CharacterCatalog.Items.Find(Did);D && D->Name.Contains(TEXT("Mucor Mushroom Health Potion"))){PotionDid=Did;break;}
+    }
+    // Starter boots have real wearable metadata in both client versions.
+    for(const auto& Pair:Mode->CharacterCatalog.Items)if(Pair.Value.Preferred==16 && (!BootDid || Pair.Key<BootDid))BootDid=Pair.Key;
+    TestTrue(TEXT("Active DAT supplies a health potion and wearable footwear"),PotionDid && BootDid);
     auto* PC=World->SpawnActor<AAC2PlayerController>();PC->MyHUD=World->SpawnActor<AAC2HUD>();PC->MyHUD->SetOwner(PC);
     FAC2CharacterProfile Player;Player.Id=FGuid::NewGuid().ToString();Player.Name=TEXT("Shortcut tester");
     Mode->Characters.Characters.Add(Player);Mode->Characters.ActiveId=Player.Id;
@@ -66,7 +76,7 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
         Snapshot({Potion,Boots});Tick();
         TestEqual(TEXT("Snapshot preceding object creates retains reference"),UI->Shortcuts[9].Item,Potion);
         UI->ActivateShortcut(9);TestTrue(TEXT("Pending item cannot send a guessed command"),Read().IsEmpty());
-        Create(Potion,0x47001745,3);Create(Boots,0x47000fdc,1);UI->ShowInventory=true;Tick();
+        Create(Potion,PotionDid,3);Create(Boots,BootDid,1);UI->ShowInventory=true;Tick();
         TestEqual(TEXT("Object creation resolves identity"),UI->ShortcutItemIndex(Potion),0);
         TestTrue(TEXT("Shortcut uses actual native icon"),UI->ShortcutLayers(UI->Shortcuts[9]).Num()>0 && UI->ShortcutLayers(UI->Shortcuts[9])[0].Image!=0);
         TestTrue(TEXT("Quantity appears in item shortcut tooltip"),UI->Hints.FindRef(TEXT("ShortcutSlot9")).Contains(TEXT("(3)")));
@@ -162,7 +172,7 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
         UI->ActivateShortcut(0);auto Used=Read();
         TestTrue(TEXT("Activation resolves the full item identity after reorder"),Used.Contains(TEXT("\"command\":\"use\"")) && Used.Contains(Potion));
         TestFalse(TEXT("Activation did not use the other array entry"),Used.Contains(Boots));
-        Create(Potion,0x47001745,2);Tick();
+        Create(Potion,PotionDid,2);Tick();
         TestTrue(TEXT("Stack update refreshes tooltip"),UI->Hints.FindRef(TEXT("ShortcutSlot0")).Contains(TEXT("(2)")));
         // The scrolling case examined another item. Advance the request clock
         // past the inspection throttle without depending on test execution time.

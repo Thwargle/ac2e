@@ -42,6 +42,10 @@ bool FAC2CharacterNativeTest::RunTest(const FString &)
         return false;
     }
     TestEqual(TEXT("five races / both sexes"), C.Avatars.Num(), 10);
+    for(const auto& Avatar:C.Avatars){
+        TestEqual(TEXT("Roster body resolved from the installed avatar"),Avatar.BodyVisual>>24,0x1fu);
+        TestFalse(TEXT("A roster visual cannot select a different race"),C.Avatars.ContainsByPredicate([&](const auto& Other){return Other.Race!=Avatar.Race && Other.BodyVisual==Avatar.BodyVisual;}));
+    }
     TestEqual(TEXT("Human male native entity"), C.Avatar(1, 4096)->Physics, 0x470000cdu);
     TestEqual(TEXT("Lugian female native entity"), C.Avatar(2, 8192)->Physics, 0x470000d1u);
     const auto &Human = *C.Avatar(1, 4096);

@@ -61,11 +61,11 @@ bool FAC2InteractionAudioTest::RunTest(const FString&)
             auto Reply=MakeShared<FJsonObject>();Reply->SetStringField(TEXT("event"),TEXT("inventory_result"));
             Reply->SetStringField(TEXT("id"),TEXT("42"));Reply->SetNumberField(TEXT("slot"),0);
             const uint32 Before=Audio.Plays;
-            Net.TakeLoot(0);TestEqual(TEXT("Pickup waits for acknowledgement"),Audio.Plays,Before);
+            Net.TakeLoot(TEXT("42"));TestEqual(TEXT("Pickup waits for acknowledgement"),Audio.Plays,Before);
             Reply->SetNumberField(TEXT("status"),54);Net.Handle(Reply);
             TestEqual(TEXT("Rejected pickup stays silent"),Audio.Plays,Before);
             TestFalse(TEXT("Rejected pickup does not animate a successful reach"),Player->HandlingItem());
-            Net.TakeLoot(0);Reply->SetNumberField(TEXT("status"),0);Net.Handle(Reply);
+            Net.TakeLoot(TEXT("42"));Reply->SetNumberField(TEXT("status"),0);Net.Handle(Reply);
             TestEqual(TEXT("Successful pickup plays the loot cue"),Audio.Plays,Before+1);
             TestTrue(TEXT("Confirmed pickup starts the native reach"),Player->HandlingItem());
             TestEqual(TEXT("Pickup preserves authoritative weapon mode"),Player->GetNativeMode(),0x41000010u);

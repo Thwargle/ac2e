@@ -1,5 +1,6 @@
 #include "AC2GameMode.h"
 #include "AC2GameUI.h"
+#include "GameFramework/PlayerInput.h"
 #include "AC2Network.h"
 #include "AC2CharacterUI.h"
 #include "Engine/Engine.h"
@@ -52,6 +53,11 @@ bool FAC2TextShortcutsTest::RunTest(const FString&)
     auto* Mode=World->GetAuthGameMode<AAC2GameMode>();Mode->FrontEnd=false;
     Mode->DatDirectory=AC2::ResolveDatDirectory(TEXT(""));
     auto* PC=World->SpawnActor<AAC2PlayerController>();PC->MyHUD=World->SpawnActor<AAC2HUD>();PC->MyHUD->SetOwner(PC);
+    PC->PlayerInput=NewObject<UPlayerInput>(PC);
+    PC->SetupInputComponent();
+    TArray<FAC2ShortcutKey> NativeKeys;FString KeyError;
+    FAC2ShortcutKeys::Load(Mode->DatDirectory,NativeKeys,KeyError);
+    FAC2KeyBindings Defaults;Defaults.Initialize(NativeKeys);PC->ApplyGameplayKeys(Defaults);
     FAC2CharacterProfile Player;Player.Id=FGuid::NewGuid().ToString();Player.Name=TEXT("Text shortcut tester");
     Mode->Characters.Characters.Add(Player);Mode->Characters.ActiveId=Player.Id;
     Mode->Network=MakeUnique<FAC2Network>(Mode);auto& Net=*Mode->Network;
@@ -82,20 +88,20 @@ bool FAC2TextShortcutsTest::RunTest(const FString&)
         auto NumberLabels=[&](){TArray<FString> Labels;
             for(const auto& N:UI->Native.Nodes)if(N.Id==T(TEXT("NumberDisplay")) && !N.Text.IsEmpty()){
                 Labels.Add(N.Text);
-                TestTrue(TEXT("Native corner numbers use the small outlined single-line template"),N.Rect.Width()==10 && N.Rect.Height()==10 && N.Attr(TEXT("one_line")) && N.Attr(TEXT("font_outline")));
+                TestTrue(TEXT("Native corner numbers use the small outlined single-line template"),N.Rect.Width()==32 && N.Rect.Height()==10 && N.Attr(TEXT("one_line")) && N.Attr(TEXT("font_outline")));
             }
             return Labels;
         };
         UI->Shortcuts[40]=FAC2Shortcut::ForSkill(96);UI->Shortcuts[41]=FAC2Shortcut::ForText(TEXT("/me hello"));
         UI->Submit(TEXT("/shortcut numbers on"));
         const auto Labels=NumberLabels();
-        TestTrue(TEXT("Empty slots in both rows show native corner numbers"),Labels.Num()==18 && Labels[0]==TEXT("3") && Labels[7]==TEXT("0") && Labels[8]==TEXT("1") && Labels.Last()==TEXT("0"));
+        TestTrue(TEXT("Empty slots in both rows show native corner numbers"),Labels.Num()==18 && Labels[0]==TEXT("3") && Labels[7]==TEXT("0") && Labels[8]==TEXT("S+1") && Labels.Last()==TEXT("S+0"));
         TestEqual(TEXT("Visible page number is shown"),UI->Native.Find(TEXT("SetNumberDisplay"))->Text,FString(TEXT("5")));
         UI->Submit(TEXT("/shortcut numbers off"));
         TestTrue(TEXT("Off hides dynamic numbers without changing bindings or hit targets"),NumberLabels().IsEmpty() &&
             UI->Native.Find(TEXT("SetNumberDisplay"))->Text.IsEmpty() && UI->Shortcuts[40].Skill==96 && UI->Shortcuts[41].Text==TEXT("/me hello") && UI->Buttons.Contains(TEXT("ShortcutSlot19")));
         const auto* Frame=UI->Native.Find(TEXT("ShortcutField"));
-        TestTrue(TEXT("The fixed numbered DAT frame remains intact"),Frame && Frame->Media.ContainsByPredicate([](const auto& Art){return Art.Image==0x41008d29;}));
+        TestTrue(TEXT("The fixed numbered DAT frame remains intact"),Frame && Frame->Media.ContainsByPredicate([](const auto& Art){return Art.Image==0x41008d29 || Art.Image==0x41004515;}));
         UI->Submit(TEXT("/shortcut numbers maybe"));
         TestFalse(TEXT("Invalid command leaves preference unchanged"),UI->ShowShortcutNumbers);
         float SavedNumbers=1;

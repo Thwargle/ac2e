@@ -54,7 +54,7 @@ pub fn recipe(id: u32) -> bool {
 pub fn weapon(id: u32) -> bool {
     (0x470015b2..=0x470015b7).contains(&id)
 }
-pub fn item(definition: u32, id: u64, slot: u16, quantity: u16) -> io::Result<Item> {
+pub fn item(definition: u32, id: u64, slot: u16, quantity: u32) -> io::Result<Item> {
     let a = content()
         .items
         .iter()
@@ -65,7 +65,7 @@ pub fn item(definition: u32, id: u64, slot: u16, quantity: u16) -> io::Result<It
         definition,
         visual: a.visual,
         quantity,
-        stack_limit: if definition == MATERIAL { u16::MAX } else { 1 },
+        stack_limit: if definition == MATERIAL { crate::professions::stack_limit(MATERIAL).expect("catalog material") } else { 1 },
         equipment_mask: if weapon(definition) { 0x40 } else { 0 },
         location: Location::Bag(slot),
         roll: None,

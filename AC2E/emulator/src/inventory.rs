@@ -1,6 +1,8 @@
 //! Bounded single-owner inventory transitions. No packet fields grant item authority.
 use std::collections::BTreeMap;
 
+/// Native InvMoveDesc quantities are positive signed 32-bit words.
+pub const MAX_STACK: u32 = i32::MAX as u32;
 pub const ITEM_NAMESPACE: u64 = 0x8130000000000000;
 pub const BAG_SLOTS: u16 = 78; // Local policy: 42 + 12 + 12 + 12.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,10 +16,17 @@ pub struct Item {
     pub id: u64,
     pub definition: u32,
     pub visual: u32,
-    pub quantity: u16,
-    pub stack_limit: u16,
+    pub quantity: u32,
+    pub stack_limit: u32,
     pub equipment_mask: u16,
     pub location: Location,
+}
+impl Item {
+    pub(crate) fn stacks_with(&self, other: &Item) -> bool {
+        self.stack_limit > 1 && self.stack_limit == other.stack_limit
+            && self.definition == other.definition && self.visual == other.visual
+            && self.equipment_mask == other.equipment_mask && self.roll == other.roll
+    }
 }
 /// Persisted equipment roll. Zero/None retains historical item semantics.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -82,12 +91,12 @@ pub enum Command {
     Split {
         item: u64,
         new_id: u64,
-        quantity: u16,
+        quantity: u32,
         destination: u16,
     },
     Consume {
         item: u64,
-        quantity: u16,
+        quantity: u32,
     },
     /// Remove one unstacked bag item and close its native list gap. Historical
     /// Consume remains unchanged for old journals and operator slot semantics.
@@ -98,7 +107,7 @@ pub enum Command {
     /// A distinct journal command preserves historical single-item semantics.
     ConsumeStackDense {
         item: u64,
-        quantity: u16,
+        quantity: u32,
     },
 }
 #[derive(Debug)]
@@ -123,6 +132,17 @@ impl Inventory {
     pub fn high_water(&self) -> u64 {
         self.high_water.max(ITEM_NAMESPACE)
     }
+    /// This child of a split is born in a chest, outside the character's bag.
+    pub(super) fn reserve_split_id(&mut self, id: u64) -> Result<(), InventoryError> {
+        if id <= self.high_water() || id >> 48 != ITEM_NAMESPACE >> 48 {
+            return Err(InventoryError::InvalidStack);
+        }
+        self.high_water = id;
+        Ok(())
+    }
+    pub fn available_slots(&self) -> usize {
+        self.bags.iter().filter(|slot| slot.is_none()).count()
+    }
     pub fn free_slot(&self) -> Option<u16> {
         self.bags
             .iter()
@@ -132,6 +152,54 @@ impl Inventory {
     pub fn dense_bags(&self) -> bool {
         let count = self.bags.iter().flatten().count();
         self.bags[..count].iter().all(Option::is_some)
+    }
+    /// Receive an existing item whose ownership was validated by the store.
+    pub(crate) fn receive_stored(&self, item: &Item) -> Result<Self, InventoryError> {
+        if self.items.contains_key(&item.id) { return Err(InventoryError::InvalidItem); }
+        let mut item = item.clone();
+        item.location = Location::Bag(self.free_slot().ok_or(InventoryError::NoSpace)?);
+        let mut next = self.clone();
+        next.high_water = next.high_water.max(item.id);
+        next.items.insert(item.id, item);
+        next.reindex()?;
+        Ok(next)
+    }
+    /// Single Use and Take All move a whole source stack. Skip compatible stacks
+    /// with insufficient headroom before falling back to an empty backpack slot.
+    pub(crate) fn pickup_slot(&self, item: &Item) -> Option<u16> {
+        self.items().filter_map(|i| match i.location {
+            Location::Bag(slot) if i.stacks_with(item) && item.quantity <= i.stack_limit - i.quantity => Some(slot),
+            _ => None,
+        }).min().or_else(|| self.free_slot())
+    }
+    /// Accept a validated chest portion at a native insertion boundary. Existing
+    /// holes remain usable, including for inventories written by older builds.
+    pub(crate) fn receive_chest_portion(&self, part: &Item, slot: u16) -> Result<(Self, Item, u32), InventoryError> {
+        if self.items.contains_key(&part.id) || slot > BAG_SLOTS {
+            return Err(InventoryError::InvalidItem);
+        }
+        let mut next = self.clone();
+        if let Some(target) = self.at(Location::Bag(slot)).map(|id| &self.items[&id]).filter(|i| i.stacks_with(part)) {
+            let target = next.items.get_mut(&target.id).unwrap();
+            let before = target.quantity;
+            target.quantity = before.checked_add(part.quantity).filter(|q| *q <= target.stack_limit)
+                .ok_or(InventoryError::InvalidStack)?;
+            let item = target.clone();
+            return Ok((next, item, before));
+        }
+        let free = self.free_slot().ok_or(InventoryError::NoSpace)?;
+        let slot = slot.min(free);
+        for item in next.items.values_mut() {
+            if let Location::Bag(index) = &mut item.location {
+                if *index >= slot && *index < free { *index += 1; }
+            }
+        }
+        let mut item = part.clone();
+        item.location = Location::Bag(slot);
+        next.high_water = next.high_water.max(item.id);
+        next.items.insert(item.id, item.clone());
+        next.reindex()?;
+        Ok((next, item, 0))
     }
     fn at(&self, location: Location) -> Option<u64> {
         match location {
@@ -189,12 +257,21 @@ impl Inventory {
                 next.items.get_mut(item).unwrap().equipment_mask=*mask;
             }
             Command::Grant(item) => {
+                // Historical material grants stored the old u16 ceiling. Restore
+                // the DAT limit only for those templates and that sentinel.
+                let mut item = item.clone();
+                if item.stack_limit == u32::from(u16::MAX) {
+                    if let Some(native)=crate::professions::stack_limit(item.definition) {
+                        item.stack_limit=item.stack_limit.max(native);
+                    }
+                }
+                let item=&item;
                 if item.id <= self.high_water()
                     || item.id >> 48 != ITEM_NAMESPACE >> 48
                     || item.definition >> 24 != 0x47
                     || item.visual == 0
                     || item.quantity == 0
-                    || item.stack_limit == 0
+                    || item.stack_limit > MAX_STACK
                     || item.quantity > item.stack_limit
                     || item.equipment_mask & !0x7ff != 0
                     || item.roll.is_some_and(|r|r.armor>1000||r.damage>1000||r.tint>1000||!(1..=150).contains(&r.level)
@@ -238,11 +315,11 @@ impl Inventory {
                         other.equipment_mask,
                     ) && moved.stack_limit > 1
                     {
-                        let total = u32::from(moved.quantity) + u32::from(other.quantity);
+                        let total = moved.quantity.checked_add(other.quantity).ok_or(InventoryError::InvalidStack)?;
                         if total > u32::from(other.stack_limit) {
                             return Err(InventoryError::InvalidStack);
                         }
-                        next.items.get_mut(&other_id).unwrap().quantity = total as u16;
+                        next.items.get_mut(&other_id).unwrap().quantity = total;
                         next.items.remove(item);
                     } else {
                         next.items.get_mut(item).unwrap().location = Location::Bag(*destination);
@@ -497,24 +574,24 @@ impl Command {
         Ok(match (kind, values.as_slice()) {
             ("j",[item,previous,used])=>Self::ToolWear{item:*item,previous:small(*previous)?,used:small(*used)?},
             ("H",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage,wear])=>Self::Grant(Item{
-                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:small(*quantity)?,stack_limit:small(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
+                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
                 roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,wear:small(*wear)?,crafted:true})}),
             ("F",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage])=>Self::Grant(Item{
-                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:small(*quantity)?,stack_limit:small(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
+                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
                 roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,crafted:true,..Default::default()})}),
             ("W",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage])=>Self::Grant(Item{
-                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:small(*quantity)?,stack_limit:small(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
+                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
                 roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,..Default::default()})}),
             ("G",[id,did,visual,quantity,limit,mask,slot,armor,tint,level])=>Self::Grant(Item{
-                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:small(*quantity)?,stack_limit:small(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
+                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
                 roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,..Default::default()})}),
             ("q",[item,definition,mask]) => Self::RepairEquipment {item:*item,definition:word(*definition)?,mask:small(*mask)?},
             ("g", [id, did, visual, quantity, limit, mask, slot]) => Self::Grant(Item {roll: None,
                 id: *id,
                 definition: word(*did)?,
                 visual: word(*visual)?,
-                quantity: small(*quantity)?,
-                stack_limit: small(*limit)?,
+                quantity: word(*quantity)?,
+                stack_limit: word(*limit)?,
                 equipment_mask: small(*mask)?,
                 location: Location::Bag(small(*slot)?),
             }),
@@ -545,17 +622,17 @@ impl Command {
             ("s", [item, new_id, quantity, destination]) => Self::Split {
                 item: *item,
                 new_id: *new_id,
-                quantity: small(*quantity)?,
+                quantity: word(*quantity)?,
                 destination: small(*destination)?,
             },
             ("c", [item, quantity]) => Self::Consume {
                 item: *item,
-                quantity: small(*quantity)?,
+                quantity: word(*quantity)?,
             },
             ("d", [item]) => Self::ConsumeDense { item: *item },
             ("b", [item, quantity]) => Self::ConsumeStackDense {
                 item: *item,
-                quantity: small(*quantity)?,
+                quantity: word(*quantity)?,
             },
             _ => return Err(InventoryError::InvalidItem),
         })

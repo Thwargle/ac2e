@@ -10,7 +10,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "Components/PointLightComponent.h"
 namespace {
-struct FWorldMaterial { TArray<TWeakObjectPtr<USceneComponent>> Sources; bool Baked=false, Anisotropic=false; double NextUpdate=0; };
+struct FWorldMaterial { TArray<TWeakObjectPtr<USceneComponent>> Sources; uint32 Cell=0; bool Baked=false, Anisotropic=false; double NextUpdate=0; };
 TMap<TWeakObjectPtr<UMaterialInstanceDynamic>,FWorldMaterial> WorldMaterials;
 TSet<TWeakObjectPtr<UPointLightComponent>> EffectLights;
 TSet<TWeakObjectPtr<UPrimitiveComponent>> InteractiveFoliageShadows;
@@ -116,7 +116,7 @@ void AppendAC2EffectLights(UWorld* World,const FVector& Position,FAC2PreviewLigh
         return FVector::DistSquared(A.Position,Position)<FVector::DistSquared(B.Position,Position);
     });
 }
-void RegisterAC2WorldMaterial(UMaterialInstanceDynamic* M,USceneComponent* C,bool Baked)
+void RegisterAC2WorldMaterial(UMaterialInstanceDynamic* M,USceneComponent* C,bool Baked,uint32 Cell)
 {
     if(M && C) {
         auto& Entry=WorldMaterials.FindOrAdd(M);
@@ -124,12 +124,12 @@ void RegisterAC2WorldMaterial(UMaterialInstanceDynamic* M,USceneComponent* C,boo
             FLinearColor Value;
             Entry.Anisotropic=M->GetVectorParameterValue(FMaterialParameterInfo(TEXT("AC2AnisotropicLight")),Value);
         }
-        Entry.Sources.AddUnique(C);Entry.Baked=Baked;
+        Entry.Sources.AddUnique(C);Entry.Baked=Baked;Entry.Cell=Cell;
         RegisterAC2FogComponent(Cast<UMeshComponent>(C));
     }
 }
 void UpdateAC2WorldLighting(UWorld* W,const FAC2PreviewLighting& Outdoor,
-    TFunctionRef<bool(const FVector&,FAC2PreviewLighting&)> Interior)
+    TFunctionRef<bool(const FVector&,FAC2PreviewLighting&,uint32)> Interior)
 {
     const double Now=W->GetTimeSeconds();
     AC2Performance::FScope Measurement(TEXT("world_lighting"));
@@ -145,7 +145,7 @@ void UpdateAC2WorldLighting(UWorld* W,const FAC2PreviewLighting& Outdoor,
         Entry.NextUpdate=Now+.1;
         FAC2PreviewLighting Lighting;
         { AC2Performance::FScope Resolve(TEXT("lighting_room_lookup"));
-          const bool Inside=Interior(Source->Bounds.Origin,Lighting);
+          const bool Inside=Interior(Source->Bounds.Origin,Lighting,Entry.Cell);
           if(!Inside)Lighting=Outdoor;
           // Sun and dungeon lights use separate channels so even an unloaded
           // roof cannot leak outdoor sunlight into a subterranean room.

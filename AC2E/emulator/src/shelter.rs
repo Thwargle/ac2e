@@ -43,7 +43,7 @@ pub fn guidance(phase: u8) -> &'static str {
     match phase {
         1 => "Rescue the Shelter Hold: read the training stones, then speak to the Shelter Lieutenant.",
         2 => "Rescue the Shelter Hold: continue through the training stones to the Shelter Sentry.",
-        3 => "Defeat a Drudge Digger, collect its Imbued Digging Tool, then speak to the Shelter Scout. Leave room in your bag for three potions.",
+        3 => "Defeat a Drudge Digger, loot its Imbued Digging Tool and give it to the Shelter Scout. Leave room in your bag for three potions.",
         4 => "Defeat a Drudge Sentinel for its Menhir Glyph. Target the Menhir Portal and use the glyph from your backpack.",
         5 => "Speak to the Advance Shelter Scout inside the Vault.",
         6 => "Use the Menhir Shard to complete Rescue the Shelter Hold.",
@@ -128,11 +128,10 @@ pub fn drop(book:&Book,inventory:&crate::inventory::Inventory,entity:u32)->Optio
     let definition=match (book.shelter_phase(),entity) {(3,DIGGER)=>TOOL,(4,SENTINEL)=>GLYPH,_=>return None};
     owned(inventory,definition).is_none().then_some(definition)
 }
-/// Starter quest rewards go straight into the bag. Reopening an empty corpse
-/// must explain that outcome, rather than falling through to scripted-object use.
+/// Guidance for a quest creature when there is no active corpse container.
 pub fn creature_guidance(book:&Book,inventory:&crate::inventory::Inventory,entity:u32,dead:bool)->Option<String> {
     let (definition,name,destination)=match entity {
-        DIGGER=>(TOOL,"Imbued Digging Tool","Speak to the Shelter Scout to hand it in."),
+        DIGGER=>(TOOL,"Imbued Digging Tool","Give it to the Shelter Scout."),
         SENTINEL=>(GLYPH,"Menhir Glyph","Target the Menhir Vault Portal and use the glyph from your backpack."),
         _=>return None,
     };
@@ -141,9 +140,9 @@ pub fn creature_guidance(book:&Book,inventory:&crate::inventory::Inventory,entit
     }
     if drop(book,inventory,entity).is_some() {
         return Some(if dead {
-            format!("This corpse is empty. Make room in your backpack and defeat another Drudge to collect the {name}. It is placed directly in your backpack.")
+            format!("This corpse is empty. Defeat another Drudge and loot its {name}.")
         } else {
-            format!("Defeat this Drudge to collect the {name}. Leave a free backpack slot; the tool or glyph is collected automatically.")
+            format!("Defeat this Drudge, open its corpse, and take the {name}.")
         });
     }
     Some(guidance(book.shelter_phase()).to_owned())
@@ -193,7 +192,7 @@ mod tests {
         assert!(!supported(WARNING_SKULL, 0x8140f1e50c2cb596)); // 028d011e
     }
     #[test]
-    fn quest_creatures_explain_automatic_rewards_without_duplicate_grants() {
+    fn quest_creatures_explain_corpse_pickup_and_hand_in() {
         use crate::inventory::{Inventory,Command as I,ITEM_NAMESPACE};
         let mut book=Book::default();let bag=Inventory::default();
         assert!(creature_guidance(&book,&bag,DIGGER,true).unwrap().contains("Shelter Guard"));
@@ -201,7 +200,7 @@ mod tests {
             book=book.apply(&command).unwrap();
         }
         assert_eq!(drop(&book,&bag,DIGGER),Some(TOOL));
-        assert!(creature_guidance(&book,&bag,DIGGER,false).unwrap().contains("automatically"));
+        assert!(creature_guidance(&book,&bag,DIGGER,false).unwrap().contains("open its corpse"));
         let bag=bag.apply(&I::Grant(item(TOOL,ITEM_NAMESPACE+1,0).unwrap())).unwrap();
         for dead in [false,true] {
             let text=creature_guidance(&book,&bag,DIGGER,dead).unwrap();

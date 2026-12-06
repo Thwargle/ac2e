@@ -1,6 +1,16 @@
 #pragma once
 #include "CoreMinimal.h"
 
+namespace AC2Icefire
+{
+    inline constexpr TCHAR Host[] = TEXT("icefire.shelterholds.net");
+    inline constexpr TCHAR PreviousHost[] = TEXT("icefire.portalspace.net");
+    inline constexpr int32 Port = 8610;
+    // Preferences and patched DAT directories predate the public host rename.
+    // Credential vault entries continue to use the actual network endpoint.
+    FString StorageHost(const FString& EndpointHost, int32 GamePort, bool Direct);
+}
+
 struct FAC2ServerProfile
 {
     FString Id,Name,Host,Endpoint,Protocol,DatDirectory;

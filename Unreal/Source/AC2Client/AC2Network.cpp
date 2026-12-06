@@ -190,7 +190,7 @@ TOptional<uint32> FAC2Network::HeldImplement(uint32 Slot) const
 void FAC2Network::SetAccountScope(const FString& Host, int32 Port, const FString& Account, bool Direct)
 {
     const FString AccountKey = Direct ? Account : Account.ToLower();
-    const FString Endpoint = Host.ToLower() + TEXT(":") + FString::FromInt(Port);
+    const FString Endpoint = AC2Icefire::StorageHost(Host, Port, Direct) + TEXT(":") + FString::FromInt(Port);
     ShortcutScope = FMD5::HashAnsiString(*(Endpoint + TEXT("/") + AccountKey));
     CharacterSelectionSection = FString::Printf(TEXT("AC2.CharacterSelection.%s.%s"),
         Direct ? TEXT("Icefire") : TEXT("AC2E"), *ShortcutScope);
@@ -213,9 +213,10 @@ void FAC2Network::SaveLastCharacter(const FString& Id)
 bool FAC2Network::Start(const FAC2ConnectionSettings* Settings)
 {
     Clock = {};
-    FString Executable = FPaths::Combine(FPlatformProcess::BaseDir(), TEXT("ac2-network-bridge.exe"));
+    const TCHAR* HelperName = PLATFORM_WINDOWS ? TEXT("ac2-network-bridge.exe") : TEXT("ac2-network-bridge");
+    FString Executable = FPaths::Combine(FPlatformProcess::BaseDir(), HelperName);
     if (!FPaths::FileExists(Executable)) Executable = FPaths::ConvertRelativePathToFull(
-        FPaths::ProjectDir() / TEXT("../Network/Bridge/target/release/ac2-network-bridge.exe"));
+        FPaths::ProjectDir() / TEXT("../Network/Bridge/target/release") / HelperName);
     FParse::Value(FCommandLine::Get(), TEXT("AC2Bridge="), Executable);
     FString Ticket = FPlatformMisc::GetEnvironmentVariable(TEXT("AC2_LOGIN_TICKET"));
     FPlatformMisc::SetEnvironmentVar(TEXT("AC2_LOGIN_TICKET"), TEXT(""));
@@ -247,11 +248,13 @@ bool FAC2Network::Start(const FAC2ConnectionSettings* Settings)
         if(!Settings->Protocol.IsEmpty())Version=Settings->Protocol;
     }
     const bool Direct=Settings && Settings->DirectLogin;
-    FriendsEnabled=!Direct;
+    DirectLogin=Direct;
+    PublicIcefire=Host.Equals(AC2Icefire::Host,ESearchCase::IgnoreCase) && Port==AC2Icefire::Port;
+    FriendsEnabled=false; // Retail GUN requires its own authenticated session.
     if(Direct){
         HandshakeSettings=*Settings;
         DataCacheRoot=FPaths::ConvertRelativePathToFull(FPaths::ProjectSavedDir()/TEXT("ServerData")/
-            FMD5::HashAnsiString(*(Host.ToLower()+TEXT(":")+FString::FromInt(Port))));
+            FMD5::HashAnsiString(*(AC2Icefire::StorageHost(Host,Port,Direct)+TEXT(":")+FString::FromInt(Port))));
     }
 
     SetAccountScope(Host, Port, Account, Direct);
@@ -282,7 +285,9 @@ void FAC2Network::Send(TSharedRef<FJsonObject> J)
     if(Action==TEXT("use") || Action==TEXT("take_item") || Action==TEXT("loot") || Action==TEXT("transmute_loot") ||
         Action==TEXT("open_container") || Action==TEXT("close_container") || Action==TEXT("equip") ||
         Action==TEXT("unequip") || Action==TEXT("drop_item") || Action==TEXT("give_item") ||
-        Action==TEXT("examine") || Action==TEXT("attack") || Action==TEXT("skill") || Action==TEXT("combat"))
+        Action==TEXT("examine") || Action==TEXT("attack") || Action==TEXT("skill") || Action==TEXT("combat") ||
+        Action==TEXT("target") || Action==TEXT("stop_target") || Action==TEXT("stop_attack") ||
+        Action==TEXT("resurrect") || Action==TEXT("recall"))
     {
         // Whitelist numeric object identities only; never retain credentials,
         // chat, names or arbitrary serialized request contents in this trace.
@@ -302,8 +307,164 @@ void FAC2Network::Send(TSharedRef<FJsonObject> J)
     Text += TEXT("\n");
     FTCHARToUTF8 Bytes(*Text);
     if (Bytes.Length() < 65536)
-        FPlatformProcess::WritePipe(Write, reinterpret_cast<const uint8 *>(Bytes.Get()), Bytes.Length());
+    {
+        int32 Written = 0;
+        if (FPlatformProcess::WritePipe(Write, reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length(), &Written)
+            && Written == Bytes.Length())
+            TraceShelterRequest(J);
+    }
 }
+
+// Only numeric identities from the bridge belong in the player-shareable log.
+// Object IIDs are unsigned 64-bit decimal strings. JSON numbers can lose bits.
+static FString ShelterId(const FString& Value)
+{
+    if (Value.IsEmpty() || Value.Len() > 20) return TEXT("-");
+    for (const TCHAR Digit : Value)
+        if (Digit < '0' || Digit > '9') return TEXT("-");
+    return Value;
+}
+
+static FString ShelterId(const TSharedPtr<FJsonObject>& J, const TCHAR* Key)
+{
+    return J && J->HasTypedField<EJson::String>(Key) ? ShelterId(S(J, Key)) : FString(TEXT("-"));
+}
+
+FString FAC2Network::ShelterJournal() const
+{
+    const auto* Quest = Quests.FindByPredicate([](const FQuest& Q){ return Q.ShelterHold; });
+    if (!Quest)
+        return ReceivedQuestList ? TEXT("quest=absent phase=- status=-") : TEXT("quest=unknown phase=- status=-");
+    return FString::Printf(TEXT("quest=%08X phase=%u status=%08X"), Quest->Id, Quest->Phase, Quest->Status);
+}
+
+void FAC2Network::WriteShelterLog(const FString& Line)
+{
+    // Default Shipping targets can compile out UE_LOG. Both release launchers
+    // use -SaveToUserDir, so put this small trace in the player's Saved/Logs.
+    FString Record;
+    if (ShelterLogFile.IsEmpty())
+    {
+        const FString Directory = FPaths::ProjectLogDir();
+        if (!IFileManager::Get().MakeDirectory(*Directory, true)) return;
+        ShelterLogFile = Directory / FString::Printf(TEXT("ShelterIntro-%s-%s.log"),
+            *FDateTime::UtcNow().ToString(TEXT("%Y%m%d-%H%M%S")), *FGuid::NewGuid().ToString(EGuidFormats::Digits));
+        FString Version;
+        GConfig->GetString(TEXT("/Script/EngineSettings.GeneralProjectSettings"), TEXT("ProjectVersion"), Version, GGameIni);
+        Record = FString::Printf(TEXT("Shelter intro client=%s times=UTC request_ids=local%s"), *Version, LINE_TERMINATOR);
+    }
+    Record += FDateTime::UtcNow().ToIso8601() + TEXT(" ") + Line + LINE_TERMINATOR;
+    FFileHelper::SaveStringToFile(Record, *ShelterLogFile, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM,
+        &IFileManager::Get(), FILEWRITE_Append);
+}
+
+void FAC2Network::TraceShelterRequest(const TSharedRef<FJsonObject>& J, const TCHAR* LocalRefusal)
+{
+    const FString Action = S(J, TEXT("command"));
+    const bool Use = Action == TEXT("use"), Give = Action == TEXT("give_item"), Take = Action == TEXT("take_item");
+    const bool Bulk = Action == TEXT("loot");
+    if (!Use && !Give && !Take && !Bulk) return;
+
+    const FString Id = ShelterId(J, Use ? TEXT("item") : TEXT("id"));
+    const FString Target = ShelterId(J, TEXT("target"));
+    const auto* ItemObject = Objects.Find(Id);
+    const auto* Recipient = Objects.Find(Target);
+    const uint32 ItemDid = ItemObject ? (*ItemObject)->Entity : 0;
+    const uint32 TargetDid = Recipient ? (*Recipient)->Entity : 0;
+    const auto* Quest=Quests.FindByPredicate([](const FQuest& Q){return Q.ShelterHold;});
+    const bool StockQuest=Quest && Quest->Id==0x4000ff05;
+    const uint32 ScoutDid=StockQuest ? 0x47001580 : 0x47002e03;
+    const uint32 ToolDid=StockQuest ? 0x47001587 : 0x47001af1;
+    const bool TutorialItem = ItemDid==ToolDid || ItemDid==ScoutDid || TargetDid==ScoutDid;
+    const bool Underway = Quest && Quest->Status==0x10000000;
+    // The journal can arrive after the first corpse use in Human tutorial instances.
+    const bool HumanInterior = (Cell >> 16 == 0x0298 || Cell >> 16 == 0x0299) && (Cell & 0xffff) >= 0x100;
+    if (!TutorialItem && !Underway && !HumanInterior) return;
+
+    const FString Player = ShelterId(PlayerId);
+    const FString From = Give ? Player : Take ? ShelterId(J, TEXT("container")) : Bulk ? Id :
+        ItemObject ? ShelterId((*ItemObject)->Parent) : FString(TEXT("-"));
+    const FString To = Give ? Target : (Take || Bulk) ? Player : FString(TEXT("-"));
+    const FString Scout = TargetDid==ScoutDid ? Target : ItemDid==ScoutDid ? Id : FString(TEXT("-"));
+    const uint32 Number = ++ShelterSequence;
+    WriteShelterLog(FString::Printf(
+        TEXT("%s request=%u action=%s %s cell=%08X item=%s item_did=%08X from_container=%s to_container=%s slot=%d quantity=%d target=%s target_did=%08X scout=%s recipient_type=%08X open_container=%s%s%s"),
+        LocalRefusal ? TEXT("local_refusal") : TEXT("send"), Number, *Action, *ShelterJournal(), Cell,
+        Bulk ? TEXT("-") : *Id, Bulk ? 0 : ItemDid, *From, *To, int32(N(J, TEXT("from"), -1)),
+        int32(N(J, TEXT("quantity"), Take ? 1 : -1)), *Target, TargetDid, *Scout,
+        uint32(N(J, TEXT("recipient_type"))), *ShelterId(LootContainer), LocalRefusal ? TEXT(" reason=") : TEXT(""),
+        LocalRefusal ? LocalRefusal : TEXT("")));
+    if (!LocalRefusal)
+    {
+        if (ShelterPending.Num() == 64) ShelterPending.RemoveAt(0);
+        ShelterPending.Add({Number, Action, Id, From, To, Target});
+        if (Bulk)
+        {
+            TArray<FString> Contents;
+            for (const FString& IID : LootItems) Contents.Add(ShelterId(IID));
+            WriteShelterLog(FString::Printf(TEXT("contents request=%u item_ids=%s"), Number, *FString::Join(Contents, TEXT(","))));
+        }
+    }
+}
+
+void FAC2Network::TraceShelterReply(const TSharedPtr<FJsonObject>& J, const FString& Event)
+{
+    const bool Usage = Event == TEXT("error") && J->HasField(TEXT("item"));
+    const bool Move = Event == TEXT("inventory_acquired"), Container = Event == TEXT("container_state");
+    const bool InventoryResult = Event == TEXT("inventory_result");
+    bool Transmute = false;
+    if (Event == TEXT("inventory_bulk")) J->TryGetBoolField(TEXT("transmute"), Transmute);
+    const bool Bulk = (Event == TEXT("inventory_bulk") && !Transmute) ||
+        (InventoryResult && !J->HasField(TEXT("equipped")) && !J->HasField(TEXT("slot")));
+    if (!Usage && !Move && !Container && !Bulk && !InventoryResult) return;
+    const int32 Code = int32(N(J, Usage ? TEXT("code") : TEXT("status")));
+    const int32 Detail = int32(N(J,TEXT("detail")));
+    if (ShelterPending.IsEmpty() && !((PublicIcefire || !ShelterLogFile.IsEmpty()) &&
+        (Code == 57 || Code == 1047 || Detail == 57 || Detail == 1047))) return;
+
+    const FString Id = ShelterId(J, TEXT("id")), SourceItem = ShelterId(J, TEXT("source_item"));
+    const FString Item = Usage ? ShelterId(J, TEXT("item")) : (SourceItem == TEXT("-") || SourceItem == TEXT("0")) ? Id : SourceItem;
+    const FString From = ShelterId(J, TEXT("from")), Owner = ShelterId(J, TEXT("owner")), Target = ShelterId(J, TEXT("target"));
+    TArray<FString> Candidates;
+    int32 Index = INDEX_NONE;
+    for (int32 I = 0; I < ShelterPending.Num(); ++I)
+    {
+        const auto& A = ShelterPending[I];
+        if (A.Item != Item || Item == TEXT("-") || Item == TEXT("0")) continue;
+        if (Usage)
+        {
+            // Icefire implements picking up one corpse item as Use(item, 0).
+            if (A.Command != TEXT("use") && A.Command != TEXT("take_item") && A.Command != TEXT("give_item")) continue;
+            const FString WireTarget = A.Command == TEXT("take_item") ? FString(TEXT("0")) : A.Target;
+            if (Target != TEXT("-") && WireTarget != Target) continue;
+        }
+        else if (Move)
+        {
+            if (A.Command != TEXT("give_item") && A.Command != TEXT("take_item")) continue;
+            if (From != TEXT("-") && From != A.From) continue;
+            if (Owner != TEXT("-") && Owner != A.To) continue;
+        }
+        else if (Container)
+        {
+            if (A.Command != TEXT("use") || !J->GetBoolField(TEXT("open"))) continue;
+        }
+        else if (!Bulk || A.Command != TEXT("loot") || (Owner != TEXT("-") && Owner != A.To)) continue;
+        Index = I;
+        Candidates.Add(LexToString(A.Number));
+    }
+    if (Candidates.IsEmpty() && Code != 57 && Code != 1047) return;
+    const bool Partial = (Usage && Target == TEXT("-")) || (Move && (From == TEXT("-") || Owner == TEXT("-")));
+    const TCHAR* Match = Candidates.IsEmpty() ? TEXT("unmatched") : Candidates.Num() > 1 ? TEXT("ambiguous") :
+        Partial ? TEXT("partial") : TEXT("unique");
+    const auto Text = O(J, TEXT("text"));
+    WriteShelterLog(FString::Printf(
+        TEXT("reply event=%s code=%d match=%s requests=%s %s cell=%08X id=%s item=%s source_item=%s from=%s owner=%s target=%s slot=%d text_table=%08X text_key=%08X detail=%d"),
+        *Event, Code, Match, Candidates.IsEmpty() ? TEXT("-") : *FString::Join(Candidates, TEXT(",")),
+        *ShelterJournal(), Cell, *Id, *Item, *SourceItem, *From, *Owner, *Target, int32(N(J, TEXT("slot"), -1)),
+        uint32(N(Text, TEXT("table"))), uint32(N(Text, TEXT("key"))), Detail));
+    if (Candidates.Num() == 1 && !Partial) ShelterPending.RemoveAt(Index);
+}
+
 void FAC2Network::DeleteCharacter(const FString &Id)
 {
     if (!IsSelection() || !Mode->Characters.Characters.ContainsByPredicate([&](const auto &C){return C.Id==Id;})) return;
@@ -322,6 +483,8 @@ void FAC2Network::SetStatus(const FString &State, const FString &Text)
         HandshakeSettings.Reset();
         Clock = {};
         ClearWorld();
+        Mode->Characters = FAC2CharacterStore();
+        CharacterVisuals.Reset();
         if (auto P = Pawn(Mode))
             P->SetHeld(true);
         Mode->ShowLogin(Text);
@@ -338,15 +501,17 @@ void FAC2Network::TransmuteLoot()
 {
     if(!LootContainer.IsEmpty()){auto J=Command(TEXT("transmute_loot"));J->SetStringField(TEXT("id"),LootContainer);Send(J);}
 }
-void FAC2Network::TakeLoot(int32 Index)
+void FAC2Network::TakeLoot(const FString& Item)
 {
-    if(!LootItems.IsValidIndex(Index))return;
-    auto J=Command(TEXT("take_item"));J->SetStringField(TEXT("id"),LootItems[Index]);J->SetStringField(TEXT("container"),LootContainer);
-    PendingPickupSounds.Add(LootItems[Index]);
+    const int32 Index=LootItems.IndexOfByKey(Item);
+    if(LootContainer.IsEmpty() || Index==INDEX_NONE || OwnsInventoryItem(Item) || PendingPickupSounds.Contains(Item))return;
+    auto J=Command(TEXT("take_item"));J->SetStringField(TEXT("id"),Item);J->SetStringField(TEXT("container"),LootContainer);
+    PendingPickupSounds.Add(Item);
     J->SetNumberField(TEXT("from"),Index);Send(J);
 }
 void FAC2Network::CloseLoot(){
     if(!LootContainer.IsEmpty()){auto J=Command(TEXT("close_container"));J->SetStringField(TEXT("id"),LootContainer);Send(J);}
+    for(const auto& Item:LootItems)PendingPickupSounds.Remove(Item);
     LootContainer.Reset();LootItems.Reset();
 }
 uint32 FAC2Network::ItemIcon(const FString& Id) const
@@ -363,6 +528,7 @@ void FAC2Network::ClearWorld()
     RevealingArrivalEffect = false;
     ActiveStoryScene = 0;
     PendingShardUse.Reset();
+    ApproachTarget.Reset();CancelApproachPending=false;
     if (auto* Player = Pawn(Mode))
     {
         Player->CancelShardPresentation();
@@ -374,11 +540,12 @@ void FAC2Network::ClearWorld()
         if (Pair.Value->Actor.IsValid())
             Pair.Value->Actor->Destroy();
     Objects.Reset();PendingMissiles.Reset();PendingPickupSounds.Reset();AcquisitionSounds.Reset();StoryMissiles.Reset();RecentActions.Reset();
+    ShelterPending.Reset();ShelterSequence=0;ShelterLogFile.Reset();
     LastPickupAnimation=PickupFallbackTime=-10;
     DamageTexts.Reset();
     PlayerGroove=0;
     ShopVendor.Reset();ShopOffers.Reset();
-    Skills.Reset();SharedSkillReset={};FinishSkillStory();PendingSkills.Reset();ToggledSkills.Reset();Quests.Reset();SkillCredits=0;UntrainingSkill=0;AvailableXp=0;QuestPoints.Reset();LevelXpFloor=0;LevelXpSpan=0;ServerLevelXpFloor.Reset();ServerLevelXpCeiling.Reset();LootContainer.Reset();LootItems.Reset();
+    Skills.Reset();SharedSkillReset={};FinishSkillStory();PendingSkills.Reset();ToggledSkills.Reset();Quests.Reset();ReceivedQuestList=false;SkillCredits=0;UntrainingSkill=0;AvailableXp=0;QuestPoints.Reset();LevelXpFloor=0;LevelXpSpan=0;ServerLevelXpFloor.Reset();ServerLevelXpCeiling.Reset();LootContainer.Reset();LootItems.Reset();
     Fellows.Reset();FellowshipName.Reset();FellowshipLeader.Reset();FellowshipInviter.Reset();FellowshipInvitation.Reset();FellowshipInvitationUntil=0;
     FellowshipLooting=0;FellowshipSharedXp=false;
     Friends.Reset();FriendsReceived=false;FriendError.Reset();FriendMode=0;
@@ -395,7 +562,9 @@ void FAC2Network::ClearWorld()
     ExaminationQueued=ExaminationDirty=false;ExaminationStarted=-1;
     HasPlayerPose = NeedsPlacement = false;
     PortalSpaceRequested = PortalMovementLocked = false;
-    Dead = Combat = false;
+    Dead = Combat = AutoResurrectionPending = false;
+    ResurrectionRetryAt = 0;
+    CombatRequestUntil=0;
     MaxHealth=MaxVigor=0;
     StatusEffects.Reset();
     Vitae=100; CurrentFocus=MaxFocus=PKDamage=PKVigorLoss=0; IsHero=false;
@@ -434,7 +603,7 @@ FAC2Appearance FAC2Network::Appearance(const FString &Id) const
 FString FAC2Network::StringInfo(const TSharedPtr<FJsonObject> &J) const
 {
     FString Resolved;
-    if(J && J->TryGetStringField(TEXT("resolved"),Resolved))return Resolved.Left(4096);
+    if(J && J->TryGetStringField(TEXT("resolved"),Resolved) && !Resolved.IsEmpty())return Resolved.Left(4096);
     FString Text = S(J, TEXT("literal"));
     if (Text.IsEmpty() && J && Locale)
         Text = AC2ReadUIString(*Locale, uint32(N(J, TEXT("table"))), uint32(N(J, TEXT("key"))));
@@ -484,6 +653,11 @@ void FAC2Network::AddCharacter(const TSharedPtr<FJsonObject> &J)
     default:
         break;
     }
+    // The roster sends a visual DID. Resolve it in this build's chargen matrix,
+    // including Empyrean and Drudge avatars outside the original six bodies.
+    if(Did)if(const auto* Avatar=Mode->CharacterCatalog.Avatars.FindByPredicate([&](const auto& A){return A.BodyVisual==Did || A.Physics==Did;})){
+        P.Race=Avatar->Race;P.Sex=Avatar->Sex;
+    }
     FVector Scale = V(Visual, TEXT("scale"), FVector::OneVector);
     P.Height = Scale.Z;
     P.Build = Scale.X;
@@ -520,6 +694,7 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
     if (Obj.Actor.IsValid())
         Obj.Actor->Destroy();
     Obj.Model.Reset();
+    Obj.Solid=false;
     Obj.PresentationBounds=FBox(ForceInit);
     if (!Obj.Visual || (!Obj.Placed && Obj.Parent.IsEmpty()))
         return;
@@ -577,7 +752,7 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
         // visible model triangles. Preserve their original display extent too.
         if(!Obj.PresentationBounds.IsValid)
             Obj.PresentationBounds=A->GetComponentsBoundingBox(true).TransformBy(Body->GetComponentTransform().Inverse());
-        Obj.Solid=!GroundItem && Obj.Content && Obj.Parent.IsEmpty() && Obj.Model->EnableWorldObjectCollision()>0;
+        Obj.Solid=!GroundItem && (Obj.Content || Obj.TeachingStone) && Obj.Parent.IsEmpty() && Obj.Model->EnableWorldObjectCollision()>0;
         A->SetActorEnableCollision(Obj.Solid);
         if(Smoke)
         {
@@ -587,10 +762,33 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
         }
     }
 }
+bool FAC2Network::HasIncompatibleIcefireData()
+{
+    if(!PublicIcefire)return false;
+    // These IDs exist in both archives. The stock templates describe a monster
+    // and an NPC where Icefire expects the Shelter Scout and a usable glyph.
+    auto& Catalog=Mode->CharacterCatalog;
+    Catalog.LoadNetworkItem(Mode->DatDirectory,0x47002e03);
+    Catalog.LoadNetworkItem(Mode->DatDirectory,0x47001aed);
+    const auto* Scout=Catalog.Items.Find(0x47002e03);
+    const auto* Glyph=Catalog.Items.Find(0x47001aed);
+    if(!Scout || !Glyph)return false;
+    if(Scout->NativeClass==4455 && Glyph->NativeClass==5028)return true;
+    // An Icefire portal.dat paired with stock English also loses both NPC
+    // and stone text. Check the noun keys for this known Icefire revision.
+    return Scout->NativeClass==5028 && Glyph->NativeClass==10276 && Locale &&
+        AC2ReadUIString(*Locale,0x25002884,0xa8607cec).IsEmpty() &&
+        AC2ReadUIString(*Locale,0x25002887,0xa8607cec).IsEmpty() &&
+        Scout->Name==TEXT("Item 47002E03");
+}
 void FAC2Network::Enter(const FString &Id)
 {
     if (!IsSelection())
         return;
+    if(HasIncompatibleIcefireData()){
+        SetStatus(TEXT("selection"),TEXT("Icefire requires different game data. Return to server settings and select the Icefire DAT folder."));
+        return;
+    }
     ClearWorld();
     Mode->Characters.ActiveId = Id;
     auto J = Command(TEXT("enter"));
@@ -603,6 +801,10 @@ void FAC2Network::Create(const FString &Name, const FAC2AvatarChoice &A, float H
 {
     if (!IsSelection())
         return;
+    if(HasIncompatibleIcefireData()){
+        SetStatus(TEXT("selection"),TEXT("Icefire requires different game data. Return to server settings and select the Icefire DAT folder."));
+        return;
+    }
     auto J = Command(TEXT("create"));
     J->SetStringField(TEXT("name"), Name);
     J->SetNumberField(TEXT("race"), A.Race);
@@ -707,7 +909,7 @@ void FAC2Network::Logout()
 void FAC2Network::Chat(FString Text)
 {
     if(Text.Equals(TEXT("/recall"),ESearchCase::IgnoreCase)){Recall();return;}
-    if(Text.Equals(TEXT("/combat"),ESearchCase::IgnoreCase)){SetCombat(!Combat);return;}
+    if(Text.Equals(TEXT("/combat"),ESearchCase::IgnoreCase)){SetCombat(!RequestedCombat());return;}
     if(Text.StartsWith(TEXT("/cast "))){CastSkill(FCString::Strtoui64(*Text.Mid(6),nullptr,16));return;}
     if(Text.Equals(TEXT("/use"),ESearchCase::IgnoreCase)){UseTarget();return;}
     Text = Text.TrimStartAndEnd().Left(2048);
@@ -715,7 +917,7 @@ void FAC2Network::Chat(FString Text)
         return;
     if (Text.Equals(TEXT("/resurrect")))
     {
-        Send(Command(TEXT("resurrect")));
+        if (Dead) RequestResurrection();
         return;
     }
     if (Text.Equals(TEXT("/stop")))
@@ -784,11 +986,22 @@ void FAC2Network::Chat(FString Text)
     J->SetStringField(TEXT("channel"), Channel);
     Send(J);
 }
+void FAC2Network::RequestResurrection()
+{
+    AutoResurrectionPending = false;
+    if (!IsWorld() || !Dead || Time < ResurrectionRetryAt) return;
+    // Auto-return, chat and the Home key can all run before the server revives us.
+    // Allow a deliberate retry if the request never completes.
+    ResurrectionRetryAt = Time + 10.;
+    Send(Command(TEXT("resurrect")));
+    Mode->Notice = TEXT("Resurrection requested");
+}
 void FAC2Network::Recall()
 {
     if(!IsWorld())return;
-    Send(Command(Dead?TEXT("resurrect"):TEXT("recall")));
-    Mode->Notice=Dead?TEXT("Resurrection requested"):TEXT("Lifestone recall requested");
+    if (Dead) { RequestResurrection(); return; }
+    Send(Command(TEXT("recall")));
+    Mode->Notice=TEXT("Lifestone recall requested");
 }
 void FAC2Network::TargetNext()
 {
@@ -907,7 +1120,7 @@ FString FAC2Network::WorldTargetAtRay(const FVector &Origin, const FVector &Dire
         const bool EffectHull=!HasVisibleSurface && E.Value->Model && E.Value->Model->HasStartupEffects();
         for(auto* Mesh:Meshes)
         {
-            if(!Mesh->IsVisible() || Mesh->bHiddenInGame)continue;
+            if(!EffectHull && (!Mesh->IsVisible() || Mesh->bHiddenInGame))continue;
             const FTransform Transform=Mesh->GetComponentTransform();
             const FVector LocalStart=Transform.InverseTransformPosition(Origin);
             const FVector LocalEnd=Transform.InverseTransformPosition(End);
@@ -978,15 +1191,16 @@ bool FAC2Network::SmokeWorldProps(FString& Error) const
     UE_LOG(LogTemp,Display,TEXT("AC2 world props passed: selectable portals=%d grounded NPCs=%d"),Portals,Grounded);
     return true;
 }
-void FAC2Network::SelectTarget(const FString &Id)
+bool FAC2Network::SelectTarget(const FString &Id)
 {
-    if (!IsWorld() || Id == PlayerId) return;
+    if (!IsWorld() || Id == PlayerId) return false;
     const auto *Object = Objects.Find(Id);
-    if (!Object || !Targetable(Id,**Object)) return;
+    if (!Object || !Targetable(Id,**Object)) return false;
     TargetId = Id;
     auto J = Command(TEXT("target"));
     J->SetStringField(TEXT("id"), TargetId);
     Send(J);
+    return true;
 }
 void FAC2Network::ClearTarget()
 {
@@ -1111,6 +1325,14 @@ void FAC2Network::RefreshExamination(const FString& Id)
     if(!ExaminationDirty || ExaminationPending || Elapsed<.5)return;
     RequestExamination();
 }
+TOptional<FAC2Network::FSelectionVitals> FAC2Network::SelectedVitals() const
+{
+    const auto* Obj=Objects.Find(TargetId);
+    if (!Obj || !(*Obj)->SelectionVitals.IsSet()) return {};
+    auto Vitals=(*Obj)->SelectionVitals.GetValue();
+    Vitals.Health=(*Obj)->Health;Vitals.MaxHealth=(*Obj)->MaxHealth;
+    return Vitals;
+}
 void FAC2Network::RequestExamination()
 {
     ExaminationError.Reset();ExaminationPending=true;ExaminationQueued=ExaminationDirty=false;
@@ -1135,7 +1357,26 @@ void FAC2Network::Attack()
 }
 void FAC2Network::SetCombat(bool Enabled)
 {
-    if (!IsWorld()) return;
+    if (!IsWorld() || Dead) return;
+    // gmShortcutUI::RequestAttackStateChange selects the nearest foe before
+    // requesting an attack if the player enabled auto-target and needs a target.
+    if (Enabled && DirectLogin && AutoTarget)
+    {
+        const auto* Selected=Objects.Find(TargetId);
+        const uint32 Category=Selected ? SelectionLook((*Selected)->Entity).Category : 0;
+        if (!Selected || TargetId==PlayerId || (*Selected)->Dead || (*Selected)->Health==0 ||
+            (*Selected)->Summoner==PlayerId || Fellows.ContainsByPredicate([&](const auto& F){return F.Id==TargetId;}) ||
+            (!(Category & (AC2Radar::Monsters | AC2Radar::Players)) &&
+                !(Category==0 && (*Selected)->SelectionVitals.IsSet())))
+        {
+            const FString Foe=ReplacementTarget(TargetId);
+            if (!Foe.IsEmpty()) SelectTarget(Foe);
+            // Retail still sends the stance request when the search finds no foe.
+        }
+    }
+    // A second pointer press can arrive before the server returns a stance.
+    // A refused or unanswered request must not keep the button latched.
+    LastCombatRequest=Enabled;CombatRequestUntil=Time+2.;
     auto J = Command(TEXT("combat")); J->SetBoolField(TEXT("enabled"), Enabled); Send(J);
 }
 void FAC2Network::CastSkill(uint32 Skill)
@@ -1245,6 +1486,23 @@ void FAC2Network::UseTarget()
     }
     if (IsWorld() && !TargetId.IsEmpty())
     {
+        const auto* Found = Objects.Find(TargetId);
+        if (!Found) return;
+        const auto& Object = **Found;
+        // A corpse can retain its creature template. Its server name can arrive
+        // before death/vitals, or the former creature can still be dying.
+        if (TargetId == LootContainer) return;
+        const bool Monster=SelectionLook(Object.Entity).Category == AC2Radar::Monsters;
+        if (DirectLogin && Monster && Object.Dead && !Object.CorpseName && Object.Model &&
+            Time-Object.DeathStarted < Object.Model->BehaviorDuration(AC2Motion::Death))
+            return;
+        if (Monster && !Object.CorpseName && !Object.Dead && Object.Health != 0 &&
+            !(Object.SelectionVitals.IsSet() && Object.SelectionVitals->MaxHealth > 0 && Object.SelectionVitals->Health <= 0) &&
+            TargetId != PlayerId && (Object.Summoner.IsEmpty() || Object.Summoner == TEXT("0")))
+        {
+            Attack();
+            return;
+        }
         PendingShardUse = TargetId;
         ShardUseTime = Time;
         auto J = Command(TEXT("use"));
@@ -1312,7 +1570,7 @@ void FAC2Network::UseItem(int32 Index, uint32 EquipSlot, bool PickWorldTarget)
 {
     CancelItemTarget();
     auto P = Mode->Characters.Active();
-    if (!IsWorld() || !P || !P->Items.IsValidIndex(Index))
+    if (!IsWorld() || Dead || !P || !P->Items.IsValidIndex(Index))
         return;
     auto &I = P->Items[Index];
     auto D = Mode->CharacterCatalog.Items.Find(I.Definition);
@@ -1371,11 +1629,14 @@ void FAC2Network::UseItem(int32 Index, uint32 EquipSlot, bool PickWorldTarget)
         J->SetNumberField(TEXT("slot"), Slot);
         Send(J);
     }
-    else if (D->Preferred)
+    else if (D->Preferred || EquipSlot)
     {
+        const uint32 Slot = EquipSlot ? EquipSlot : D->Preferred;
+        const FString Error = D->EquipError(Slot, P->Race, P->Level);
+        if (!Error.IsEmpty()) { Mode->Notice=Error; return; }
         auto J = Command(TEXT("equip"));
         J->SetStringField(TEXT("id"), I.NetworkId);
-        J->SetNumberField(TEXT("location"), EquipSlot?EquipSlot:D->Preferred);
+        J->SetNumberField(TEXT("location"), Slot);
         J->SetNumberField(TEXT("slot"), I.Cell);
         Send(J);
     }
@@ -1540,25 +1801,124 @@ void FAC2Network::DropItem(int32 Index)
     if(I.NetworkId.IsEmpty() || I.Quantity<=0 || I.Cell<0)return;
     auto J=Command(TEXT("drop_item"));J->SetStringField(TEXT("id"),I.NetworkId);
     J->SetNumberField(TEXT("from"),I.Cell);J->SetNumberField(TEXT("quantity"),I.Quantity);
-    J->SetNumberField(TEXT("landblock"),Cell & 0xffff0000);Send(J);
+    Send(J);
+}
+TOptional<uint32> FAC2Network::DepositChestType() const
+{
+    const auto* Found=Objects.Find(LootContainer);
+    if(!IsWorld() || Dead || !Found)return {};
+    const auto* Definition=Mode->CharacterCatalog.Items.Find((*Found)->Entity);
+    auto Type=(*Found)->EntityType;
+    if(!Type.IsSet() && Definition)Type=Definition->EntityType;
+    if(!Type.IsSet() && Definition && Definition->NativeClass==3723)Type=0x103;
+    if(Type.Get(0)!=0x103 && Type.Get(0)!=0x20103)return {};
+    return Type;
+}
+
+void FAC2Network::DepositItem(int32 Index,int32 Destination,int32 Quantity)
+{
+    const auto* P=Mode->Characters.Active();
+    const auto Type=DepositChestType();
+    if(!Type.IsSet() || !P || !P->Items.IsValidIndex(Index))return;
+    const auto& Item=P->Items[Index];
+    if(Item.Equipped || Item.NetworkId.IsEmpty() || Item.Cell<0 || Quantity<=0 || Quantity>Item.Quantity)return;
+    auto J=Command(TEXT("deposit_item"));
+    J->SetStringField(TEXT("id"),Item.NetworkId);
+    J->SetStringField(TEXT("target"),LootContainer);
+    J->SetNumberField(TEXT("recipient_type"),Type.GetValue());
+    J->SetNumberField(TEXT("from"),Item.Cell);
+    J->SetNumberField(TEXT("to"),FMath::Clamp(Destination,0,LootItems.Num()));
+    J->SetNumberField(TEXT("quantity"),Quantity);
+    Send(J);
+}
+int32 FAC2Network::ChestItemQuantity(const FString& Id) const
+{
+    const auto* Found=Objects.Find(Id);
+    return Found && LootItems.Contains(Id)?(*Found)->Quantity:0;
+}
+void FAC2Network::WithdrawItem(const FString& Id,int32 Destination,int32 Quantity)
+{
+    if(!DepositChestType().IsSet() || Destination<0 || Quantity<=0 || Quantity>ChestItemQuantity(Id))return;
+    const auto* Player=Objects.Find(PlayerId);
+    const auto* Definition=Player?Mode->CharacterCatalog.Items.Find((*Player)->Entity):nullptr;
+    auto Kind=Player?(*Player)->EntityType:TOptional<uint32>();
+    if(!Kind.IsSet() && Definition)Kind=Definition->EntityType;
+    auto J=Command(TEXT("withdraw_item"));
+    J->SetStringField(TEXT("id"),Id);J->SetStringField(TEXT("container"),LootContainer);
+    J->SetNumberField(TEXT("recipient_type"),Kind.Get(0x1f));
+    J->SetNumberField(TEXT("from"),LootItems.IndexOfByKey(Id));
+    J->SetNumberField(TEXT("to"),Destination);
+    J->SetNumberField(TEXT("quantity"),Quantity);
+    Send(J);
 }
 void FAC2Network::GiveItem(int32 Index,const FString& Recipient)
 {
     const auto* P=Mode->Characters.Active();
     if(!IsWorld() || Dead || !P || !P->Items.IsValidIndex(Index))return;
     const auto& I=P->Items[Index];
-    if(I.Equipped){Mode->Notice=TEXT("Move equipped items to your backpack before giving them.");return;}
-    if(I.NetworkId.IsEmpty() || I.Quantity<=0 || I.Cell<0)return;
+    if(I.NetworkId.IsEmpty())return;
+    auto J=Command(TEXT("give_item"));
+    J->SetStringField(TEXT("id"),I.NetworkId);
+    J->SetStringField(TEXT("target"),Recipient);
+    J->SetNumberField(TEXT("from"),I.Cell);
+    J->SetNumberField(TEXT("quantity"),I.Quantity);
+    auto Refuse = [&](const TCHAR* Reason, const TCHAR* Notice)
+    {
+        TraceShelterRequest(J, Reason);
+        Mode->Notice = Notice;
+    };
+    if (I.Equipped)
+    {
+        Refuse(TEXT("equipped"), TEXT("Move equipped items to your backpack before giving them."));
+        return;
+    }
+    if(I.Quantity<=0 || I.Cell<0)return;
     const auto* Found=Objects.Find(Recipient);
     const uint32 Category=Found?SelectionLook((*Found)->Entity).Category:0;
     if(Recipient==PlayerId || Recipient==I.NetworkId || !Found || !(*Found)->Placed ||
         !(*Found)->Parent.IsEmpty() || !(*Found)->Actor.IsValid() || (*Found)->Actor->IsHidden() ||
         (*Found)->Dead || ((*Found)->Health==0 && (Category!=AC2Radar::NPCs || (*Found)->MaxHealth>0)) ||
         !(Category&(AC2Radar::Monsters|AC2Radar::NPCs|AC2Radar::Players)))
-    {Mode->Notice=TEXT("That object cannot receive items.");return;}
-    auto J=Command(TEXT("give_item"));J->SetStringField(TEXT("id"),I.NetworkId);
-    J->SetStringField(TEXT("target"),Recipient);J->SetNumberField(TEXT("from"),I.Cell);
-    J->SetNumberField(TEXT("quantity"),I.Quantity);Send(J);
+    {
+        Refuse(TEXT("invalid_recipient"), TEXT("That object cannot receive items."));
+        return;
+    }
+    int32 Quantity=I.Quantity;
+    const auto* Tool=Mode->CharacterCatalog.Items.Find(I.Definition);
+    if(Category==AC2Radar::NPCs && I.Definition==0x47001af1 && Tool && Tool->NativeClass==10280){
+        // Icefire's Rescue the Shelter Hold uses different templates from AC2E.
+        // For these officers, use the server's journal first. Sending a player to the
+        // Scout before the Guard or Lieutenant step sends them back down the tunnel.
+        const uint32 NPC=(*Found)->Entity;
+        if (NPC==0x47002dfd || NPC==0x47002dff || NPC==0x47002e01 || NPC==0x47002e03 || NPC==0x47002e05) {
+            const auto* Quest=Quests.FindByPredicate([](const FQuest& Q){return Q.ShelterHold;});
+            if ((ReceivedQuestList && !Quest) || (Quest && Quest->Status==0x20000000)) {
+                Refuse(TEXT("quest_not_started"), TEXT("Speak to the Shelter Guard to start Rescue the Shelter Hold before giving the Scout your tool."));
+                return;
+            }
+            if (Quest && Quest->Status==0x30000000) {
+                Refuse(TEXT("quest_completed"), TEXT("You have already completed Rescue the Shelter Hold."));
+                return;
+            }
+            if (Quest && Quest->Status==0x10000000) {
+                if(Quest->Phase==1){Refuse(TEXT("lieutenant_step"), TEXT("Read the first three training stones, then speak to the Shelter Lieutenant."));return;}
+                if(Quest->Phase==2){Refuse(TEXT("sentry_step"), TEXT("Read the next four training stones, then speak to the Shelter Sentry."));return;}
+                if(Quest->Phase>=5 && Quest->Phase<=8){Refuse(TEXT("hand_in_completed"), TEXT("You have already completed the digging-tool hand-in. Check your quest journal for the next step."));return;}
+            }
+            if (NPC!=0x47002e03) {
+                Refuse(TEXT("wrong_recipient"), TEXT("Take the Imbued Digging Tool to the Shelter Scout beyond the Drudge Diggers."));
+                return;
+            }
+            Quantity=1; // The Scout requests one tool, including when carrying a stack.
+            UE_LOG(LogTemp,Display,TEXT("AC2 Shelter Scout hand-in: item=%s recipient=%s from=%d quantity=%d quest=%08X phase=%u status=%08X"),
+                *I.NetworkId,*Recipient,I.Cell,Quantity,Quest?Quest->Id:0,Quest?Quest->Phase:0,Quest?Quest->Status:0);
+        }
+    }
+    const auto* Definition=Mode->CharacterCatalog.Items.Find((*Found)->Entity);
+    auto RecipientType=(*Found)->EntityType;
+    if(!RecipientType.IsSet() && Definition)RecipientType=Definition->EntityType;
+    if(RecipientType.IsSet())J->SetNumberField(TEXT("recipient_type"),RecipientType.GetValue());
+    J->SetNumberField(TEXT("quantity"),Quantity);Send(J);
     // Contents/removal notices own the inventory. A refused gift must not
     // disappear locally, and dropping on a non-recipient must not drop it nearby.
 }
@@ -1568,7 +1928,7 @@ bool FAC2Network::ArrivalCollisionReady() const
     for(const auto& Pair:Objects)
     {
         const auto& O=*Pair.Value;
-        if(O.Content && O.Solid && O.Model && O.Placed && Mode->CellVisible(O.Cell) &&
+        if(O.Solid && O.Model && O.Placed && Mode->CellVisible(O.Cell) &&
             !O.Model->CollisionReady())return false;
     }
     return true;
@@ -1607,8 +1967,19 @@ void FAC2Network::FriendAction(const FString& Action,const FString& Name,uint32 
 void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
 {
     FString Event = S(J, TEXT("event")), Id = S(J, TEXT("id"));
+    TraceShelterReply(J, Event);
     if(FParse::Param(FCommandLine::Get(),TEXT("AC2ServerUISmoke")) && (Event==TEXT("error") || Event==TEXT("chat") || Event==TEXT("status")))
         UE_LOG(LogTemp,Display,TEXT("AC2 UI probe receive: %s %s"),*Event,*(Event==TEXT("chat")?TEXT("<received>"):S(J,TEXT("message"))));
+    if (Event == TEXT("interaction_approach"))
+    {
+        ApproachTarget=S(J,TEXT("target"));
+        CancelApproachPending=false;
+        ApproachDistance=N(J,TEXT("distance"))*100.;
+        ApproachSpeed=N(J,TEXT("speed"));
+        ApproachTurn=false;
+        J->TryGetBoolField(TEXT("turn"),ApproachTurn);
+        return;
+    }
     if (Event == TEXT("story_scenes"))
     {
         PlayStoryScenes(J);
@@ -1767,6 +2138,26 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if(auto H=HUD(Mode))if(H->GameUI)H->GameUI->InspectTarget(Id);
         return;
     }
+    if(Event==TEXT("selection_vitals"))
+    {
+        const auto* Found=Objects.Find(Id);
+        if (!Found || Id!=TargetId) return;
+        FSelectionVitals Vitals;
+        Vitals.Health=N(J,TEXT("health"));Vitals.MaxHealth=N(J,TEXT("max_health"));
+        Vitals.Vigor=N(J,TEXT("vigor"));Vitals.MaxVigor=N(J,TEXT("max_vigor"));
+        Vitals.PKDamage=N(J,TEXT("pk_damage"));Vitals.PKVigorLoss=N(J,TEXT("pk_vigor_loss"));
+        auto& Obj=**Found;
+        const bool HealthChanged=Obj.Health!=Vitals.Health || Obj.MaxHealth!=Vitals.MaxHealth;
+        if (HealthChanged || !Obj.SelectionVitals.IsSet() || Obj.SelectionVitals->Vigor!=Vitals.Vigor ||
+            Obj.SelectionVitals->MaxVigor!=Vitals.MaxVigor)
+            InvalidateExamination(Id);
+        Obj.SelectionVitals=Vitals;
+        if (HealthChanged){
+            Obj.Health=Vitals.Health;Obj.MaxHealth=Vitals.MaxHealth;Obj.DamageFX=-1;
+            if (Obj.Model && Obj.MaxHealth>0) Obj.Model->SetHealth(Obj.Health,Obj.MaxHealth);
+        }
+        return;
+    }
     if(Event==TEXT("examination_error"))
     {
         if(ExaminationPending && !ExaminationQueued && (Id.IsEmpty() || Id==ExaminationId))
@@ -1793,7 +2184,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             }
             if(Kind==0x40000004)
             {
-                const auto Info=Node->GetObjectField(TEXT("text"));
+                const auto Info=O(Node,TEXT("text"));
                 FString Text=StringInfo(Info);
                 // Localized noun annotations are grammar metadata, not part of the display name.
                 if(N(Info,TEXT("table")))while(Text.EndsWith(TEXT("]")))
@@ -1813,6 +2204,20 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if(const auto* Object=Objects.Find(Id)){
             const auto& Obj=**Object;
             const uint64 Namespace=FCString::Strtoui64(*Id,nullptr,10)>>48;
+            if(Obj.TeachingStone){
+                const auto* Definition=Mode->CharacterCatalog.Items.Find(Obj.Entity);
+                const bool Instructions=ExaminationRows.ContainsByPredicate([&](const FExaminationRow& Row){
+                    const FString Text=Row.Text.TrimStartAndEnd();
+                    return !Text.IsEmpty() && Text!=Obj.Name && (!Definition || Text!=Definition->Name);
+                });
+                if(!Instructions){
+                    if(!ExaminationRows.IsEmpty() && ExaminationRows.Last().Kind!=0x40000006){
+                        FExaminationRow Break;Break.Kind=0x40000006;ExaminationRows.Add(Break);
+                    }
+                    ExaminationRows.Add({Definition && !Definition->Description.TrimStartAndEnd().IsEmpty() && Definition->Description!=Definition->Name
+                        ?Definition->Description:FString(TEXT("No instructions are available for this training stone."))});
+                }
+            }
             if(Obj.GroundItem || OwnsInventoryItem(Id) || LootItems.Contains(Id) || Namespace==0x8191 || Namespace==0x8130){
                 Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Obj.Entity);
                 if(const auto* D=Mode->CharacterCatalog.Items.Find(Obj.Entity)){
@@ -1832,6 +2237,11 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
                         ExaminationRows.Add({Text});Existing+=Text+TEXT("\n");
                     }};
                     AppendMissing(D->Description);
+                    if ((Obj.ArmorRating.IsSet() || D->HasArmor) && !Existing.Contains(TEXT("Armor:")) &&
+                        !Existing.Contains(TEXT("Armor rating")) && !Existing.Contains(TEXT("Armor level")))
+                        AppendMissing(FString::Printf(TEXT("Armor: %d"),Obj.ArmorRating.Get(D->Armor)));
+                    if (D->HasDamage && !Existing.Contains(TEXT("Damage:")) && !Existing.Contains(TEXT("Damage range")))
+                        AppendMissing(FString::Printf(TEXT("Weapon damage: %d"),D->Damage));
                     if(D->MinLevel>1 && !Existing.Contains(TEXT("Required level:")))AppendMissing(FString::Printf(TEXT("Required level: %d"),D->MinLevel));
                     if(D->Race && !Existing.Contains(TEXT("Race:")))AppendMissing(TEXT("Race: ")+FAC2CharacterCatalog::RaceName(D->Race));
                 }
@@ -1875,6 +2285,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if (Event == TEXT("combat"))
     {
         Combat = J->GetBoolField(TEXT("enabled"));
+        if(Combat==LastCombatRequest)CombatRequestUntil=0;
         return;
     }
     if(Event==TEXT("look") || Event==TEXT("look_direction"))
@@ -2059,12 +2470,13 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             Obj.Dead=true;Obj.DeathMode=M?M:Obj.AnimMode;
             Obj.DeathRate=FMath::Clamp(float(N(J,TEXT("rate"),1)),.05f,10.f);Obj.DeathStarted=Time;
         }
-        if(M){Obj.AnimMode=M;if(Player)Player->SetNativeMode(M);}
+        if(M && Event==TEXT("mode")){Obj.AnimMode=M;if(Player)Player->SetNativeMode(M);}
         if(Obj.Dead && !Player)Obj.AnimMode=AC2Motion::Dead;
         if(Id==PlayerId && Event==TEXT("mode"))
         {
             if(M==AC2Motion::Peace || M==AC2Motion::Dead)Combat=false;
-            else if((M>=0x4100000a && M<=0x41000011) || M==0x41000015)Combat=true;
+            else if(M>=0x41000009 && M<=0x41000015)Combat=true; // EnumMapper 23000026, combat through combat_boulder.
+            if(Combat==LastCombatRequest || M==AC2Motion::Dead)CombatRequestUntil=0;
         }
         if(Obj.Model)Obj.Model->SetAnimationState(Obj.Element,AC2Locomotion::AnimationMode(Obj.Element,Obj.AnimMode));
         if(Event==TEXT("behavior"))
@@ -2167,6 +2579,12 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if (Event == TEXT("error") || Event == TEXT("character_error"))
     {
         const FString Localized=StringInfo(O(J,TEXT("text")));
+        if(J->HasField(TEXT("item"))){
+            const FString Item=S(J,TEXT("item"));
+            PendingPickupSounds.Remove(Item);
+            UE_LOG(LogTemp,Display,TEXT("AC2 usage rejection: code=%d item=%s target=%s cell=%08X loot=%s"),
+                int32(N(J,TEXT("code"))),*Item,*S(J,TEXT("target")),Cell,*LootContainer);
+        }
         // A profile/decoder warning is not a rejected character entry. In
         // particular, inventory can arrive before the player's world create.
         SetStatus(Event==TEXT("character_error") && !HasPlayerPose ? TEXT("selection") : Phase,
@@ -2245,6 +2663,30 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if (Event == TEXT("chat"))
     {
         auto Text = StringInfo(O(J, TEXT("text"))), Speaker = StringInfo(O(J, TEXT("speaker")));
+        if (!ShelterLogFile.IsEmpty())
+        {
+            const auto KeyText = O(J, TEXT("text"));
+            const uint32 Table = uint32(N(KeyText, TEXT("table"))), Key = uint32(N(KeyText, TEXT("key")));
+            const bool StockQuest=Quests.ContainsByPredicate([](const FQuest& Q){return Q.ShelterHold && Q.Id==0x4000ff05;});
+            if (Table == (StockQuest ? 0x2500164bu : 0x25002884u) && Key != 0)
+            {
+                // Save the DAT line, excluding player text and substituted variables.
+                // HearTell supplies a speaker IID. It has no originating request number.
+                const FString Dialogue = Locale ? AC2ReadUIString(*Locale, Table, Key).Left(512).ReplaceCharWithEscapedChar() : FString();
+                const TCHAR* Outcome = Key == 0x11ded2d4 ? TEXT("acknowledgement") :
+                    (Key == 0x63691d8f || Key == 0x8b6b186d) ? TEXT("guard_referral") : TEXT("dialogue");
+                WriteShelterLog(FString::Printf(TEXT("reply event=scout_dialogue outcome=%s text_table=%08X text_key=%08X match=unattributed %s scout=%s dat_text=%s"),
+                    Outcome, Table, Key, *ShelterJournal(), *ShelterId(J,TEXT("speaker_id")), *Dialogue));
+            }
+            else if (!J->HasField(TEXT("speaker")) && !J->HasField(TEXT("channel")) && Text.StartsWith(TEXT("Server Error:")))
+            {
+                const FString Token = Text.Mid(13).TrimStart().Left(36);
+                FGuid Report;
+                if (FGuid::ParseExact(Token, EGuidFormats::DigitsWithHyphens, Report))
+                    WriteShelterLog(FString::Printf(TEXT("reply event=server_error guid=%s match=unattributed %s"),
+                        *Report.ToString(EGuidFormats::DigitsWithHyphensLower), *ShelterJournal()));
+            }
+        }
         // Capabilities are wire literals, not localized display text. Native
         // StringInfo rendering strips bracketed grammatical metadata.
         if (!J->HasField(TEXT("speaker")) && !J->HasField(TEXT("channel")) &&
@@ -2254,12 +2696,25 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             return;
         }
         if(Speaker.IsEmpty() && Text.StartsWith(TEXT("Server Error:"))){
-            UE_LOG(LogTemp,Warning,TEXT("AC2 server interaction error: %s [target=%s examine=%s]"),
-                *Text.Left(512),*TargetId,*ExaminationId);
+            const auto* Shelter=Quests.FindByPredicate([](const FQuest& Q){return Q.ShelterHold;});
+            UE_LOG(LogTemp,Warning,TEXT("AC2 server interaction error: %s [cell=%08X target=%s examine=%s loot=%s dead=%d shelterList=%d shelterStatus=%08X shelterPhase=%d]"),
+                *Text.Left(512),Cell,*TargetId,*ExaminationId,*LootContainer,Dead,ReceivedQuestList,
+                Shelter?Shelter->Status:0,Shelter?Shelter->Phase:0);
             for(const FString& Action:RecentActions)UE_LOG(LogTemp,Warning,TEXT("AC2 preceding action: %s"),*Action);
         }
         const uint32 Kind=J->HasField(TEXT("kind"))?uint32(N(J,TEXT("kind"))):0x10;
         const FString Form=S(J,TEXT("format"));
+        if(Form==TEXT("tell") || Form==TEXT("speech")){
+            if(Speaker.IsEmpty()){
+                if(const auto* Source=Objects.Find(S(J,TEXT("speaker_id"))))Speaker=(*Source)->Name;
+            }
+            if(Text.TrimStartAndEnd().IsEmpty()){
+                Text=Speaker.IsEmpty()?FString(TEXT("Dialogue text is unavailable.")):Speaker+TEXT(": Dialogue text is unavailable.");
+                if(auto H=HUD(Mode);H && H->GameUI)H->GameUI->ReceiveNetworkChat(Text,Kind);
+                return;
+            }
+            if(Speaker.IsEmpty())Speaker=TEXT("Someone");
+        }
         if(Form==TEXT("tell_sent"))Text=FString::Printf(TEXT("You tell %s, \"%s\""),*Speaker,*Text);
         else if(Form==TEXT("tell"))Text=FString::Printf(TEXT("%s tells you, \"%s\""),*Speaker,*Text);
         else if(Form==TEXT("speech"))Text=S(J,TEXT("speaker_id"))==PlayerId
@@ -2278,14 +2733,19 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     }
     if (Event == TEXT("death"))
     {
+        const bool WasDead=Dead;
         Dead = N(J, TEXT("dead")) != 0;
+        if (!Dead) { AutoResurrectionPending=false; ResurrectionRetryAt=0; }
+        else if (!WasDead && DirectLogin) AutoResurrectionPending=true;
         if (Dead) CancelItemTarget();
         if (auto P = Pawn(Mode))
             P->SetDead(Dead);
         if (Dead)
         {
             FinishSkillStory();PendingSkills.Reset();ToggledSkills.Reset();
-            Mode->Notice = TEXT("You have fallen. Use /resurrect to request resurrection.");
+            Combat=false;CombatRequestUntil=0;
+            if (!WasDead) Mode->Notice = DirectLogin ? TEXT("You have fallen.") :
+                TEXT("You have fallen. Use /resurrect to request resurrection.");
         }
         return;
     }
@@ -2305,17 +2765,26 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if(Event==TEXT("skill_remove")){const uint32 Key=N(J,TEXT("id"));Skills.RemoveAll([&](const auto& E){return E.Id==Key;});return;}
     if(Event==TEXT("quests"))
     {
+        const FString PreviousShelterJournal = ShelterLogFile.IsEmpty() ? FString() : ShelterJournal();
         const bool Replace=J->GetBoolField(TEXT("replace"));
-        if(Replace)Quests.Reset();
+        if(Replace){Quests.Reset();ReceivedQuestList=true;}
         const TArray<TSharedPtr<FJsonValue>>* List;
         if(J->TryGetArrayField(TEXT("items"),List))for(const auto& V:*List){const auto A=V->AsObject();if(!A)continue;
             FQuest Q;Q.Id=N(A,TEXT("id"));Q.Icon=N(A,TEXT("icon"));Q.Status=N(A,TEXT("status"));Q.Phase=N(A,TEXT("phase"));
-            Q.Name=StringInfo(O(A,TEXT("name")));Q.Description=StringInfo(O(A,TEXT("description")));Q.Journal=StringInfo(O(A,TEXT("journal")));
+            const auto Name=O(A,TEXT("name")),Journal=O(A,TEXT("journal"));
+            Q.Name=StringInfo(Name);Q.Description=StringInfo(O(A,TEXT("description")));Q.Journal=StringInfo(Journal);
+            // Icefire's localized title and phase records are variants of table 17EE.
+            // Phase keys alone are shared by unrelated quests.
+            const auto IsShelterTable=[](const TSharedPtr<FJsonObject>& Info){
+                return (uint32(N(Info,TEXT("table")))&0xff00ffffu)==0x250017eeu;
+            };
+            Q.ShelterHold=Q.Id==0x40000088 || Q.Id==0x4000ff05 || IsShelterTable(Name) || IsShelterTable(Journal);
             Q.Level=int32(N(A,TEXT("level")));Q.Bestowal=N(A,TEXT("bestowal"));Q.Received=FPlatformTime::Seconds();
             Q.Remaining=FMath::Max(0.,N(A,TEXT("remaining")));Q.Retry=FMath::Max(0.,N(A,TEXT("retry")));
             A->TryGetBoolField(TEXT("expires"),Q.Expires);A->TryGetBoolField(TEXT("maxed_out"),Q.MaxedOut);
             if(!Replace)A->TryGetBoolField(TEXT("changed"),Q.Changed);
             const auto* Previous=Quests.FindByPredicate([&](const auto& E){return E.Id==Q.Id;});
+            if(Previous && Previous->ShelterHold)Q.ShelterHold=true;
             if(Q.Changed && (!Previous || Previous->Status!=Q.Status || Previous->Phase!=Q.Phase || Previous->Journal!=Q.Journal || Previous->Bestowal!=Q.Bestowal))
             {
                 // CQuestSystem::UpdateQuest_Done uses the update reason, not
@@ -2327,15 +2796,22 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
                 if(Effect)if(auto P=Pawn(Mode))P->PlayEffect(Effect);
             }
             Quests.RemoveAll([&](const auto& E){return E.Id==Q.Id;});Quests.Add(MoveTemp(Q));}
+        if (!PreviousShelterJournal.IsEmpty() && PreviousShelterJournal != ShelterJournal())
+            WriteShelterLog(TEXT("reply event=quests ") + ShelterJournal());
         Quests.Sort([](const FQuest& A,const FQuest& B){return A.Bestowal==B.Bestowal?A.Id<B.Id:A.Bestowal>B.Bestowal;});
         return;
     }
     if(Event==TEXT("container_state")){
         if(N(J,TEXT("status"))!=0){Mode->Notice=TEXT("The container could not be opened or closed.");return;}
-        if(J->GetBoolField(TEXT("open"))){LootContainer=Id;LootItems.Reset();
+        if(J->GetBoolField(TEXT("open"))){
+            if(LootContainer!=Id)for(const auto& Item:LootItems)PendingPickupSounds.Remove(Item);
+            LootContainer=Id;LootItems.Reset();
             const TArray<TSharedPtr<FJsonValue>>* List;
             if(J->TryGetArrayField(TEXT("items"),List))for(const auto& Item:*List)LootItems.Add(Item->AsString());
-        }else if(LootContainer==Id){LootContainer.Reset();LootItems.Reset();}
+        }else if(LootContainer==Id){
+            for(const auto& Item:LootItems)PendingPickupSounds.Remove(Item);
+            LootContainer.Reset();LootItems.Reset();
+        }
         return;
     }
     if (Event == TEXT("inventory") || Event == TEXT("bag") || Event == TEXT("equipment"))
@@ -2384,19 +2860,30 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     {
         if(N(J,TEXT("status"))!=0)
         {
-            PendingPickupSounds.Remove(Id);PendingPickupSounds.Remove(S(J,TEXT("source_item")));
-            Mode->Notice=FString::Printf(TEXT("Server rejected inventory change (%d)"),int32(N(J,TEXT("status"))));
+            const int32 Status=int32(N(J,TEXT("status")));
+            const FString SourceItem=S(J,TEXT("source_item")),From=S(J,TEXT("from")),Owner=S(J,TEXT("owner"));
+            PendingPickupSounds.Remove(Id);PendingPickupSounds.Remove(SourceItem);
+            UE_LOG(LogTemp,Display,TEXT("AC2 move rejection: code=%d item=%s from=%s to=%s cell=%08X loot=%s"),
+                Status,*SourceItem,*From,*Owner,Cell,*LootContainer);
+            Mode->Notice=Status==1047 ? TEXT("The item is no longer in its source container. (1047)") :
+                FString::Printf(TEXT("Server rejected inventory change (%d)"),Status);
             return;
         }
         InvalidateExamination(Id);InvalidateExamination(PlayerId);
+        bool SourceRetained=false, Merged=false;
+        J->TryGetBoolField(TEXT("source_retained"),SourceRetained);
+        J->TryGetBoolField(TEXT("merged"),Merged);
         if(!PlayerId.IsEmpty() && S(J,TEXT("owner"))==PlayerId && !Id.IsEmpty() && Id!=TEXT("0"))
         {
             const int32 Slot=int32(N(J,TEXT("slot"),-1));
-            if(Slot>=0){InventoryOwnership.Add(Id);InsertBagSlot(Id,Slot);WornSlots.Remove(Id);}
-            LootItems.Remove(Id);
+            if(!Merged && Slot>=0){InventoryOwnership.Add(Id);InsertBagSlot(Id,Slot);WornSlots.Remove(Id);}
+            if(!SourceRetained){
+                const FString Source=S(J,TEXT("source_item"));
+                LootItems.Remove(Source.IsEmpty()?Id:Source);
+            }
             SyncInventoryItems();
         }
-        if(!PlayerId.IsEmpty() && S(J,TEXT("from"))==PlayerId && J->HasField(TEXT("owner")) &&
+        if(!SourceRetained && !PlayerId.IsEmpty() && S(J,TEXT("from"))==PlayerId && J->HasField(TEXT("owner")) &&
             S(J,TEXT("owner"))!=PlayerId && !Id.IsEmpty() && Id==S(J,TEXT("source_item")))
         {
             // A successful whole-stack give/drop transfers ownership away.
@@ -2405,10 +2892,17 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             auto Removed=MakeShared<FJsonObject>();Removed->SetStringField(TEXT("event"),TEXT("inventory_remove"));
             Removed->SetStringField(TEXT("id"),Id);Handle(Removed);
         }
+        if(!Merged && !PlayerId.IsEmpty() && S(J,TEXT("from"))==PlayerId && !LootContainer.IsEmpty() &&
+            S(J,TEXT("owner"))==LootContainer && !Id.IsEmpty() && Id!=TEXT("0"))
+        {
+            LootItems.Remove(Id);
+            const int32 Slot=FMath::Clamp(int32(N(J,TEXT("slot"))),0,LootItems.Num());
+            LootItems.Insert(Id,Slot);
+        }
         // Only confirmed changes of ownership make a pickup cue. Initial bag
         // snapshots, rearranging our bag and another player's grants stay silent.
         if(N(J,TEXT("status"))==0 && !PlayerId.IsEmpty() && S(J,TEXT("owner"))==PlayerId &&
-            S(J,TEXT("from"))!=PlayerId && !Id.IsEmpty() && Id!=TEXT("0") && !AcquisitionSounds.Contains(Id))
+            S(J,TEXT("from"))!=PlayerId && !Id.IsEmpty() && Id!=TEXT("0"))
         {
             const bool Requested=PendingPickupSounds.Remove(Id)>0;
             const bool SplitRequested=PendingPickupSounds.Remove(S(J,TEXT("source_item")))>0;
@@ -2443,12 +2937,16 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             LootItems.Remove(Item);
             if(!Transmute)ConfirmPickup(Item,Requested);
         }
-        if(J->TryGetArrayField(TEXT("remaining"),Items))for(const auto& Value:*Items)
+        const TArray<TSharedPtr<FJsonValue>>* Remaining=nullptr;
+        if(J->TryGetArrayField(TEXT("remaining"),Remaining))for(const auto& Value:*Remaining)
             PendingPickupSounds.Remove(Value->AsString());
         // Contents/equipment notices own bag ordinals. Bulk completion gives
         // successful and rejected IDs, not insertion slots; don't invent them.
-        if(N(J,TEXT("status"))!=0)
-            Mode->Notice=FString::Printf(TEXT("Server rejected inventory change (%d)"),int32(N(J,TEXT("status"))));
+        const int32 Status=int32(N(J,TEXT("status"))), Detail=int32(N(J,TEXT("detail")));
+        if(Status)
+            Mode->Notice=FString::Printf(TEXT("Server rejected inventory change (%d)"),Status);
+        else if(Detail && Remaining && !Remaining->IsEmpty())
+            Mode->Notice=FString::Printf(TEXT("Some items remain in the container (%d)."),Detail);
         return;
     }
     if (Event == TEXT("inventory_result"))
@@ -2501,6 +2999,35 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             int32(N(J,TEXT("instance"),(*Object)->Instance))!=(*Object)->Instance)return;
         InvalidateExamination(Id);
         const uint32 Table=N(J,TEXT("table")),Key=N(J,TEXT("key"));
+        if(Table==4){
+            if(auto* Object=Objects.Find(Id);Object && (*Object)->SelectionVitals.IsSet()){
+                auto& Vitals=(*Object)->SelectionVitals.GetValue();
+                switch(Key){
+                    case 0x103: Vitals.Vigor=N(J,TEXT("value"));break;
+                    case 0x108: Vitals.MaxVigor=N(J,TEXT("value"));break;
+                    case 0x10d: Vitals.PKDamage=N(J,TEXT("value"));break;
+                    case 0x10e: Vitals.PKVigorLoss=N(J,TEXT("value"));break;
+                }
+            }
+        }
+        if(Table==4 && Key==0x106){
+            const int32 Quantity=N(J,TEXT("value"));
+            if(auto* Object=Objects.Find(Id);Object && Quantity>0){
+                (*Object)->Quantity=Quantity;
+                if(InventoryOwnership.Contains(Id))SyncInventoryItems();
+            }
+            return;
+        }
+        if(Table==4 && Key==0x14){
+            if(auto* Object=Objects.Find(Id))(*Object)->EntityType=uint32(N(J,TEXT("value")));
+            return;
+        }
+        if(Table==4 && Key==0x262){
+            const double Rating=N(J,TEXT("value"),-1);
+            if(auto* Object=Objects.Find(Id);Object && Rating>=0 && Rating<=MAX_int32)
+                (*Object)->ArmorRating=int32(Rating);
+            return;
+        }
         if(Table==4 && Key==0x2d0){
             const int32 Count=N(J,TEXT("value"));
             if(auto* Object=Objects.Find(Id);Object && Count>=0 && Count<=16)(*Object)->UseTargets=Count;
@@ -2524,7 +3051,11 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if(Event==TEXT("quality") && N(J,TEXT("table"))==10 && N(J,TEXT("key"))==0x100)
     {
         if(auto* Object=Objects.Find(Id);Object && int32(N(J,TEXT("instance"),(*Object)->Instance))==(*Object)->Instance)
-        {(*Object)->Name=StringInfo(O(J,TEXT("value")));}
+        {
+            const auto Name=O(J,TEXT("value"));
+            (*Object)->Name=StringInfo(Name);
+            (*Object)->CorpseName=uint32(N(Name,TEXT("key")))==0x509a8ff6;
+        }
         return;
     }
     if(Event==TEXT("quality") && N(J,TEXT("table"))==4 && N(J,TEXT("key"))==0x3b6){
@@ -2649,6 +3180,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             LootItems.Remove(Id);
             if ((*E)->Actor.IsValid())
                 (*E)->Actor->Destroy();
+            if(ApproachTarget==Id)ApproachTarget.Reset();
             Objects.Remove(Id);
             SelectionUnavailable(Id,true);
             if(ExaminationId==Id)
@@ -2678,13 +3210,17 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if(Event==TEXT("visual") && int32(N(J,TEXT("instance"),Obj.Instance))!=Obj.Instance)return;
     const bool IsPlayer = Id == PlayerId;
     const bool NewInstance=Event==TEXT("object") && Obj.Instance!=int32(N(J,TEXT("instance")));
+    if(NewInstance && (IsPlayer || ApproachTarget==Id))ApproachTarget.Reset();
     if(NewInstance){Obj.Dead=false;Obj.DeathStarted=0;Obj.AnimMode=AC2Motion::Peace;Obj.Element=AC2Motion::Ground;}
     if (Event == TEXT("object"))
     {
         InvalidateExamination(Id);
         Obj.Placed=false;
-        if (NewInstance) Obj.UseTargets.Reset();
-        Obj.Health=-1;Obj.MaxHealth=0;Obj.DamageFX=-1;
+        if (NewInstance)
+        {
+            Obj.UseTargets.Reset();Obj.EntityType.Reset();Obj.ArmorRating.Reset();Obj.SelectionVitals.Reset();
+            Obj.Health=-1;Obj.MaxHealth=0;Obj.DamageFX=-1;
+        }
         Obj.RadarShape.Reset();Obj.RadarSelectable.Reset();Obj.RadarColor.Reset();
         // Behavior/mode stamps are instance stamps. Retain the create stamp so
         // valid server actions are not compared against an uninitialized zero.
@@ -2692,12 +3228,17 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         Obj.PositionStamp=uint16(N(J,TEXT("position_stamp")));
         Obj.TeleportStamp=uint16(N(J,TEXT("teleport")));
         Obj.ForceStamp=uint16(N(J,TEXT("force")));
-        Obj.Door=Obj.DoorOpen=false;
+        Obj.Door=Obj.DoorOpen=Obj.TeachingStone=false;
         Obj.OpenableStateKnown=Obj.OpenableOpen=false;
         Obj.Missile=Obj.MissileFinished=Obj.MissilePointKnown=false;Obj.MissileAge=0;
         Obj.Parent=S(J,TEXT("parent")); Obj.Holding=uint32(N(J,TEXT("holding")));
-        Obj.Name = StringInfo(O(J, TEXT("name")));
+        const auto Name=O(J,TEXT("name"));
+        Obj.Name=StringInfo(Name);
+        Obj.CorpseName=uint32(N(Name,TEXT("key")))==0x509a8ff6;
         Obj.Entity = N(J, TEXT("entity"));
+        if (IsPlayer && Obj.Entity)
+            if (const auto* Avatar=Mode->CharacterCatalog.Avatars.FindByPredicate([&](const auto& A){return A.Physics==Obj.Entity;}))
+                if (auto* Profile=Mode->Characters.Active()){Profile->Race=Avatar->Race;Profile->Sex=Avatar->Sex;}
         Obj.Quantity=FMath::Max(1,int32(N(J,TEXT("quantity"),1)));
         Obj.CachedVisual=O(J,TEXT("visual"));
         Obj.Summoner=S(J,TEXT("summoner"));
@@ -2706,8 +3247,10 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if(Obj.Entity)
         {
             Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Obj.Entity);
-            if(const auto Definition=Mode->CharacterCatalog.Items.Find(Obj.Entity))
+            if(const auto Definition=Mode->CharacterCatalog.Items.Find(Obj.Entity)){
                 Obj.Door=(Definition->NativeClass>=3756 && Definition->NativeClass<=3764) || Definition->NativeClass==3922;
+                Obj.TeachingStone=Definition->NativeClass==4946; // TeachingStoneTemplate in both DAT families.
+            }
         }
         const uint64 Namespace=FCString::Strtoui64(*Id,nullptr,10)>>48;
         Obj.Content=Namespace==0x8140 || Namespace==0x8180;
@@ -2795,7 +3338,12 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         }
         if (IsPlayer)
         {
-            if (NewInstance || Teleported || !HasPlayerPose) PortalSpaceRequested = false;
+            if (NewInstance || Teleported || !HasPlayerPose)
+            {
+                PortalSpaceRequested=false;
+                ApproachTarget.Reset();
+                CancelApproachPending=false;
+            }
             // Once the pawn lands, force corrections update that pawn even while
             // the renderer finishes loading or the story still covers the world.
             const bool Arriving=!HasPlayerPose || NewInstance || Teleported || NeedsPlacement;
@@ -2872,6 +3420,38 @@ TOptional<double> FAC2Network::ServerTime() const
 {
     return Clock.Valid ? TOptional<double>(Clock.At(FPlatformTime::Seconds())) : TOptional<double>();
 }
+void FAC2Network::TickInteractionApproach(AAC2Explorer* Player,float Delta)
+{
+    if(ApproachTarget.IsEmpty())return;
+    const auto* Target=Objects.Find(ApproachTarget);
+    if(!Player || !IsWorld() || Player->IsHeld() || Dead || NeedsPlacement || !Target ||
+        !(*Target)->Placed || !(*Target)->Parent.IsEmpty())
+    {
+        ApproachTarget.Reset();
+        return;
+    }
+    if(Player->HasManualMovementInput())
+    {
+        ApproachTarget.Reset();
+        CancelApproachPending=true;
+        return;
+    }
+
+    // SimplePathModule compares horizontal cylinder separation. The server can
+    // stop us earlier using the target's native radius if it lacks a UE collider.
+    const FVector ToTarget=(*Target)->Goal-Player->GetActorLocation();
+    const FVector Direction=ToTarget.GetSafeNormal2D();
+    const float Radius=Player->GetCapsuleComponent()->GetScaledCapsuleRadius();
+    const bool Walking=ToTarget.SizeSquared2D()>FMath::Square(ApproachDistance+Radius);
+    if((Walking || ApproachTurn) && !Direction.IsNearlyZero())
+    {
+        const float Yaw=FMath::FixedTurn(Player->GetActorRotation().Yaw,Direction.Rotation().Yaw,
+            Player->GetCharacterMovement()->RotationRate.Yaw*Delta);
+        Player->SetActorRotation(FRotator(0,Yaw,0));
+    }
+    if(Walking)Player->AddMovementInput(Direction,FMath::Min(ApproachSpeed,1.f));
+}
+
 void FAC2Network::Tick(float Delta)
 {
     AC2Performance::FScope Measurement(TEXT("network_tick"));
@@ -2913,6 +3493,8 @@ void FAC2Network::Tick(float Delta)
     // after consuming them, so the arrival frame also moves toward the sample
     // instead of pausing for one frame on every 100 ms server update.
     Time += Delta;
+    if (AutoResurrectionPending && IsWorld() && Dead)
+        RequestResurrection();
     LaunchStoryMissiles();
     for(auto It=Objects.CreateIterator();It;++It)if(It.Value()->LocalMissile && It.Value()->MissileFinished){
         if(It.Value()->Actor.IsValid())It.Value()->Actor->Destroy();It.RemoveCurrent();
@@ -3080,6 +3662,7 @@ void FAC2Network::Tick(float Delta)
             if(Obj.Model)Obj.Model->Animate(Time,0);
         }
     }
+    TickInteractionApproach(P,Delta);
     if (IsWorld() && P && !P->IsHeld() && !Dead && !NeedsPlacement && Time - LastMovement >= .1)
     {
         FVector Position =
@@ -3097,7 +3680,8 @@ void FAC2Network::Tick(float Delta)
         J->SetNumberField(TEXT("heading"), FMath::Fmod(450 - P->GetActorRotation().Yaw, 360));
         FVector Local = P->GetActorTransform().InverseTransformVectorNoScale(P->GetVelocity()) / 100;
         J->SetArrayField(TEXT("motion"), Array(FVector(Local.Y, Local.X, Local.Z)));
-        J->SetBoolField(TEXT("cancel_moveto"),P->HasManualMovementInput());
+        J->SetBoolField(TEXT("cancel_moveto"),CancelApproachPending || P->HasManualMovementInput());
+        CancelApproachPending=false;
         Send(J);
         LastMovement = Time;
     }
@@ -3504,7 +4088,7 @@ void FAC2Network::Tick(float Delta)
                         }
                         ++MouseSmokeStep;Started=0;return;
                     }
-                    if(auto H=HUD(Mode); !H || !H->GameUI || !H->GameUI->SmokeWorldTarget(E.Key,RadarError))
+                    if(auto H=HUD(Mode); !H || !H->GameUI || !H->GameUI->SmokeWorldTarget(E.Key,RadarError,EKeys::LeftMouseButton,!VerifyEquipment))
                     {
                         UE_LOG(LogTemp,Error,TEXT("AC2 combat pointer smoke: %s"),*RadarError);
                         FFileHelper::SaveStringToFile(TEXT("FAIL: ")+RadarError,*(FPaths::ProjectSavedDir()/TEXT("Diagnostics/AC2Network-smoke.txt")));
@@ -3515,7 +4099,6 @@ void FAC2Network::Tick(float Delta)
                         SmokeRadar = H->GameUI->SmokeNetworkRadar(E.Key, RadarError);
                     if (!SmokeRadar) { UE_LOG(LogTemp, Error, TEXT("AC2 network radar smoke: %s"), *RadarError); continue; }
                     if(VerifyEquipment)StarterSkill(2);
-                    else if(auto H=HUD(Mode);H && H->GameUI)H->GameUI->SmokeCombatInput(8,RadarError);
                     SmokeAttacked = true;
                     FScreenshotRequest::RequestScreenshot(
                         FPaths::ProjectSavedDir() / TEXT("Screenshots/AC2Network-world.png"), true, false);

@@ -114,7 +114,7 @@ impl Stock {
             Self::Weapon => crate::training_kit::item(id, slot),
             Self::Mucor => mucor(id, slot),
             Self::Tallow => crate::crafting::tallow(id, slot),
-            Self::Material(d)=>Item{id,definition:d,visual:crate::professions::catalog().items.iter().find(|i|i.id==d).expect("supplier material").visual,quantity:100,stack_limit:u16::MAX,equipment_mask:0,location:Location::Bag(slot),roll:None},
+            Self::Material(d)=>Item{id,definition:d,visual:crate::professions::catalog().items.iter().find(|i|i.id==d).expect("supplier material").visual,quantity:100,stack_limit:crate::professions::stack_limit(d).expect("supplier material"),equipment_mask:0,location:Location::Bag(slot),roll:None},
         }
     }
     fn by_name(value: &str) -> Option<Self> {
@@ -384,7 +384,7 @@ pub fn plan_buy(
                 && i.roll.is_none() && i.equipment_mask == 0
                 && i.stack_limit == product.stack_limit
                 && matches!(i.location, Location::Bag(_))
-                && i.quantity.checked_add(product.quantity).is_some()
+                && i.quantity <= product.stack_limit.saturating_sub(product.quantity)
         }) {
             let consume = inventory::Command::ConsumeStackDense { item: stack.id, quantity: stack.quantity };
             bag = bag.apply(&consume).map_err(|_| MerchantError::InvalidState)?;
@@ -449,7 +449,7 @@ pub struct SellRequest {
     pub owner: u64,
     pub item: u64,
     pub ordinal: u16,
-    pub quantity: u16,
+    pub quantity: u32,
 }
 impl SellRequest {
     /// Tagged owner, ordinal, complete supported quantity and tagged item.
@@ -478,7 +478,7 @@ impl SellRequest {
             owner,
             item,
             ordinal: word(16) as u16,
-            quantity: word(24) as u16,
+            quantity: word(24),
         })
     }
 }
@@ -795,7 +795,7 @@ mod supply_tests {
                 assert_eq!(plan.next_progression.gold, wallet.gold - [100, 500, 2500][n]);
                 let bought = plan.next_inventory.items().next().unwrap();
                 assert_eq!(bought.definition, material);
-                assert_eq!(bought.quantity, quantities[..=n].iter().sum::<u16>());
+                assert_eq!(bought.quantity, quantities[..=n].iter().sum::<u32>());
                 assert!(shop.plan_buy(owner, &req, &bag, &Progression::default(), id).is_err());
                 assert!(shop.plan_buy(owner, &BuyRequest { merchant: merchant+1, ..req.clone() }, &bag, &wallet, id).is_err());
                 assert!(shop.plan_buy(owner, &BuyRequest { offer: offers[0]-1, ..req }, &bag, &wallet, id).is_err());
@@ -834,7 +834,7 @@ mod supply_tests {
         let stock = Stock::Material(0x470010fe);
         let mut bag = Inventory::default();
         let mut silver = stock.item(inventory::ITEM_NAMESPACE + 1, 0);
-        silver.quantity = 65_400;
+        silver.quantity = silver.stack_limit - 100;
         bag = bag.apply(&inventory::Command::Grant(silver.clone())).unwrap();
         for slot in 1..BAG_SLOTS {
             bag = bag.apply(&inventory::Command::Grant(mucor(bag.high_water()+1, slot))).unwrap();
@@ -842,7 +842,7 @@ mod supply_tests {
         let gold = Progression { gold: 100, ..Default::default() };
         let plan = plan_buy(stock, &bag, &gold, bag.high_water()+1).unwrap();
         let new = plan.next_inventory.items().find(|i| i.definition == silver.definition).unwrap();
-        assert_eq!(new.quantity, 65_500);
+        assert_eq!(new.quantity, 1_000_000);
         assert_ne!(new.id, silver.id, "Old stack identities must become stale");
         assert_eq!(plan.next_inventory.items().count(), BAG_SLOTS as usize);
         assert_eq!(plan.next_progression.gold, 95);
@@ -850,7 +850,7 @@ mod supply_tests {
         assert_eq!(replay, plan.next_inventory);
         assert!(plan_buy(stock, &plan.next_inventory, &plan.next_progression, new.id+1).is_err());
         assert_eq!(plan.next_progression.gold, 95);
-        assert_eq!(bag.items().find(|i|i.id==silver.id).unwrap().quantity, 65_400);
+        assert_eq!(bag.items().find(|i|i.id==silver.id).unwrap().quantity, silver.stack_limit-100);
         assert_eq!(gold.gold, 100);
         let no_gold = Progression::default();
         assert!(plan_buy(stock, &bag, &no_gold, bag.high_water()+1).is_err());

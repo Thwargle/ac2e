@@ -141,9 +141,11 @@ void SAC2LoginUI::Construct(const FArguments& Args)
         [SNew(SAC2Text).Font(Font).Text_Lambda([this,AccountLabel]{return FText::FromString(AccountLabel(Profiles.SelectedAccount));})]];
     AccountForm->AddSlot().AutoHeight()[Field(TEXT("Username"),Account,User)];
     AccountForm->AddSlot().AutoHeight()[Field(TEXT("Password"),Password,TEXT(""),true)];
+#if PLATFORM_WINDOWS
     AccountForm->AddSlot().AutoHeight().Padding(0,5,0,12)[SNew(SCheckBox).IsEnabled_Lambda([this]{return !Busy;})
         .IsChecked_Lambda([this]{return RememberPassword?ECheckBoxState::Checked:ECheckBoxState::Unchecked;})
         .OnCheckStateChanged_Lambda([this](ECheckBoxState V){RememberPassword=V==ECheckBoxState::Checked;})[Text(TEXT("Remember password on this Windows account"))]];
+#endif
     AccountForm->AddSlot().AutoHeight().Padding(0,0,0,12)[SNew(SHorizontalBox)
         +SHorizontalBox::Slot().AutoWidth()[Button(ProfileButtonStyle,TEXT("New"),[this]{NewAccount();})]
         +SHorizontalBox::Slot().AutoWidth().Padding(4,0)[Button(ProfileButtonStyle,TEXT("Save"),[this]{SaveAccount();})]
@@ -151,7 +153,7 @@ void SAC2LoginUI::Construct(const FArguments& Args)
     AccountForm->AddSlot().AutoHeight()[SNew(SBox).HeightOverride(96)[SNew(SAC2Text).Font(Font)
         .Text_Lambda([this]{return FText::FromString(DirectLogin?
             TEXT("Icefire creates accounts on login. It uses the legacy GLS connection, without HTTPS. Select Icefire's DAT folder for its item and character data."):
-            TEXT("First sign-in creates your AC2E account. Use the same password next time (12-128 characters). Saved passwords are protected by Windows Credential Manager."));}).AutoWrapText(true)]];
+            TEXT("First sign-in creates your AC2E account. Use the same password next time (12-128 characters)."));}).AutoWrapText(true)]];
     Form->AddSlot().AutoHeight()[SNew(SHorizontalBox)
         +SHorizontalBox::Slot().FillWidth(1).Padding(0,0,24,0)[ServerForm]
         +SHorizontalBox::Slot().FillWidth(1)[AccountForm]];
@@ -162,8 +164,7 @@ void SAC2LoginUI::Construct(const FArguments& Args)
     ConnectButton=Button(LoginButtonStyle,TEXT("Connect"),[this]{Login();});
     Form->AddSlot().AutoHeight().HAlign(HAlign_Center)[SNew(SHorizontalBox)
         +SHorizontalBox::Slot().AutoWidth()[ConnectButton.ToSharedRef()]
-        +SHorizontalBox::Slot().AutoWidth().Padding(8,0)[Button(LoginButtonStyle,TEXT("Offline characters"),[this]{Password->SetText(TEXT(""));Mode->Offline();})]
-        +SHorizontalBox::Slot().AutoWidth()[Button(LoginButtonStyle,TEXT("Quit"),[]{FPlatformMisc::RequestExit(false);})]];
+        +SHorizontalBox::Slot().AutoWidth().Padding(8,0,0,0)[Button(LoginButtonStyle,TEXT("Quit"),[]{FPlatformMisc::RequestExit(false);})]];
     ChildSlot[SNew(SOverlay)+SOverlay::Slot()[SNew(SImage).Image(&Background)]
         +SOverlay::Slot()[SNew(SScaleBox).Stretch(EStretch::ScaleToFit).StretchDirection(EStretchDirection::DownOnly)
             [SNew(SBorder).BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
@@ -305,14 +306,14 @@ bool SAC2LoginUI::SmokeProfiles()
             const FVector2D Size=Control->GetCachedGeometry().GetLocalSize();
             if(!Require(Size.Equals(FVector2D(ProfileButtonStyle.Normal.ImageSize),1.) || Size.Equals(FVector2D(LoginButtonStyle.Normal.ImageSize),1.),TEXT("button hit target does not match its DAT art")))return false;
         }
-        SelectServer(Profiles.Servers[1].Id);Account->SetText(TEXT("ProfileSmoke"));Password->SetText(TEXT("TemporaryProfileSmoke!"));RememberPassword=true;
+        SelectServer(Profiles.Servers[1].Id);Account->SetText(TEXT("ProfileSmoke"));Password->SetText(TEXT("TemporaryProfileSmoke!"));RememberPassword=PLATFORM_WINDOWS != 0;
         if(!Require(SaveSelection(),TEXT("save profile failed")))return false;
     } else if(SmokeStep==1){
         SelectServer(Profiles.Servers[0].Id);
         if(!Require(Password->Value().IsEmpty()&&AccountOptions.IsEmpty(),TEXT("Icefire credential leaked into AC2E form")))return false;
     } else if(SmokeStep==2){
         SelectServer(Profiles.Servers[1].Id);
-        if(!Require(Account->Value()==TEXT("ProfileSmoke")&&Password->Value()==TEXT("TemporaryProfileSmoke!"),TEXT("saved account did not restore")))return false;
+        if(!Require(Account->Value()==TEXT("ProfileSmoke")&&Password->Value()==(PLATFORM_WINDOWS ? TEXT("TemporaryProfileSmoke!") : TEXT("")),TEXT("saved account did not restore")))return false;
         FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("Screenshots/AC2Login-icefire-profile.png"),true,false);
         Host->SetText(TEXT("different.example"));
     } else if(SmokeStep==3){

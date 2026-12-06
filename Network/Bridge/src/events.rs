@@ -6,9 +6,8 @@ use serde_json::{json, Value};
 /// Keep selection controls closed until the fresh list arrives, so an early
 /// click cannot race the server's reliable exit/selection transition.
 #[derive(Default)]
-pub(crate) struct SelectionReturn { waiting: bool, native_inventory: bool }
+pub(crate) struct SelectionReturn { waiting: bool }
 impl SelectionReturn {
-    pub(crate) fn new(native_inventory: bool) -> Self { Self { waiting:false, native_inventory } }
     pub(crate) fn waiting(&self) -> bool { self.waiting }
     pub(crate) fn convert(&mut self, event: ServerEvent) -> Vec<Value> {
         if matches!(event, ServerEvent::CharExitGame) {
@@ -21,7 +20,7 @@ impl SelectionReturn {
             self.waiting = false;
             output.push(json!({"event":"selection"}));
         }
-        output.extend(convert_profile(event, self.native_inventory));
+        output.extend(convert(event));
         output
     }
 }
@@ -55,12 +54,19 @@ fn visual(v: &VisualDesc) -> Value {
 fn character(c: &CharacterIdentity) -> Value {
     json!({"id":c.id.to_string(),"name":c.name,"disabled":c.seconds_greyed_out!=0,"visual":visual(&c.visual)})
 }
-fn usage_error(code: u32) -> Value {
+fn usage_error(code: u32, item: u64, target: u64) -> Value {
     // CUsageSystem::2: both 54 and 91 select this Usage string-table entry.
     let mut event=json!({"event":"error","code":code,"message":format!("Server rejected item use ({code})")});
-    if matches!(code,54|91) {
-        event["text"]=string(&StringInfo {table_id:0x25000014,string_id:0xca37af06,..Default::default()});
-        event["message"]=json!("Item use interrupted.");
+    event["item"]=json!(item.to_string());
+    event["target"]=json!(target.to_string());
+    let text = match code {
+        54|91 => Some((0xca37af06, "Item use interrupted.")),
+        57 => Some((0xc88e374b, "You fail to move to the item.")),
+        _ => None,
+    };
+    if let Some((key, fallback))=text {
+        event["text"]=string(&StringInfo {table_id:0x25000014,string_id:key,..Default::default()});
+        event["message"]=json!(fallback);
     }
     event
 }
@@ -97,11 +103,7 @@ fn quality(q: QualityUpdate) -> Option<Value> {
         json!({"event":"quality","id":q.object.map(|o|o.id.to_string()),"instance":q.object.map(|o|o.instance),"table":table,"key":q.quality,"value":value}),
     )
 }
-#[cfg(test)]
 fn convert(event: ServerEvent) -> Vec<Value> {
-    convert_profile(event, false)
-}
-fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
     let one = match event {
         ServerEvent::CharacterSet(s) => {
             json!({"event":"characters","characters":s.characters.iter().map(character).collect::<Vec<_>>(),"allowed":s.allowed})
@@ -306,7 +308,6 @@ fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
                 }];
             }
             if let Some(event)=crate::status_effects::update(function,&arguments) {return vec![event];}
-            if let Some(event)=crate::inventory_bulk::decode(function,&arguments) {return vec![event];}
             if let Some(event)=crate::shop::decode(function,&arguments) {return vec![event];}
             if let Some(event)=crate::journal::decode(function,&arguments) {return vec![event];}
             if let Some(event)=crate::crafting::decode(function,&arguments) {return vec![event];}
@@ -353,10 +354,20 @@ fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
                 if let Ok(values)=unpack_values(&arguments) {
                     if let [PackValue::Reference(r)]=values.as_slice() {
                         if let Ok(d)=InvMoveDesc::from_reference(r) {
-                            return vec![json!({"event":"inventory_acquired","status":d.status(),
+                            // A type-20 move into the money bag does not occupy a backpack slot.
+                            let money_bag = matches!(&r.entries[0], PackedEntry::Heap{object,..}
+                                if d.move_type()==20 && object.slots[14]==1 && object.slots[43]==1);
+                            let mut result=json!({"event":if money_bag {"inventory_transmute_move"} else {"inventory_acquired"},"status":d.status(),
                                 "id":(if d.split_item()!=0 {d.split_item()} else {d.item()}).to_string(),
                                 "source_item":d.item().to_string(),"owner":d.target().to_string(),"from":d.from().to_string(),
-                                "slot":d.actual_target_slot()})];
+                                "slot":d.actual_target_slot()});
+                            if matches!(d.move_type(),20 | 34) && !money_bag && d.status()==0 {
+                                if let PackedEntry::Heap{object,..}=&r.entries[0] {
+                                    if object.slots[23]==0 {result["source_retained"]=json!(true);}
+                                    if d.split_item()==0 && object.slots[50]==u32::MAX {result["merged"]=json!(true);}
+                                }
+                            }
+                            return vec![result];
                         }
                     }
                 }
@@ -417,6 +428,12 @@ fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
                     json!({"event":"examination_error","message":"Unsupported examination profile from server"}))];
             }
             match ScriptMessage::decode(function, &arguments) {
+                Some(Ok(ScriptMessage::UpdateSelectionInfo { info, id })) => {
+                    if info.kind != SelectionInfo::CREATURE || id == 0 { return vec![]; }
+                    json!({"event":"selection_vitals","id":id.to_string(),"health":info.cur_health,
+                        "max_health":info.max_health,"vigor":info.cur_vigor,"max_vigor":info.max_vigor,
+                        "pk_damage":info.pk_damage,"pk_vigor_loss":info.pk_vigor_loss})
+                }
                 Some(Ok(ScriptMessage::OpenContainerDone { error, packs, items, container })) => {
                     json!({"event":"container_state","id":container.to_string(),"open":true,"status":error,
                         // Pack IDs have their own list. Prepending them changes
@@ -444,26 +461,26 @@ fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
                     // Legions WM_Inventory::51 -> CPlayer::c8 ->
                     // CInventorySystem::0c is a successful completion. It reads
                     // InvEquipDesc::2f (actual location, slot 15), never slot 0.
-                    // AC2E additionally uses slot 0 for its own rejection replies.
+                    // A captured equipment swap carries the previous slot mask (64) there.
                     let actual = d.to_reference().entries.first().and_then(|e|match e {
                         PackedEntry::Heap {object,..} => object.slots.get(15).copied(), _ => None,
                     }).unwrap_or(d.location());
-                    json!({"event":"inventory_result","status":if native_inventory {0} else {d.status()},"id":d.item().to_string(),"equipped":actual})
+                    json!({"event":"inventory_result","status":0,"id":d.item().to_string(),"equipped":actual})
                 }
                 Some(Ok(ScriptMessage::UnequipItemDone(d))) => {
-                    json!({"event":"inventory_result","status":if native_inventory {0} else {d.status()},"id":d.item().to_string(),"equipped":0,"slot":d.slot()})
+                    json!({"event":"inventory_result","status":0,"id":d.item().to_string(),"equipped":0,"slot":d.slot()})
                 }
                 Some(Ok(ScriptMessage::LootAllDone(d))) => {
                     json!({"event":"inventory_result","status":d.status(),"id":d.container().to_string()})
                 }
-                Some(Ok(ScriptMessage::UsageError { error, .. })) => {
-                    usage_error(error)
+                Some(Ok(ScriptMessage::UsageError { error, item, target })) => {
+                    usage_error(error,item,target)
                 }
                 Some(Ok(ScriptMessage::UsageDone(d))) => {
                     // CUsageSystem::0A shows the outcome unless UsageDesc::1B
                     // marks it silent. A failed use still reports its error.
                     if d.error!=0 {
-                        usage_error(d.error)
+                        usage_error(d.error,d.item,d.target)
                     } else if d.flags & USAGE_FLAG_SILENT == 0 &&
                         !(d.message.table_id==0x25000014 && d.message.string_id==0x4e1aec40 && d.message.literal.is_none()) {
                         // Suppress only the native generic success acknowledgement.
@@ -477,9 +494,9 @@ fn convert_profile(event: ServerEvent, native_inventory: bool) -> Vec<Value> {
                     json!({"event":"chat","kind":0x10,"format":"speech","text":string(&text),"speaker":string(&speaker_name),"speaker_id":speaker.to_string()})
                 }
                 Some(Ok(ScriptMessage::HearTell {
-                    text, teller_name, kind, ..
+                    text, teller_name, kind, teller
                 })) => {
-                    json!({"event":"chat","kind":if (0x40000001..=0x40000003).contains(&kind){0x20020}else{0x20},"format":"tell","text":string(&text),"speaker":string(&teller_name)})
+                    json!({"event":"chat","kind":if (0x40000001..=0x40000003).contains(&kind){0x20020}else{0x20},"format":"tell","text":string(&text),"speaker":string(&teller_name),"speaker_id":teller.to_string()})
                 }
                 Some(Ok(ScriptMessage::DisplayStringInfo { text, kind, .. })) => {
                     json!({"event":"chat","kind":kind,"text":string(&text)})
@@ -556,20 +573,36 @@ mod tests {
     fn native_equipment_completion_is_not_a_slot_number_error() {
         use super::*;
         let mut d=InvEquipDesc::equip(42,1,64,1,3);
-        d.set_status(64); // Native descriptor metadata, not AC2E's error extension.
+        d.set_status(64); // Recorded slot mask during an equipment swap.
         let mut reference=d.to_reference();
         if let PackedEntry::Heap{object,..}=&mut reference.entries[0] {object.slots[15]=128;}
         let d=InvEquipDesc::from_reference(&reference).unwrap();
         for message in [ScriptMessage::EquipItemDone(d.clone()),ScriptMessage::UnequipItemDone(d)] {
             let event=||ServerEvent::Interp{function:message.function(),arguments:pack_values(&message.arguments()),object:None};
-            let native=convert_profile(event(),true);
+            let native=convert(event());
             assert_eq!(native[0]["status"],0);
-            assert_eq!(convert(event())[0]["status"],64,"AC2E rejection extension remains intact");
             if matches!(message,ScriptMessage::EquipItemDone(_)) {assert_eq!(native[0]["equipped"],128);}
             else {assert_eq!(native[0]["equipped"],0);assert_eq!(native[0]["slot"],3);}
         }
     }
     use super::*;
+
+    #[test]
+    fn selected_creature_health_tracks_hits_and_healing() {
+        let id = 0x8000_0000_0000_1234;
+        for (kind, health) in [(SelectionInfo::CREATURE, 27), (SelectionInfo::CREATURE, 0),
+                             (SelectionInfo::CREATURE, 8), (0, 0)] {
+            let info = SelectionInfo { kind, cur_health:health, max_health:40,
+                cur_vigor:9, max_vigor:12, pk_damage:3, pk_vigor_loss:2 };
+            let message = ScriptMessage::UpdateSelectionInfo { info, id };
+            let events = convert(ServerEvent::Interp { function:message.function(),
+                arguments:pack_values(&message.arguments()), object:None });
+            if kind == SelectionInfo::CREATURE {
+                assert_eq!(events, vec![json!({"event":"selection_vitals","id":id.to_string(),
+                    "health":health,"max_health":40,"vigor":9,"max_vigor":12,"pk_damage":3,"pk_vigor_loss":2})]);
+            } else { assert!(events.is_empty()); }
+        }
+    }
 
     #[test]
     fn server_open_examination_preserves_unsigned_id_and_rejects_malformed_notices() {
@@ -617,12 +650,14 @@ mod tests {
 
     #[test]
     fn interrupted_use_preserves_native_error_and_localization_for_both_replies() {
-        for error in [54,91,17] {
-            let mut desc=UsageDesc::new(1,2,0);desc.error=error;
-            for message in [ScriptMessage::UsageDone(desc),ScriptMessage::UsageError{error,target:0,item:2}] {
+        for error in [54,91,57,17] {
+            let mut desc=UsageDesc::new(1,2,3);desc.error=error;
+            for message in [ScriptMessage::UsageDone(desc),ScriptMessage::UsageError{error,target:3,item:2}] {
                 let out=convert(ServerEvent::Interp{function:message.function(),arguments:pack_values(&message.arguments()),object:None});
                 assert_eq!(out[0]["event"],"error");assert_eq!(out[0]["code"],error);
+                assert_eq!(out[0]["item"],"2");assert_eq!(out[0]["target"],"3");
                 if error==17 {assert!(out[0].get("text").is_none());}
+                else if error==57 {assert_eq!(out[0]["text"]["key"],0xc88e374bu32);}
                 else {
                     assert_eq!(out[0]["text"]["table"],0x25000014u32);
                     assert_eq!(out[0]["text"]["key"],0xca37af06u32);
@@ -703,23 +738,21 @@ mod tests {
     }
     #[test]
     fn private_fx_targets_current_player_at_native_unit_strength() {
-        for native in [false,true] {
-            let events=convert_profile(ServerEvent::PrivateFx(vec![0x41000002,0x40000015]),native);
-            assert_eq!(events,vec![
-                json!({"event":"fx","id":null,"fx":0x41000002,"strength":1.0}),
-                json!({"event":"fx","id":null,"fx":0x40000015,"strength":1.0})]);
-            assert!(convert_profile(ServerEvent::PrivateFx(vec![]),native).is_empty());
-        }
+        let events=convert(ServerEvent::PrivateFx(vec![0x41000002,0x40000015]));
+        assert_eq!(events,vec![
+            json!({"event":"fx","id":null,"fx":0x41000002,"strength":1.0}),
+            json!({"event":"fx","id":null,"fx":0x40000015,"strength":1.0})]);
+        assert!(convert(ServerEvent::PrivateFx(vec![])).is_empty());
     }
     #[test]
     fn release_preserves_original_behavior_and_orders_optional_replacement() {
-        for native in [false,true] {for replacement in [0,0x41000021] {
-            let events=convert_profile(object(ObjectAction::ReleaseBehavior {
-                behavior:0x41000020,params:Box::new(BehaviorParams {behavior:replacement,..Default::default()})}),native);
+        for replacement in [0,0x41000021] {
+            let events=convert(object(ObjectAction::ReleaseBehavior {
+                behavior:0x41000020,params:Box::new(BehaviorParams {behavior:replacement,..Default::default()})}));
             assert_eq!(events[0],json!({"event":"release_behavior","id":"9313444029402382339","instance":7,"behavior":0x41000020}));
             assert_eq!(events.len(),if replacement==0 {1}else{2});
             if replacement!=0 {assert_eq!(events[1]["event"],"behavior");assert_eq!(events[1]["behavior"],replacement);}
-        }}
+        }
         let events=convert(object(ObjectAction::StopLayer(3)));
         assert_eq!(events[0]["event"],"stop_layer");
         assert_eq!(events[0]["layer"],3);assert_eq!(events[0]["instance"],7);
@@ -742,9 +775,7 @@ mod tests {
             QualityValue::StringInfo(v)=>p.string_infos.push((*k,*v.clone())),QualityValue::LongInt(v)=>p.long_ints.push((*k,*v)),
         }}
         let expected:Vec<_>=values.into_iter().flat_map(|(quality,value)|convert(ServerEvent::Quality(QualityUpdate{object:None,quality,value}))).collect();
-        for native in [false,true] {
-            assert_eq!(convert_profile(ServerEvent::PlayerDescription(Box::new(p.clone())),native),expected);
-        }
+        assert_eq!(convert(ServerEvent::PlayerDescription(Box::new(p.clone()))),expected);
         assert_eq!(expected[6]["value"],u64::MAX.to_string());
         assert_eq!(expected[9]["value"],i64::MAX.to_string());
         for value in [QualityValue::Float(f32::NAN),QualityValue::Timestamp(f64::INFINITY)] {

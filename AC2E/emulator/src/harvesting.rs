@@ -452,15 +452,15 @@ pub fn gather(
         book.get(SURVEY).level * 40 / 150
     };
     let tool_bonus = level * 50 / 150;
-    let amount = ((base + survey_bonus + tool_bonus) as f32
-        * (1. + variance * ((random % 2001) as f32 / 1000. - 1.)))
-        .round()
-        .clamp(1., 65535.) as u16;
     let d = professions::catalog()
         .items
         .iter()
         .find(|d| d.id == material)
         .ok_or_else(|| bad("Gathered material unavailable"))?;
+    let amount = ((base + survey_bonus + tool_bonus) as f32
+        * (1. + variance * ((random % 2001) as f32 / 1000. - 1.)))
+        .round()
+        .clamp(1., d.stack.max(1) as f32) as u32;
     // Merge with a compatible stack before asking for another bag slot. Reissue
     // its identity atomically, like crafting remainders, to invalidate stale use.
     let stack = next
@@ -470,9 +470,9 @@ pub fn gather(
                 && i.visual == d.visual
                 && i.roll.is_none()
                 && i.equipment_mask == 0
-                && i.stack_limit == u16::MAX
+                && i.stack_limit == d.stack
                 && matches!(i.location, Location::Bag(_))
-                && i.quantity.checked_add(amount).is_some()
+                && i.quantity <= d.stack.saturating_sub(amount)
         })
         .cloned();
     let quantity = if let Some(stack) = stack {
@@ -491,7 +491,7 @@ pub fn gather(
         definition: d.id,
         visual: d.visual,
         quantity,
-        stack_limit: u16::MAX,
+        stack_limit: d.stack,
         equipment_mask: 0,
         location: Location::Bag(
             next.free_slot()
@@ -695,7 +695,7 @@ mod tests {
                     definition,
                     visual: d.visual,
                     quantity: 1,
-                    stack_limit: if slot == 0 { 1 } else { u16::MAX },
+                    stack_limit: if slot == 0 { 1 } else { 1_000_000 },
                     equipment_mask: 0,
                     location: Location::Bag(slot),
                     roll: None,

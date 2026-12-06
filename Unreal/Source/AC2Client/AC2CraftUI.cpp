@@ -313,7 +313,8 @@ bool SAC2GameUI::SmokeCraftInput(int32 Step,FString& Error)
     if(Step==1){
         ShowSkills=false;ShowStats=false;Rebuild();
         if(!Click(TEXT("ShortcutSlot9")) || Net.OpenCraftRecipe!=0x6f001f17u)
-            return Fail(TEXT("Recipe shortcut did not open ingredient window with book closed"));Rebuild();
+            return Fail(TEXT("Recipe shortcut did not open ingredient window with book closed"));
+        Rebuild();
         const auto* Root=Native.Find(IngredientWindow);const auto* Close=Native.Find(IngredientClose);
         if(!Root || !Close || !Native.Find(TEXT("IngredientLabel")))return Fail(TEXT("Native ingredient frame/rows missing"));
         if(Close->Rect.Min.X<Root->Rect.Min.X || Close->Rect.Max.X>Root->Rect.Max.X || Close->Rect.Max.Y>Root->Rect.Max.Y)

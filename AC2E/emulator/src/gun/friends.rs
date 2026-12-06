@@ -358,7 +358,7 @@ fn encoded_roster_fits(friends: &[Friend]) -> bool {
             .iter()
             .map(|f| 100 + 6 * (f.name.len() + f.location.len()))
             .sum::<usize>();
-    if upper_bound <= ac2_gun_friends::MAX_WORLD_PAYLOAD {
+    if upper_bound <= ac2_gun_friends::MAX_MESSAGE {
         return true;
     }
     let event = Event::List {

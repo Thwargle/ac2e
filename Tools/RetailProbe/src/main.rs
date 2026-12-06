@@ -190,11 +190,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use ac2_script::vm::{Context,FunctionId,InitState,InterpStatus,tag};
         let instance=vm.allocate_package(0x1f8,InitState::UseWState,false).ok_or("InvMoveDesc")?;
         let mode=std::env::args().nth(3).unwrap_or_default();
-        let world=mode=="drop" || mode=="give";
+        let world=matches!(mode.as_str(),"drop" | "give" | "deposit");
         let item=0x8000000000000123u64;
         let from=if world {0x2000000000000456u64}else{0x8000000000000789u64};
-        let target=match mode.as_str(){"drop"=>0,"give"=>0x8000000000000789u64,_=>0x2000000000000456u64};
-        let from_slot=if world{7}else{0};let target_slot=if world{0}else{u32::MAX};let quantity=if world{3}else{1};
+        let target=match mode.as_str(){"drop"=>0,"give" | "deposit"=>0x8000000000000789u64,_=>0x2000000000000456u64};
+        let from_slot=if world || mode=="withdraw"{7}else{0};
+        let target_slot=if mode=="deposit" || mode=="withdraw"{4}else if world{0}else{u32::MAX};
+        let quantity=if mode=="deposit" || mode=="withdraw"{70_001}else if world{3}else{1};
         let mut ctx=Context::new(0,None);
         ctx.push(0,tag::INT).map_err(|_|"move type")?;
         ctx.push(quantity,4).map_err(|_|"quantity")?;
@@ -207,11 +209,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let status=vm.call_ifun(&mut ctx,0x1f8,FunctionId(0x01f8003f));
         if status!=InterpStatus::Terminated || vm.last_fault.is_some(){return Err(format!("InvMoveDesc: {status:?} {:?}",vm.last_fault).into());}
         // CInventorySystem determines the direction after construction:
-        // creature -> ground = 33, creature -> creature = 36. Its setter
+        // creature -> ground = 33, container = 34, creature = 36. Its setter
         // receives a signed enum, unlike the UI's unsigned slots/counts.
-        if world {
+        if world || mode=="withdraw" {
             let mut ctx=Context::new(0,None);
-            ctx.push(if mode=="drop"{33}else{36},tag::INT).map_err(|_|"move type")?;
+            ctx.push(match mode.as_str() {"drop"=>33,"deposit"=>34,"withdraw"=>20,_=>36},tag::INT).map_err(|_|"move type")?;
             ctx.push(instance,tag::REF).map_err(|_|"instance")?;
             let status=vm.call_ifun(&mut ctx,0x1f8,FunctionId(0x01f8001f));
             if status!=InterpStatus::Terminated || vm.last_fault.is_some(){return Err(format!("SetMoveType: {status:?} {:?}",vm.last_fault).into());}

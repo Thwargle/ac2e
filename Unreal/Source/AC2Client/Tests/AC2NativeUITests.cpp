@@ -88,6 +88,13 @@ bool FAC2NativeWindowsTest::RunTest(const FString &)
                   FIntPoint(316, 414));
         TestEqual(TEXT("equipment template resolution"), UI.Bounds(TEXT("Head_Slot")).Size(),
                   FIntPoint(36, 36));
+        UI.RootOffsets.Remove(T(TEXT("ChatWindow1")));
+        UI.Begin(Size);
+        UI.Root(0x22000001,TEXT("ToolbarField"));
+        UI.Root(0x22000001,TEXT("ChatWindow1"));
+        TestFalse(TEXT("first-launch chat leaves the combat controls visible"),
+                  UI.Bounds(TEXT("ToolbarField")).Intersect(UI.Bounds(TEXT("ChatWindow1"))));
+        UI.Begin(Size);
         UI.RootOffsets.Add(T(TEXT("ChatWindow1")),FIntPoint(0,Size.Y));
         UI.Root(0x22000001, TEXT("ChatWindow1"));
         TestEqual(TEXT("chat retains authored size"), UI.Bounds(TEXT("ChatWindow1")).Size(),

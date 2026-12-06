@@ -4,11 +4,13 @@
 #include "AC2WorldGrid.h"
 #include "AC2Explorer.h"
 #include "AC2WorldStream.h"
+#include "ProceduralMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "GameFramework/WorldSettings.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -39,11 +41,43 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
     Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,0x47001aed);
     const auto* IcefireGlyph=Mode->CharacterCatalog.Items.Find(0x47001aed);
     const bool Icefire=IcefireGlyph && IcefireGlyph->UseTargets==1;
+    Net.PublicIcefire=true;
+    TestEqual(TEXT("Detect known stock templates only on the Icefire profile"),Net.HasIncompatibleIcefireData(),!Icefire);
+    Net.PublicIcefire=false;
+    TestFalse(TEXT("Other servers can use their own templates"),Net.HasIncompatibleIcefireData());
+
+    const FString StoneId=TEXT("9223372036855619198");
+    auto Stone=Event(TEXT("object"),StoneId);
+    Stone->SetNumberField(TEXT("entity"),Icefire?0x47002e0cu:0x47001573u);
+    auto StoneVisual=MakeShared<FJsonObject>();StoneVisual->SetNumberField(TEXT("did"),0x1f0002f4);
+    Stone->SetObjectField(TEXT("visual"),StoneVisual);
+    auto StonePose=MakeShared<FJsonObject>();StonePose->SetNumberField(TEXT("cell"),0x029a0100);
+    StonePose->SetArrayField(TEXT("position"),{MakeShared<FJsonValueNumber>(0),MakeShared<FJsonValueNumber>(0),MakeShared<FJsonValueNumber>(0)});
+    Stone->SetObjectField(TEXT("placement"),StonePose);Net.Handle(Stone);
+    const auto& PlacedStone=*Net.Objects[StoneId];
+    if(TestTrue(TEXT("Native teaching stone cooks on an Icefire world instance"),PlacedStone.Solid && PlacedStone.Actor.IsValid())){
+        const auto Bounds=PlacedStone.Actor->GetComponentsBoundingBox(true);
+        const FVector Center=Bounds.GetCenter(),Side(Bounds.GetExtent().X+160,0,0);
+        FHitResult Hit;
+        TestTrue(TEXT("Player capsule hits the placed stone"),World->SweepSingleByChannel(Hit,Center-Side,Center+Side,
+            FQuat::Identity,ECC_Pawn,FCollisionShape::MakeCapsule(34,88)) && Hit.GetActor()==PlacedStone.Actor.Get());
+    }
+    Net.ExaminationId=StoneId;
+    auto Examine=Event(TEXT("examination"),StoneId);
+    auto Line=MakeShared<FJsonObject>();Line->SetNumberField(TEXT("kind"),0x40000006);
+    Examine->SetArrayField(TEXT("nodes"),{MakeShared<FJsonValueObject>(Line)});Net.Handle(Examine);
+    TestTrue(TEXT("An empty stone examination recovers its actual DAT lesson"),Net.ExaminationRows.ContainsByPredicate([](const auto& Row){return Row.Text.Contains(TEXT("Training Stone"));}));
+    auto Info=MakeShared<FJsonObject>();Info->SetStringField(TEXT("resolved"),TEXT(""));Info->SetStringField(TEXT("literal"),TEXT("Stone instructions"));
+    Line->SetNumberField(TEXT("kind"),0x40000004);Line->SetObjectField(TEXT("text"),Info);Net.Handle(Examine);
+    TestTrue(TEXT("Server stone instructions survive an empty localization and appear once"),
+        Net.ExaminationRows.Num()==1 && Net.ExaminationRows[0].Text==TEXT("Stone instructions"));
+    Net.ExaminationId.Reset();
     const uint32 Tool=Icefire?0x47001af1u:0x47001587u;
     Create->SetNumberField(TEXT("entity"),Tool);Create->SetNumberField(TEXT("quantity"),3);Net.Handle(Create);
     const auto* ToolDefinition=Mode->CharacterCatalog.Items.Find(Tool);
     TestTrue(TEXT("The hand-in uses the active DAT's Imbued Digging Tool"),ToolDefinition && ToolDefinition->Name==TEXT("Imbued Digging Tool"));
     const uint32 Scout=Icefire?0x47002e03u:0x47001580u;
+    Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Scout);
     TestEqual(TEXT("Shelter Scout is an NPC in the active DAT"),Net.SelectionLook(Scout).Category,uint32(AC2Radar::NPCs));
     auto NPC=MakeUnique<FAC2Network::FObject>();NPC->Entity=Scout;NPC->Health=0;
     NPC->Actor=World->SpawnActor<AActor>();NPC->Placed=true;NPC->Cell=Net.Cell;Net.Objects.Add(Recipient,MoveTemp(NPC));
@@ -55,13 +89,51 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         const auto G=FGeometry::MakeRoot(FVector2D(1600,900),FSlateLayoutTransform());
         UI->Tick(G,FPlatformTime::Seconds(),.016f);
         auto Read=[&](){return FPlatformProcess::ReadPipe(Commands);};Read();
+        const FString Corpse=TEXT("9223372036854775960"),FirstLoot=TEXT("9223372036854775961"),SecondLoot=TEXT("9223372036854775962");
+        Net.LootContainer=Corpse;Net.LootItems={FirstLoot,SecondLoot};UI->Rebuild();
+        const auto* SecondSlot=UI->Buttons.Find(TEXT("LootItem1"));
+        if(TestNotNull(TEXT("Second corpse slot is drawn"),SecondSlot)){
+            const FVector2D P=G.LocalToAbsolute(FVector2D((SecondSlot->Left+SecondSlot->Right)/2,(SecondSlot->Top+SecondSlot->Bottom)/2)*UI->Scale);
+            auto Click=[&](){UI->OnMouseButtonDoubleClick(G,FPointerEvent(0,P,P,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));};
+            // The first item leaves the corpse between drawing the slots and receiving input.
+            Net.LootItems.RemoveAt(0);Click();
+            TSharedPtr<FJsonObject> Request;
+            if(TestTrue(TEXT("Displayed item transmits one request after a slot shift"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Request))){
+                TestEqual(TEXT("Take the displayed item"),Request->GetStringField(TEXT("id")),SecondLoot);
+                TestEqual(TEXT("Use its current ordinal"),Request->GetIntegerField(TEXT("from")),0);
+                TestEqual(TEXT("Use its open container"),Request->GetStringField(TEXT("container")),Corpse);
+            }
+            Click();TestTrue(TEXT("Repeated input while pickup is pending is silent"),Read().IsEmpty());
+            auto Rejected=Event(TEXT("inventory_acquired"),SecondLoot);Rejected->SetNumberField(TEXT("status"),1047);
+            Net.Handle(Rejected);
+            TestTrue(TEXT("1047 identifies a source-container mismatch"),Mode->Notice.Contains(TEXT("source container")));
+            Click();TestTrue(TEXT("Rejected pickup can be retried"),!Read().IsEmpty());
+            auto Unreachable=Event(TEXT("error"),TEXT(""));Unreachable->SetNumberField(TEXT("code"),57);
+            Unreachable->SetStringField(TEXT("item"),FirstLoot);Net.Handle(Unreachable);
+            Click();TestTrue(TEXT("An unrelated use error leaves the pending pickup alone"),Read().IsEmpty());
+            Unreachable->SetStringField(TEXT("item"),SecondLoot);Net.Handle(Unreachable);
+            Click();TestTrue(TEXT("A failed item use releases only that pending pickup"),!Read().IsEmpty());
+        }
+        TestTrue(TEXT("Loot window handles its close button"),UI->JournalAction(TEXT("LootClose")));
+        TSharedPtr<FJsonObject> Close;
+        if(TestTrue(TEXT("Closing sends a single inventory request"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Close))){
+            TestEqual(TEXT("Loot window requests a close"),Close->GetStringField(TEXT("command")),FString(TEXT("close_container")));
+            TestEqual(TEXT("Close uses the open corpse IID"),Close->GetStringField(TEXT("id")),Corpse);
+        }
+        Net.CloseLoot();
+        TestTrue(TEXT("Closing the dismissed window is silent"),Read().IsEmpty());
+        UI->Rebuild();
         auto Check=[&](const TCHAR* Action){TSharedPtr<FJsonObject> J;
             if(TestTrue(TEXT("One complete inventory request"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),J))){
                 TestEqual(TEXT("Correct action"),J->GetStringField(TEXT("command")),FString(Action));
                 TestEqual(TEXT("Preserve full item identity"),J->GetStringField(TEXT("id")),Item);
-                TestEqual(TEXT("Whole stack quantity"),J->GetIntegerField(TEXT("quantity")),3);
+                const int32 ExpectedQuantity=Icefire && FString(Action)==TEXT("give_item")?1:3;
+                TestEqual(TEXT("Give one quest tool or transfer the ordinary stack"),J->GetIntegerField(TEXT("quantity")),ExpectedQuantity);
                 TestEqual(TEXT("Current bag ordinal"),J->GetIntegerField(TEXT("from")),0);
-                if(FString(Action)==TEXT("give_item"))TestEqual(TEXT("Actual hovered recipient"),J->GetStringField(TEXT("target")),Recipient);
+                if(FString(Action)==TEXT("give_item")){
+                    TestEqual(TEXT("Actual hovered recipient"),J->GetStringField(TEXT("target")),Recipient);
+                    if(Icefire)TestEqual(TEXT("Scout gift carries her DAT entity type"),J->GetIntegerField(TEXT("recipient_type")),0x2004f);
+                }
             }};
         const auto* Cell=UI->Buttons.Find(TEXT("Cell0"));
         if(TestNotNull(TEXT("Inventory drag target exists"),Cell)){
@@ -71,12 +143,117 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
                 UI->OnMouseButtonDown(G,FPointerEvent(0,A,A,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
                 UI->OnMouseMove(G,FPointerEvent(0,B,A,{EKeys::LeftMouseButton},EKeys::Invalid,0,FModifierKeysState()));
                 UI->OnMouseButtonUp(G,FPointerEvent(0,B,B,{},EKeys::LeftMouseButton,0,FModifierKeysState()));};
+            const FString Chest=TEXT("9313444020089714433");
+            auto ChestObject=MakeUnique<FAC2Network::FObject>();ChestObject->EntityType=0x20103;
+            Net.Objects.Add(Chest,MoveTemp(ChestObject));Net.LootContainer=Chest;
+            Net.LootItems.Reset();UI->Rebuild();
+            const auto* Container=UI->Native.Find(TEXT("ExternalContainer"));
+            const auto* List=Container?UI->Native.Descendant(*Container,TEXT("ContainerListBox")):nullptr;
+            if(TestNotNull(TEXT("External chest item grid is available"),List)){
+                const FVector2D Into(List->Clip.Min.X+12,List->Clip.Min.Y+12);
+                Mode->Characters.Active()->Items[0].Quantity=100000;
+                Drag(Into);
+                TestTrue(TEXT("Chest stack drag waits for a quantity"),Read().IsEmpty() && UI->DepositSource==Item);
+                UI->FinishChestDeposit(false);
+                TestTrue(TEXT("Cancel sends nothing"),Read().IsEmpty());
+                Drag(Into);
+                UI->DepositAmount=70001;
+                UI->FinishChestDeposit(true);
+                TSharedPtr<FJsonObject> Deposit;
+                if(TestTrue(TEXT("Dropping a stack into the empty chest emits one request"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Deposit))){
+                    TestEqual(TEXT("Deposit command"),Deposit->GetStringField(TEXT("command")),FString(TEXT("deposit_item")));
+                    TestEqual(TEXT("Selected 32-bit quantity"),Deposit->GetIntegerField(TEXT("quantity")),70001);
+                    TestEqual(TEXT("Chest identity"),Deposit->GetStringField(TEXT("target")),Chest);
+                    TestEqual(TEXT("Chest DAT type"),Deposit->GetIntegerField(TEXT("recipient_type")),0x20103);
+                    TestEqual(TEXT("First chest slot"),Deposit->GetIntegerField(TEXT("to")),0);
+                }
+                TestTrue(TEXT("Dragging waits for the server transfer"),Net.OwnsInventoryItem(Item));
+                const FString Child=TEXT("9223372036854776117");
+                auto Split=Event(TEXT("inventory_acquired"),Child);
+                Split->SetStringField(TEXT("source_item"),Item);
+                Split->SetStringField(TEXT("from"),Net.PlayerId);
+                Split->SetStringField(TEXT("owner"),Chest);
+                Split->SetNumberField(TEXT("slot"),0);
+                Split->SetNumberField(TEXT("status"),0);
+                Split->SetBoolField(TEXT("source_retained"),true);
+                Net.Handle(Split);
+                TestTrue(TEXT("Split receipt keeps the source and inserts the child"),Net.OwnsInventoryItem(Item)
+                    && Net.LootItems.Num()==1 && Net.LootItems[0]==Child);
+                Split->SetStringField(TEXT("id"),Item);Split->SetBoolField(TEXT("merged"),true);Net.Handle(Split);
+                auto Quantity=Event(TEXT("quality"),Item);
+                Quantity->SetNumberField(TEXT("table"),4);Quantity->SetNumberField(TEXT("key"),0x106);
+                Quantity->SetNumberField(TEXT("value"),17654);Net.Handle(Quantity);
+                TestTrue(TEXT("Partial merge updates the existing stack and keeps one chest item"),Net.OwnsInventoryItem(Item)
+                    && Mode->Characters.Active()->Items[0].Quantity==17654 && Net.LootItems.Num()==1 && Net.LootItems[0]==Child);
+                auto Stored=MakeUnique<FAC2Network::FObject>();Stored->Quantity=82346;Net.Objects.Add(Child,MoveTemp(Stored));
+                UI->Rebuild();
+                const auto* ChestCell=UI->Buttons.Find(TEXT("LootItem0"));
+                if(TestNotNull(TEXT("Stored stack has a drag source"),ChestCell)){
+                    auto From=G.LocalToAbsolute(FVector2D(ChestCell->Left+8,ChestCell->Top+8)*UI->Scale);
+                    auto To=G.LocalToAbsolute(Start*UI->Scale);
+                    UI->OnMouseButtonDown(G,FPointerEvent(0,From,From,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
+                    UI->OnMouseMove(G,FPointerEvent(0,To,From,{EKeys::LeftMouseButton},EKeys::Invalid,0,FModifierKeysState()));
+                    UI->OnMouseButtonUp(G,FPointerEvent(0,To,To,{},EKeys::LeftMouseButton,0,FModifierKeysState()));
+                    TestTrue(TEXT("Chest drag waits for a withdrawal quantity"),UI->WithdrawingStack && UI->DepositSource==Child && Read().IsEmpty());
+                    UI->DepositAmount=70001;UI->FinishChestDeposit(true);
+                    TSharedPtr<FJsonObject> Take;
+                    if(TestTrue(TEXT("One confirmed chest withdrawal"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Take))){
+                        TestEqual(TEXT("Drag uses MoveItem"),Take->GetStringField(TEXT("command")),FString(TEXT("withdraw_item")));
+                        TestEqual(TEXT("Takes from the original chest item"),Take->GetStringField(TEXT("id")),Child);
+                        TestEqual(TEXT("Preserves 32-bit amount"),Take->GetIntegerField(TEXT("quantity")),70001);
+                        TestEqual(TEXT("Targets the backpack stack"),Take->GetIntegerField(TEXT("to")),0);
+                    }
+                }
+                Split->SetStringField(TEXT("source_item"),Child);Split->SetStringField(TEXT("id"),Child);
+                Split->SetStringField(TEXT("from"),Chest);Split->SetStringField(TEXT("owner"),Net.PlayerId);
+                Net.Handle(Split);
+                TestTrue(TEXT("Partial withdrawal merge leaves the source in the chest only"),
+                    Net.LootItems.Contains(Child) && !Net.OwnsInventoryItem(Child) && Net.OwnsInventoryItem(Item));
+                Split->SetBoolField(TEXT("source_retained"),false);Net.Handle(Split);
+                TestTrue(TEXT("Whole withdrawal merge retires the chest source"),Net.LootItems.IsEmpty() && !Net.OwnsInventoryItem(Child));
+                Net.Objects.Remove(Child);
+                Mode->Characters.Active()->Items[0].Quantity=3;
+            }
+            Net.LootContainer.Reset();Net.Objects.Remove(Chest);UI->Rebuild();
             Net.TargetId=Recipient;
             UI->DrawWorldLabel(TEXT("Shelter Scout"),FVector2D(800,145),true);
             UI->WorldNameRects.Add(TEXT("overlapping-name"),FSlateRect(780,130,820,170));
             TestEqual(TEXT("The visible selected label wins an overlap"),UI->WorldNameAt(End),Recipient);
             UI->HoverObject=TEXT("stale-hover");Drag(End);Check(TEXT("give_item"));
             TestTrue(TEXT("Sending a gift does not remove inventory"),Net.OwnsInventoryItem(Item));
+            if(Icefire){
+                Net.Objects[Recipient]->Entity=0x47002e05;Drag(End);
+                TestTrue(TEXT("A Sentry hand-in keeps the tool and sends nothing"),Read().IsEmpty() && Net.OwnsInventoryItem(Item) && Mode->Notice.Contains(TEXT("Shelter Scout")));
+                Net.Objects[Recipient]->Entity=Scout;
+                auto Journal=Event(TEXT("quests"),Net.PlayerId);Journal->SetBoolField(TEXT("replace"),true);
+                Journal->SetArrayField(TEXT("items"),{});Net.Handle(Journal);Drag(End);
+                TestTrue(TEXT("Known missing quest points to the Guard"),Read().IsEmpty() && Mode->Notice.Contains(TEXT("Shelter Guard")));
+                auto Quest=MakeShared<FJsonObject>();Quest->SetNumberField(TEXT("id"),0x40000088);
+                Quest->SetNumberField(TEXT("status"),0x10000000);Quest->SetNumberField(TEXT("phase"),2);
+                Journal->SetArrayField(TEXT("items"),{MakeShared<FJsonValueObject>(Quest)});Net.Handle(Journal);Drag(End);
+                TestTrue(TEXT("Early Scout hand-in points to the four stones"),Read().IsEmpty() && Mode->Notice.Contains(TEXT("four training stones")));
+                Net.Objects[Recipient]->Entity=0x47002e05;Drag(End);
+                TestTrue(TEXT("Early Sentry hand-in points to the current journal step and keeps the tool"),
+                    Read().IsEmpty() && Mode->Notice.Contains(TEXT("four training stones")) && Net.OwnsInventoryItem(Item));
+                Quest->SetNumberField(TEXT("phase"),3);Net.Handle(Journal);Drag(End);
+                TestTrue(TEXT("Sentry directs the player to the Scout once the Digger objective is active"),
+                    Read().IsEmpty() && Mode->Notice.Contains(TEXT("Shelter Scout")));
+                Net.Objects[Recipient]->Entity=Scout;
+                Drag(End);Check(TEXT("give_item"));
+                Quest->SetNumberField(TEXT("phase"),4);Net.Handle(Journal);Drag(End);Check(TEXT("give_item"));
+                Quest->SetNumberField(TEXT("id"),1234); // realm-local ID
+                auto PhaseText=MakeShared<FJsonObject>();
+                PhaseText->SetNumberField(TEXT("key"),0x2e591e52);
+                PhaseText->SetNumberField(TEXT("table"),0x250009e0);
+                Quest->SetObjectField(TEXT("journal"),PhaseText);Net.Handle(Journal);Drag(End);
+                TestTrue(TEXT("Shared phase key from another quest cannot authorize the gift"),Read().IsEmpty());
+                PhaseText->SetNumberField(TEXT("table"),0x250c17ee);Net.Handle(Journal);Drag(End);Check(TEXT("give_item"));
+                Journal->SetBoolField(TEXT("replace"),false);Quest->RemoveField(TEXT("journal"));
+                Net.Handle(Journal);Drag(End);Check(TEXT("give_item"));
+                Quest->SetNumberField(TEXT("status"),0x30000000);Net.Handle(Journal);Drag(End);
+                TestTrue(TEXT("Finished tutorial leaves the extra tool in the player's pack"),
+                    Read().IsEmpty() && Net.OwnsInventoryItem(Item));
+            }
             Net.Objects[Recipient]->Dead=true;Drag(End);
             TestTrue(TEXT("Dead recipient never falls back to a ground drop"),Read().IsEmpty());
             Net.Objects[Recipient]->Dead=false;Net.Objects[Recipient]->MaxHealth=100;Drag(End);
@@ -155,6 +332,26 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         auto GlyphCreate=Event(TEXT("object"),GlyphId);GlyphCreate->SetStringField(TEXT("container"),Net.PlayerId);
         GlyphCreate->SetNumberField(TEXT("entity"),Glyph);Net.Handle(GlyphCreate);
         auto* Pawn=World->SpawnActor<AAC2Explorer>();PC->Possess(Pawn);
+        // Captured item transfer drives the player toward the recipient, then sends
+        // a stop before granting the rewards. Movement alone cannot change the bag.
+        auto Destination=MakeUnique<FAC2Network::FObject>();
+        Destination->Placed=true;Destination->Goal=Pawn->GetActorLocation()+FVector(650,0,0);
+        Net.Objects.Add(Recipient,MoveTemp(Destination));
+        auto Approach=Event(TEXT("interaction_approach"),{});
+        Approach->SetStringField(TEXT("target"),Recipient);Approach->SetNumberField(TEXT("distance"),2);
+        Approach->SetNumberField(TEXT("speed"),1);Approach->SetBoolField(TEXT("turn"),true);
+        Net.NeedsPlacement=false;Pawn->SetHeld(false);
+        Net.Handle(Approach);Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Server approach adds forward character movement"),Pawn->ConsumeMovementInputVector().X>0);
+        Net.Objects[Recipient]->Goal=Pawn->GetActorLocation()+FVector(0,100,0);
+        Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Within use range the player turns without walking"),Pawn->ConsumeMovementInputVector().IsNearlyZero() && Pawn->GetActorRotation().Yaw>0);
+        Net.Handle(Event(TEXT("interaction_approach"),{}));
+        Net.Objects[Recipient]->Goal=Pawn->GetActorLocation()+FVector(650,0,0);
+        Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Server stop clears the approach"),Net.ApproachTarget.IsEmpty() && Pawn->ConsumeMovementInputVector().IsNearlyZero());
+        Net.Handle(Approach);Net.Objects.Remove(Recipient);Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Removed interaction target cancels movement"),Net.ApproachTarget.IsEmpty() && Pawn->ConsumeMovementInputVector().IsNearlyZero());
         Mode->Stream=MakeUnique<FAC2WorldStream>();Mode->Stream->Radius=0;
         TestTrue(TEXT("Open world visibility"),Mode->Stream->Open(World,Mode->DatDirectory,CatalogError));
         Net.Cell=0x77b80001;
@@ -162,10 +359,30 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         Pawn->SetActorLocation(Focus);
         const double Deadline=FPlatformTime::Seconds()+20;
         while(!Mode->CellVisible(Net.Cell) && FPlatformTime::Seconds()<Deadline){Mode->Stream->Tick(Focus);FPlatformProcess::Sleep(.001f);}
-        auto Portal=MakeUnique<FAC2Network::FObject>();Portal->Actor=World->SpawnActor<AActor>();
-        auto* Root=NewObject<USceneComponent>(Portal->Actor.Get());Portal->Actor->SetRootComponent(Root);Root->RegisterComponent();
-        Portal->Actor->SetActorLocation(Focus+FVector(100,0,0));Portal->Placed=true;Portal->Cell=Net.Cell;
+        auto Portal=MakeUnique<FAC2Network::FObject>();Portal->Goal=Focus+FVector(100,0,0);Portal->Placed=true;Portal->Cell=Net.Cell;
+        auto PortalVisual=MakeShared<FJsonObject>();PortalVisual->SetNumberField(TEXT("did"),0x1f00031e);
+        Net.ApplyVisual(*Portal,PortalVisual,false);
         Net.Objects.Add(PortalId,MoveTemp(Portal));
+        const auto& Gate=*Net.Objects[PortalId];
+        if(TestTrue(TEXT("Native portal with startup effects is present"),Gate.Actor.IsValid() && Gate.Model && Gate.Model->HasStartupEffects())){
+            TInlineComponentArray<UProceduralMeshComponent*> Hulls(Gate.Actor.Get());
+            for(auto* Hull:Hulls)Hull->SetVisibility(false);
+            bool Picked=false;
+            for(auto* Hull:Hulls){
+                for(int32 S=0;S<Hull->GetNumSections() && !Picked;++S){
+                    const auto* Part=Hull->GetProcMeshSection(S);if(!Part)continue;
+                    for(int32 I=0;I+2<Part->ProcIndexBuffer.Num() && !Picked;I+=3){
+                        FVector A[3];
+                        for(int32 V=0;V<3;++V)A[V]=Hull->GetComponentTransform().TransformPosition(Part->ProcVertexBuffer[Part->ProcIndexBuffer[I+V]].Position);
+                        const FVector Normal=FVector::CrossProduct(A[1]-A[0],A[2]-A[0]).GetSafeNormal();
+                        if(!Normal.IsNearlyZero())for(double Side:{-1.,1.})
+                            Picked|=Net.WorldTargetAtRay((A[0]+A[1]+A[2])/3+Normal*(20*Side),-Normal*Side)==PortalId;
+                    }
+                }
+            }
+            TestTrue(TEXT("Clicking the effect-only portal hull selects the gate"),Picked);
+            TestFalse(TEXT("The portal hull does not block the pawn"),Gate.Solid);
+        }
         Net.TargetId=TEXT("stale-drudge");
         UI->Tick(G,FPlatformTime::Seconds(),.016f);
         if(const auto* GlyphCell=UI->Buttons.Find(TEXT("Cell0"))){
@@ -193,6 +410,117 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
             UI->OnMouseButtonDoubleClick(G,Double);Net.Handle(Event(TEXT("inventory_remove"),GlyphId));
             TestFalse(TEXT("A lost glyph cannot be applied"),Net.AwaitingItemTarget());
         }else AddError(TEXT("Glyph missing from backpack grid"));
+        if (Icefire)
+        {
+            // Exercise the player-shareable file with the same bridge messages as a
+            // delayed reply, including a split pickup and a different UI selection.
+            Net.ShelterPending.Reset();
+            Net.ShelterLogFile.Reset();
+            Net.ShelterSequence = 0;
+            Net.DirectLogin = true;
+            // The synthetic world objects below bypass the CreateObject DAT load.
+            Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory, Tool);
+            Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory, Scout);
+            Net.Locale = MakeUnique<FAC2DatArchive>();
+            TestTrue(TEXT("Open the Icefire dialogue table"), Net.Locale->Open(Mode->DatDirectory / TEXT("local_English.dat"), 3, CatalogError));
+            Net.Cell = 0x0299010b;
+            Net.Quests.Reset();
+            FAC2Network::FQuest Objective;
+            Objective.Id = 0x40000088; Objective.Status = 0x10000000; Objective.Phase = 3; Objective.ShelterHold = true;
+            Net.Quests.Add(Objective);
+            const FString SourceTool = TEXT("18446744073709551000"), BagTool = TEXT("18446744073709551001");
+            for (const FString& IID : {SourceTool, BagTool})
+            {
+                auto Entry = MakeUnique<FAC2Network::FObject>();
+                Entry->Entity = Tool;
+                Net.Objects.Add(IID, MoveTemp(Entry));
+            }
+            auto GiftTarget = MakeUnique<FAC2Network::FObject>();
+            GiftTarget->Placed = true; GiftTarget->Entity = Scout; GiftTarget->Actor = World->SpawnActor<AActor>();
+            Net.Objects.Add(Recipient, MoveTemp(GiftTarget));
+            Net.LootContainer = Corpse;
+            Net.LootItems = {SourceTool};
+            Net.TakeLoot(SourceTool); // request 1
+            auto Talk = MakeShared<FJsonObject>();
+            Talk->SetStringField(TEXT("command"), TEXT("use"));
+            Talk->SetStringField(TEXT("item"), Recipient); Talk->SetStringField(TEXT("target"), TEXT("0"));
+            Net.Send(Talk); // request 2 is in flight when 57 arrives for request 1
+            Net.CloseLoot();
+            auto Usage = Event(TEXT("error"), {});
+            Usage->SetNumberField(TEXT("code"), 57);
+            Usage->SetStringField(TEXT("item"), SourceTool); Usage->SetStringField(TEXT("target"), TEXT("0"));
+            auto UsageText = MakeShared<FJsonObject>();
+            UsageText->SetNumberField(TEXT("table"),0x25000014); UsageText->SetNumberField(TEXT("key"),0xc88e374b);
+            Usage->SetObjectField(TEXT("text"), UsageText);
+            Net.Handle(Usage);
+            Net.LootContainer = Corpse; Net.LootItems = {SourceTool};
+            Net.TakeLoot(SourceTool); // request 3
+            auto Moved = Event(TEXT("inventory_acquired"), BagTool);
+            Moved->SetNumberField(TEXT("status"), 0); Moved->SetNumberField(TEXT("slot"), 0);
+            Moved->SetStringField(TEXT("source_item"), SourceTool);
+            Moved->SetStringField(TEXT("from"), Corpse); Moved->SetStringField(TEXT("owner"), Net.PlayerId);
+            Net.Handle(Moved);
+            Net.CloseLoot();
+            Net.Quests[0].Phase = 4;
+            const int32 Row = Mode->Characters.Active()->Items.IndexOfByPredicate([&](const auto& I){return I.NetworkId == BagTool;});
+            if (TestTrue(TEXT("Split pickup supplies the gift row"), Row != INDEX_NONE))
+            {
+                Net.TargetId = StoneId;
+                Net.GiveItem(Row, Recipient); // request 4
+                Net.LootContainer = StoneId; Net.Quests[0].Phase = 5;
+                Moved->SetStringField(TEXT("source_item"), BagTool); Moved->SetStringField(TEXT("from"), Net.PlayerId);
+                Moved->SetStringField(TEXT("owner"), Recipient); Moved->SetNumberField(TEXT("status"),1047);
+                Moved->RemoveField(TEXT("owner"));
+                Net.Handle(Moved); // Partial echo must leave the request available for a full reply.
+                Moved->SetStringField(TEXT("owner"), Recipient);
+                Net.Handle(Moved);
+                Net.GiveItem(Row, Recipient); // local refusal 5, no IPC
+                Net.Quests[0].Phase = 4;
+                Net.GiveItem(Row, Recipient); // request 6, server rejects the approach to this recipient
+                Usage->SetStringField(TEXT("item"), BagTool); Usage->SetStringField(TEXT("target"), Recipient);
+                Net.Handle(Usage);
+                Net.GiveItem(Row, Recipient); Net.GiveItem(Row, Recipient); // requests 7 and 8
+                Net.Handle(Moved);
+                Moved->SetStringField(TEXT("owner"), StoneId); Net.Handle(Moved); // conflicting destination
+            }
+            auto Chat = Event(TEXT("chat"), {});
+            auto Message = MakeShared<FJsonObject>();
+            Chat->SetObjectField(TEXT("text"), Message);
+            Message->SetNumberField(TEXT("table"),0x25002884);
+            Message->SetNumberField(TEXT("key"),0x63691d8f);
+            Net.Handle(Chat);
+            Message->RemoveField(TEXT("table")); Message->RemoveField(TEXT("key"));
+            Message->SetStringField(TEXT("literal"),TEXT("Server Error: a0f5bca8-2dca-401e-b3bf-cd932f6532ea. Relog if client becomes unstable."));
+            Net.Handle(Chat);
+            Message->SetStringField(TEXT("literal"),TEXT("private-test-chat"));
+            Net.Handle(Chat);
+            TArray<FString> Lines;
+            TestTrue(TEXT("Trace persisted to the player's log directory"),FFileHelper::LoadFileToStringArray(Lines,*Net.ShelterLogFile));
+            auto Has = [&](std::initializer_list<FString> Fields)
+            {
+                return Lines.ContainsByPredicate([&](const FString& Line)
+                {
+                    for (const FString& Field : Fields) if (!Line.Contains(Field)) return false;
+                    return true;
+                });
+            };
+            TestTrue(TEXT("Pickup preserves exact 64-bit IDs and send-time phase"), Has({TEXT("request=1 action=take_item"), TEXT("phase=3"), SourceTool,
+                TEXT("from_container=")+Corpse, TEXT("to_container=")+Net.PlayerId}));
+            TestTrue(TEXT("57 identifies the original pickup after closing the corpse"),Has({TEXT("code=57 match=unique requests=1 "),SourceTool,TEXT("text_key=C88E374B")}));
+            TestTrue(TEXT("Split result connects the original tool to the backpack IID"),Has({TEXT("code=0 match=unique requests=3 "),TEXT("id=")+BagTool,TEXT("source_item=")+SourceTool}));
+            TestTrue(TEXT("Hand-in snapshots the actual recipient, bag and quest phase"),Has({TEXT("request=4 action=give_item quest=40000088 phase=4"),BagTool,
+                TEXT("item_did=47001AF1"),TEXT("from_container=")+Net.PlayerId,TEXT("to_container=")+Recipient,TEXT("scout=")+Recipient,TEXT("target_did=47002E03"),TEXT("recipient_type=0002004F")}));
+            TestTrue(TEXT("Delayed 1047 retains both ownership endpoints and current phase"),Has({TEXT("event=inventory_acquired code=1047 match=unique requests=4 "),
+                TEXT("phase=5"),TEXT("from=")+Net.PlayerId,TEXT("owner=")+Recipient}));
+            TestTrue(TEXT("Local rejection is identifiable"), Has({TEXT("local_refusal request=5"),TEXT("reason=hand_in_completed")}));
+            TestTrue(TEXT("Incomplete reply never consumes an exact match"),Has({TEXT("code=1047 match=partial requests=4 ")}));
+            TestTrue(TEXT("Usage rejection naming the tool and Scout matches that gift"),Has({TEXT("code=57 match=unique requests=6 "),TEXT("target=")+Recipient}));
+            TestTrue(TEXT("Identical concurrent requests remain ambiguous"),Has({TEXT("code=1047 match=ambiguous requests=7,8 ")}));
+            TestTrue(TEXT("Conflicting server IDs are recorded unassigned"),Has({TEXT("code=1047 match=unmatched"),TEXT("owner=")+StoneId}));
+            TestTrue(TEXT("Guard referral recorded by DAT key"),Has({TEXT("event=scout_dialogue outcome=guard_referral"),TEXT("text_key=63691D8F"),TEXT("Shelter Guard")}));
+            TestTrue(TEXT("GUID-only notice stays unattributed"),Has({TEXT("guid=a0f5bca8-2dca-401e-b3bf-cd932f6532ea match=unattributed")}));
+            TestFalse(TEXT("Ordinary chat is absent from the diagnostic"),Has({TEXT("private-test-chat")}));
+        }
         PC->UnPossess();Mode->Stream.Reset();
         FPlatformProcess::ClosePipe(Commands,Net.Write);Net.Write=nullptr;
     }

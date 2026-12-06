@@ -39,7 +39,7 @@ bool SAC2GameUI::SmokeCombatInput(int32 Step, FString& Error)
     auto Stance=[&](bool Expected){
         Rebuild();
         return Mode->InCombat()==Expected && (P->GetNativeMode()!=AC2Motion::Peace)==Expected &&
-            Buttons.Contains(TEXT("StartAttackButton"))!=Expected && Buttons.Contains(TEXT("StopAttackButton"))==Expected;
+            Buttons.Contains(TEXT("StartAttackButton")) && Buttons.Contains(TEXT("StopAttackButton"))==Expected;
     };
     switch(Step)
     {
@@ -48,25 +48,26 @@ bool SAC2GameUI::SmokeCombatInput(int32 Step, FString& Error)
         if(!Stance(false) || !Click(TEXT("StartAttackButton")))return Fail(TEXT("Native start button unavailable in peace"));
         break;
     case 2:
-        if(!Stance(true) || !Click(TEXT("StopAttackButton")))return Fail(TEXT("Start click did not enter combat / stop button unavailable"));
+        if(!Stance(true) || !Click(TEXT("StartAttackButton")))return Fail(TEXT("Second combat click unavailable"));
         break;
     case 3:
         if(!Stance(false))return Fail(TEXT("Stop click did not restore peace"));
-        PC->SetCursor(false);App.SetAllUserFocusToGameViewport();Key(EKeys::Z);break;
+        PC->SetCursor(false);App.SetAllUserFocusToGameViewport();Key(EKeys::Z);PC->SetCursor(true);break;
     case 4:
-        if(!Stance(true))return Fail(TEXT("Z did not enter combat through viewport input"));
-        Key(EKeys::Z);break;
+        if(!Stance(false))return Fail(TEXT("Z engaged combat while in peace"));
+        App.SetAllUserFocusToGameViewport();Key(EKeys::Tilde);
+        break;
     case 5:
-        if(!Stance(false))return Fail(TEXT("Z did not return to peace"));
-        BeginChat();Key(EKeys::Z);break;
+        if(!Stance(true))return Fail(TEXT("Grave did not engage combat"));
+        App.SetAllUserFocusToGameViewport();Key(EKeys::Z);break;
     case 6:
-        if(!Stance(false))return Fail(TEXT("Typing Z in chat changed combat stance"));
+        if(!Stance(false))return Fail(TEXT("Z did not disengage combat"));
+        BeginChat();Key(EKeys::Tilde);
         EndChat();Key(EKeys::One);break;
     case 7:
         if(!Stance(false) || !Mode->Notice.StartsWith(TEXT("Select a creature first")))
             return Fail(TEXT("Attack key did not report missing target after closing chat"));
         break;
-    case 8: Key(EKeys::One);break; // Caller has selected a visible creature.
     }
     UE_LOG(LogTemp,Display,TEXT("AC2 combat input step %d passed; mode=%08X combat=%d"),Step,P->GetNativeMode(),Mode->InCombat());
     return true;

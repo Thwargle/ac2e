@@ -1,4 +1,5 @@
 #include "AC2GameMode.h"
+#include "AC2WorldGrid.h"
 #include "AC2CharacterUI.h"
 #include "AC2GameUI.h"
 #include "AC2Explorer.h"
@@ -11,6 +12,63 @@
 #if WITH_EDITOR
 #include "ShaderCompiler.h"
 #endif
+
+// Rendering diagnostics use a transient avatar without a server account or disk save.
+bool AAC2GameMode::StartSmokeAvatar(FString& Error)
+{
+    if (Network || !(bUISmoke || bMapSmoke || bControllerSmoke))
+        return false;
+    const auto* Avatar = CharacterCatalog.Avatar(1, 4096);
+    auto* PC = GetWorld()->GetFirstPlayerController();
+    auto* Pawn = PC ? Cast<AAC2Explorer>(PC->GetPawn()) : nullptr;
+    if (!Avatar || !Pawn)
+    {
+        Error = TEXT("Missing human avatar or pawn for the rendering test.");
+        return false;
+    }
+    FAC2CharacterProfile Preview;
+    Preview.Id = TEXT("render-preview");
+    Preview.Name = TEXT("UI Adventurer");
+    Preview.Appearance = Avatar->Defaults();
+    if (const auto* Items = CharacterCatalog.Starters.Find(Avatar->Race))
+    {
+        for (uint32 Id : *Items)
+            Preview.Items.Add({Id, 0, Preview.Items.Num()});
+        for (int32 Index = 0; Index < Preview.Items.Num(); ++Index)
+        {
+            const auto* Item = CharacterCatalog.Items.Find(Preview.Items[Index].Definition);
+            if (Item && Item->StartsEquipped && !Preview.Equip(Index, CharacterCatalog, Error))
+                return false;
+        }
+    }
+    if (!Pawn->ApplyAvatar(Avatar->Physics, Preview.Height, Preview.Build,
+        Avatar->Resolve(Preview.Appearance, Preview.ClothingMask(CharacterCatalog))))
+    {
+        Error = TEXT("Could not render the test avatar.");
+        return false;
+    }
+    Characters.ActiveId = Preview.Id;
+    Characters.Characters.Reset();
+    Characters.Characters.Add(MoveTemp(Preview));
+    if (FrontEnd)
+    {
+        if (!OpenWorld() || !AC2::ParseBlock(StartBlock, InitialBlock) || !LoadBlock(InitialBlock))
+        {
+            Error = TEXT("Could not open the rendering test scene.");
+            return false;
+        }
+        SmokeAvatarEntering = true;
+        return true;
+    }
+    if (!PlaceCharacter())
+    {
+        Error = TEXT("Could not place the test avatar.");
+        return false;
+    }
+    if (auto* HUD = Cast<AAC2HUD>(PC->GetHUD()); HUD && HUD->CharacterUI)
+        HUD->CharacterUI->NetworkEntered();
+    return true;
+}
 
 void AAC2GameMode::UISmokeTick(float Delta)
 {
@@ -47,6 +105,24 @@ void AAC2GameMode::UISmokeTick(float Delta)
         FScreenshotRequest::RequestScreenshot(
             FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots"), Name), true, false);
     };
+    if (FParse::Param(FCommandLine::Get(), TEXT("AC2HUDInputSmoke")))
+    {
+        if (UITime < 1 || bRevealing || WaitingForExitAnimation) return;
+        FString Error;
+        if (UIStage == 0)
+        {
+            if (!StartSmokeAvatar(Error)) { Finish(false, Error); return; }
+        }
+        else
+        {
+            if (!InWorld() || !HUD->GameUI) return;
+            if (!HUD->GameUI->SmokeCombatInput(UIStage - 1, Error)) { Finish(false, Error); return; }
+            if (UIStage == 7) { Finish(true, TEXT("Combat button and disengage binding")); return; }
+        }
+        ++UIStage;
+        UITime = 0;
+        return;
+    }
     if (FParse::Param(FCommandLine::Get(), TEXT("AC2AvatarPickingSmoke")))
     {
         if(bRevealing || UITime<1.f)return;
@@ -123,15 +199,16 @@ void AAC2GameMode::UISmokeTick(float Delta)
     else if (UIStage == 18)
     {
         FString Error;
-        if (!UI->SmokeCreate(Error))
+        if (!StartSmokeAvatar(Error))
         {
             Finish(false, Error);
             return;
         }
         HUD->GameUI->ToggleInventory();
-        if (!HUD->GameUI->SmokeEquip())
+        auto* Profile = Characters.Active();
+        if (!Profile || Profile->Items.IsEmpty() || !Profile->Equip(0, CharacterCatalog, Error))
         {
-            Finish(false, TEXT("Equipment interaction failed"));
+            Finish(false, TEXT("Could not prepare equipped-item preview: ") + Error);
             return;
         }
     }
@@ -143,15 +220,7 @@ void AAC2GameMode::UISmokeTick(float Delta)
         Capture(TEXT("AC2UI-stats.png"));
     else if (UIStage == 22)
     {
-        FAC2CharacterStore Reloaded;
         FString Error;
-        if (!Reloaded.Load(CharacterSavePath, CharacterCatalog, Error) || !Reloaded.Active() ||
-            Reloaded.Active()->Items[0].Equipped != Characters.Active()->Items[0].Equipped ||
-            !Reloaded.Active()->Appearance.OrderIndependentCompareEqual(Characters.Active()->Appearance))
-        {
-            Finish(false, TEXT("Saved equipment or appearance did not reload"));
-            return;
-        }
         UI->Close();
         HUD->GameUI->ClosePanels();
         if (PC->IsMoveInputIgnored() || PC->bShowMouseCursor==Cast<AAC2PlayerController>(PC)->WantsMouseLook() ||

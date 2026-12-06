@@ -58,7 +58,7 @@ pub struct Definition {
     pub name: String,
     pub damage: u32,
     pub armor: u32,
-    pub stack: u16,
+    pub stack: u32,
     pub dye: Option<f32>,
 }
 #[derive(Debug, Deserialize)]
@@ -85,6 +85,9 @@ pub fn catalog() -> &'static Catalog {
         serde_json::from_str(include_str!("../content/professions-v1.json"))
             .expect("checked profession catalog")
     })
+}
+pub fn stack_limit(definition:u32) -> Option<u32> {
+    catalog().items.iter().find(|row|row.id==definition).map(|row|row.stack)
 }
 pub fn skill(id: u32) -> Option<&'static Skill> {
     catalog().skills.iter().find(|s| s.id == id)
@@ -426,7 +429,7 @@ pub fn plan(
             });
             if used < u64::from(stack.quantity) {
                 let mut left = stack.clone();
-                left.quantity -= used as u16;
+                left.quantity -= used as u32;
                 remainder.push(left);
             }
         }
@@ -573,7 +576,7 @@ pub fn plan(
             (raw * (3300 + u64::from(effective_rank.min(150).saturating_sub(1)) * 5000 / 149)
                 / 10000)
                 .max(1)
-                .min(65535) as u16
+                .min(u64::from(definition.stack.max(1))) as u32
         } else {
             1
         };
@@ -588,9 +591,9 @@ pub fn plan(
                         && i.visual == definition.visual
                         && i.roll.is_none()
                         && i.equipment_mask == 0
-                        && i.stack_limit == u16::MAX
+                        && i.stack_limit == definition.stack
                         && matches!(i.location, Location::Bag(_))
-                        && i.quantity.checked_add(quantity).is_some()
+                        && i.quantity <= definition.stack.saturating_sub(quantity)
                         && inventory.items().any(|old| old.id == i.id)
                 })
                 .cloned();
@@ -609,11 +612,7 @@ pub fn plan(
             definition: definition.id,
             visual: definition.visual,
             quantity,
-            stack_limit: if r.kind == "refine" {
-                u16::MAX
-            } else {
-                definition.stack.max(1)
-            },
+            stack_limit: definition.stack.max(1),
             equipment_mask: mask,
             location: Location::Bag(
                 bag.free_slot()
@@ -772,8 +771,8 @@ mod tests {
             id: bag.high_water() + 1,
             definition,
             visual: d.visual,
-            quantity: qty,
-            stack_limit: u16::MAX,
+            quantity: u32::from(qty),
+            stack_limit: stack_limit(definition).unwrap(),
             equipment_mask: 0,
             location: Location::Bag(bag.free_slot().unwrap()),
             roll: None,

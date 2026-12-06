@@ -49,23 +49,23 @@ def main():
         # A foreign IID and a stale source must not remove anything.
         for item,source in [(b.bag[0],0),(original,77)]:
             mark=len(a.events)
-            a.send('drop_item',id=item,**{'from':source},quantity=1,landblock=0x02990000)
+            a.send('drop_item',id=item,**{'from':source},quantity=1)
             until(a,mark,'chat',lambda e:'Drop rejected' in str(e))
         # Movement before contact cancels the action; it cannot remove the item
         # later, and the observer must receive the matching native stop.
         mark=len(a.events);obs=len(b.events)
-        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'],landblock=0x02990000)
+        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'])
         until(a,mark,'behavior',lambda e:e['behavior']==0x41000021)
         pose=a.spawn['placement'];moved=pose['position'][:];moved[0]+=1.25
         a.send('move',cell=pose['cell'],position=moved,heading=0,motion=[0,1,0])
         until(a,mark,'chat',lambda e:'Item action interrupted' in str(e))
         until(b,obs,'stop_behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
         time.sleep(1.9)
-        assert not any(e.get('event')=='inventory_remove' and e.get('id')==original for e in a.events[mark:])
+        assert not any(e.get('event')=='inventory_acquired' and e.get('source_item')==original for e in a.events[mark:])
         a.send('move',cell=pose['cell'],position=pose['position'],heading=0,motion=[0,0,0]);time.sleep(.15)
         # Leaving the avatar before contact also discards the pending transfer.
         mark=len(a.events)
-        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'],landblock=0x02990000)
+        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'])
         until(a,mark,'behavior',lambda e:e['behavior']==0x41000021)
         a.send('logout',id=aid);until(a,mark,'selection');time.sleep(1)
         a.send('enter',id=aid);until(a,mark,'player');a.send('ready')
@@ -73,10 +73,11 @@ def main():
         until(a,mark,'status',lambda e:e['phase']=='world')
         mark=len(a.events);obs=len(b.events)
         started=time.monotonic()
-        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'],landblock=0x02990000)
+        a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'])
         until(a,mark,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
         until(b,obs,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
-        until(a,mark,'inventory_remove',lambda e:e['id']==original)
+        until(a,mark,'inventory_acquired',lambda e:e['id']==original and e['source_item']==original
+              and e['from']==aid and e['owner']=='0' and e['status']==0)
         assert time.monotonic()-started>=.65,'Drop committed before the reach animation'
         dropped=until(a,mark,'object',lambda e:int(e['id'])>>48==0x8180)
         ground=dropped['id']
@@ -111,7 +112,7 @@ def main():
         # replication and maintenance use their normal production entry points.
         mark=len(b.events)
         b.send('drop_item',id=picked['id'],**{'from':b.bag.index(picked['id'])},
-               quantity=object_item['quantity'],landblock=0x02990000)
+               quantity=object_item['quantity'])
         expiring=until(b,mark,'object',lambda e:int(e['id'])>>48==0x8180)['id']
         stop(server)
         journal=data/'world/characters.journal'

@@ -19,7 +19,7 @@ class FAC2WorldStream
     bool NetworkLanding(const FVector& Feet, uint32 Cell, float CapsuleRadius, float HalfHeight,
                         FVector& Center, const AActor* Ignore) const;
     bool ExteriorVisible() const;
-    bool InteriorLighting(const FVector& Viewer,FAC2PreviewLighting& Lighting) const;
+    bool InteriorLighting(const FVector& Viewer,FAC2PreviewLighting& Lighting,uint32 AuthoredCell=0) const;
     bool InteriorFog(const FVector& Viewer,FAC2SkyKey& Fog) const;
     bool CellVisible(uint32 Cell) const;
     bool LandingPosition(const FVector &Preferred, FVector &Position, float CapsuleRadius, float HalfHeight) const;

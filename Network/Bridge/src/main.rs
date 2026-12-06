@@ -17,10 +17,10 @@ mod login;
 mod dat_login;
 mod dat_patch;
 mod room_chat;
-mod friends;
 mod selection;
 mod look;
 mod inventory_bulk;
+use inventory_bulk::Profile as ScriptProfile;
 mod link_status;
 mod localization;
 #[cfg(test)]
@@ -45,13 +45,35 @@ mod use_tests {
         assert!(!newer_stamp(0,65535));
     }
     #[test]
+    fn recorded_scout_approach_and_stop_share_the_move_stamp() {
+        // ObjectAction::MoveTo frames from ac2_quest_stepp_itemgive_to_npc_with_lvlup.elog.
+        let decode = |hex: &str| {
+            let bytes = hex.as_bytes().chunks_exact(2).map(|pair|
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect::<Vec<_>>();
+            let ServerEvent::Object(event) = ServerEvent::decode(&bytes, Build::Legions7160).unwrap() else { panic!("expected player physics"); };
+            let ObjectAction::MoveTo { stamp, params } = event.action else { panic!("expected MoveTo"); };
+            (stamp, event.sender.other, params)
+        };
+        let (start, a, walk) = decode("8300010071d800000000202101007a00610000000000803fffff7f7f000000400000004082ecb3510000208100000000b407000018000000");
+        let (stop, b, idle) = decode("8300010071d800000000202101007b0040000000000000000000000000000000000000000000803f000000000000000000000000000000000000000018000000");
+        assert_eq!((start,stop), (24,24));
+        let (mut stamp, mut order) = (start-1,None);
+        let command = interaction_approach(&mut stamp,&mut order,start,a,&walk).unwrap();
+        assert_eq!(command["target"],0x8120_0000_51b3_ec82u64.to_string());
+        assert_eq!(command["distance"],2.);
+        assert_eq!(command["turn"],false);
+        let stopped = interaction_approach(&mut stamp,&mut order,stop,b,&idle).unwrap();
+        assert!(stopped.get("target").is_none());
+        assert!(interaction_approach(&mut stamp,&mut order,start,a,&walk).is_none());
+    }
+    #[test]
     fn targeted_stop_is_native_and_preserves_the_full_unsigned_target() {
         let target=0x8140000000030003;
-        let ClientEvent::Interp{function,arguments,encrypted}=stop_target(target) else {panic!("targeted stop")};
-        assert_eq!(function,0x82040025);assert!(!encrypted);
-        let values=unpack_values(&arguments).unwrap();
-        assert_eq!(values.len(),1);
-        assert!(matches!(values[0],PackValue::LongInt(id) if id==target));
+        for (profile, expected) in [(ScriptProfile::Legions, 0x82040025), (ScriptProfile::Icefire, 0x82040020)] {
+            let ClientEvent::Interp{function,arguments,encrypted}=profile.stop_target(target) else {panic!("targeted stop")};
+            assert_eq!(function,expected);assert!(!encrypted);
+            assert!(matches!(unpack_values(&arguments).unwrap().as_slice(), [PackValue::LongInt(id)] if *id==target));
+        }
     }
     #[test]
     fn combat_stance_packs_the_native_null_attack_target() {
@@ -63,12 +85,19 @@ mod use_tests {
     }
     #[test]
     fn bag_sort_uses_native_reorganize_and_unsigned_heap_fields() {
-        let ClientEvent::Interp{function,arguments,..}=reorganize_item(InvMoveDesc::new(0x813000000000002a,7,3,7,8,12)) else {panic!("reorganize event")};
-        assert_eq!(function,0x820e0049);assert_eq!(arguments.len(),284);
-        assert_eq!(arguments[232+2],0x84);assert_eq!(arguments[232+44],0x84);
-        assert_eq!(arguments[232+25],4);assert_eq!(arguments[232+26],4);
-        let ScriptRequest::ReorganizeContents(desc)=ScriptRequest::decode(function,&arguments).unwrap().unwrap() else {panic!("sort descriptor")};
-        assert_eq!(desc.item(),0x813000000000002a);assert_eq!(desc.from_slot(),3);assert_eq!(desc.target_slot(),8);assert_eq!(desc.quantity(),12);
+        let item=0x813000000000002a;
+        for (source,quantity) in [(0,1),(3,12)] {
+            let event=reorganize_item(InvMoveDesc::new(item,7,source,7,8,quantity));
+            let ClientEvent::Interp{function,arguments,..}=event else {panic!("reorganize event")};
+            assert_eq!(function,0x820e0049);
+            assert_eq!(arguments.len(),284);
+            let tags=&arguments[232..283];
+            for field in [2,44] {assert_eq!(tags[field],0x84);}
+            for field in [1,25,26] {assert_eq!(tags[field],4);}
+            for field in [6,22,38] {assert_eq!(tags[field],2);}
+            let ScriptRequest::ReorganizeContents(desc)=ScriptRequest::decode(function,&arguments).unwrap().unwrap() else {panic!("sort descriptor")};
+            assert_eq!((desc.item(),desc.from_slot(),desc.target_slot(),desc.quantity()),(item,source,8,quantity));
+        }
     }
     #[test]
     fn equip_and_unequip_keep_native_unsigned_ids_and_slot_types() {
@@ -109,17 +138,35 @@ fn emit(value: Value) {
 fn newer_stamp(old: u16, new: u16) -> bool {
     if new > old { new-old <= 0x7fff } else { old-new > 0x7fff }
 }
+// A native interaction sends a start and a stop with the SAME move-to stamp.
+fn interaction_approach(
+    current: &mut u16, last_order: &mut Option<u16>, stamp: u16, order: u16, params: &MovementParameters,
+) -> Option<Value> {
+    if stamp == *current {
+        if last_order.is_some_and(|last| !newer_stamp(last, order)) { return None; }
+    } else if !newer_stamp(*current, stamp) {
+        return None;
+    }
+    *current = stamp;
+    *last_order = Some(order);
+    if let (MoveTarget::Object(target), Some(distance), Some(speed)) =
+        (params.target, params.desired_distance, params.desired_velocity)
+    {
+        if matches!(params.flags, 0x61 | 0x63) && params.positions.is_empty() && target != 0
+            && distance.is_finite() && distance >= 0.0 && speed.is_finite() && speed > 0.0
+        {
+            return Some(json!({"event":"interaction_approach", "target":target.to_string(),
+                "distance":distance, "speed":speed, "turn":params.flags & 2 != 0}));
+        }
+    }
+    // Stop, or a different movement command superseding this simple approach.
+    Some(json!({"event":"interaction_approach"}))
+}
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key].as_str().ok_or_else(|| format!("Missing {key}"))
 }
 fn id(v: &Value, key: &str) -> Result<u64, String> {
     text(v, key)?.parse().map_err(|_| format!("Invalid {key}"))
-}
-// Legions gmCWInterface::StopAttacking: IFun 00b40104 -> 9aac0013 ->
-// 82040026 sends 82040025 with the target IID. This is not peace mode.
-fn stop_target(target: u64) -> ClientEvent {
-    ClientEvent::Interp {function:0x82040025,
-        arguments:pack_values(&[PackValue::LongInt(target)]),encrypted:false}
 }
 // Legions WM_Combat::16 packs a long IID for 82040008, even when merely
 // drawing a weapon without a target. An empty payload throws on retail servers.
@@ -150,9 +197,9 @@ fn vector(v: &Value, key: &str) -> Result<[f32; 3], String> {
 }
 fn send(client: &mut NetClient, event: ClientEvent) -> Result<(), String> {
     let (queue, data) = event.encode();
-    // Pyrealium accepts clear character creation on its control queue (4),
-    // whereas the original client uses encrypted queue 8 with a session key.
-    let queue = if queue == 8 { 4 } else { queue };
+    // The captured ticket-login profile sends CharGenResult on control queue 4.
+    // Other events keep the queue selected by their retail codec.
+    let queue = if matches!(event, ClientEvent::CharGenResult { .. }) { QUEUE_CONTROL } else { queue };
     client.send(queue, data).ok_or("Not connected")?;
     Ok(())
 }
@@ -180,55 +227,55 @@ fn equip_item(desc: InvEquipDesc, equip: bool) -> ClientEvent {
     ClientEvent::Interp {function:if equip {0x820e004f}else{0x820e0015},
         arguments:pack_values(&[PackValue::Reference(reference)]),encrypted:false}
 }
-fn transfer_item(desc: InvMoveDesc) -> ClientEvent {
-    transfer_item_with_type(desc,0)
-}
-fn transfer_item_with_type(desc: InvMoveDesc, move_type: u32) -> ClientEvent {
+fn transfer_item_with_type(desc: InvMoveDesc, move_type: u32, target_type: Option<u32>) -> ClientEvent {
     let mut reference=desc.to_reference();
     // gmCWInterface::MoveItem -> InvMoveDesc::3F retains the unsigned
     // object IDs and slot/quantity arguments from CallIFun_MoveItem.
     if let PackedEntry::Heap{object,..}=&mut reference.entries[0] {
         object.slots[12]=move_type;
+        // DirectiveMoveItem copies the resolved target's Entity::63 (IntStat 20).
+        if let Some(kind) = target_type {
+            object.slots[15] = kind;
+            object.tags[15] = 4;
+        }
         for i in [44,16,2,36,8,32,28] {object.tags[i]=0x84;object.tags[i+1]=0xcd;}
         for i in [39,11,26,1,24,50,25] {object.tags[i]=4;}
     }
     ClientEvent::Interp{function:0x820e0036,arguments:pack_values(&[PackValue::Reference(reference)]),encrypted:false}
 }
-fn world_item_request(v: &Value, player: u64, native: bool) -> Result<ClientEvent,String> {
-    let giving=match v["command"].as_str(){Some("give_item")=>true,Some("drop_item")=>false,
+fn world_item_request(v: &Value, player: u64) -> Result<ClientEvent,String> {
+    let direction=match v["command"].as_str(){Some("give_item")=>36,Some("deposit_item")=>34,Some("drop_item")=>33,
         _=>return Err("Invalid world item action".into())};
-    if giving && !native {return Err("This server profile does not support giving items yet".into());}
     let item=id(v,"id")?;
     let from=word(v,"from")?;
     let quantity=word(v,"quantity")?;
     if item==0 || item==u64::MAX || player==0 || item==player {return Err("Invalid inventory item".into());}
     if from>i32::MAX as u32 || quantity==0 || quantity>i32::MAX as u32 {return Err("Invalid item slot or quantity".into());}
-    let target=if giving {id(v,"target")?}else if native {0}else{u64::from(word(v,"landblock")?)};
-    if giving && (target==0 || target==player || target==item || target==u64::MAX) {
+    let target=if direction!=33 {id(v,"target")?}else{0};
+    if direction!=33 && (target==0 || target==player || target==item || target==u64::MAX) {
         return Err("Invalid item recipient".into());
     }
-    let desc=InvMoveDesc::new(item,player,from as i32,target,
-        if native || giving {0}else{-1},quantity as i32);
-    if native {
-        // CInventorySystem::DirectiveMoveItem classifies creature -> world
-        // (33) or creature -> creature (36) before sending WM_Inventory::36.
-        Ok(transfer_item_with_type(desc,if giving {36}else{33}))
-    } else {
-        // AC2E's bounded inventory profile predates the native client path.
-        let mut event=reorganize_item(desc);
-        if let ClientEvent::Interp{function,..}=&mut event {*function=0x820e0036;}
-        Ok(event)
-    }
+    let destination=if direction==34 { i32::try_from(word(v,"to")?).map_err(|_|"Invalid chest slot")? } else { 0 };
+    let desc = InvMoveDesc::new(item, player, from as i32, target, destination, quantity as i32);
+    let kind = if direction==34 {Some(word(v,"recipient_type")?)} else if direction==36 && v.get("recipient_type").is_some() { Some(word(v,"recipient_type")?) } else { None };
+    Ok(transfer_item_with_type(desc, direction, kind))
+}
+fn chest_withdraw_request(v: &Value, player: u64) -> Result<ClientEvent,String> {
+    let (item,chest) = (id(v,"id")?,id(v,"container")?);
+    let from = i32::try_from(word(v,"from")?).map_err(|_|"Invalid chest slot")?;
+    let to = i32::try_from(word(v,"to")?).map_err(|_|"Invalid backpack slot")?;
+    let quantity = i32::try_from(word(v,"quantity")?).map_err(|_|"Invalid stack quantity")?;
+    if quantity == 0 || [0,u64::MAX].contains(&player) || [0,u64::MAX,player].contains(&chest)
+        || [0,u64::MAX,player,chest].contains(&item) { return Err("Invalid chest withdrawal".into()); }
+    Ok(transfer_item_with_type(InvMoveDesc::new(item,chest,from,player,to,quantity),20,Some(word(v,"recipient_type")?)))
 }
 fn reorganize_item(desc: InvMoveDesc) -> ClientEvent {
     let mut reference=desc.to_reference();
-    // Native same-container drag (820e0049), including typed DID/unsigned IID
-    // fields retained in the sorting captures. Generic MoveItem is a different
-    // operation: ownership transfer, splitting, or dropping into the world.
+    // Every captured 0049 request has typed source/quantity arguments, even
+    // for slot zero and quantity one. The item metadata is filled by the reply.
     if let PackedEntry::Heap{object,..}=&mut reference.entries[0] {
-        object.tags=vec![2,2,0x84,0xcd,2,2,4,2,0x84,0xcd,2,4,2,2,2,2,0x84,0xcd,0x82,0xcd,2,2,4,2,4,2,4,2,0x84,0xcd,1,2,0x84,0xcd,2,2,0x84,0xcd,4,4,2,2,2,2,0x84,0xcd,2,2,2,2,4];
-        if desc.from_slot()!=0 {object.tags[1]=4;}
-        if desc.quantity()>1 {object.tags[25]=4;}
+        for at in [2,8,16,28,32,36,44] {object.tags[at]=0x84;object.tags[at+1]=0xcd;}
+        for at in [1,11,24,25,26,39,50] {object.tags[at]=4;}
     }
     ClientEvent::Interp{function:0x820e0049,arguments:pack_values(&[PackValue::Reference(reference)]),encrypted:false}
 }
@@ -244,8 +291,8 @@ struct Session {
     teleport: u16,
     force: u16,
     moveto: u16,
+    moveto_order: Option<u16>,
     ready: bool,
-    native_inventory: bool,
     characters_received: bool,
     since: Instant,
     entered: bool,
@@ -260,14 +307,19 @@ struct Session {
     last_examination_request: Option<Instant>,
     room_chat: room_chat::RoomChatState,
     story_scenes: story_scenes::StoryScenes,
-    friends: Option<friends::Friends>,
-    bulk_inventory: Option<inventory_bulk::Profile>,
+    script_profile: Option<ScriptProfile>,
     dat_directory: String,
     localization: localization::Localization,
     craft_catalog:craft_catalog::Catalog,
     local_tell_echo: bool,
 }
 impl Session {
+    fn script_profile(&mut self) -> Result<ScriptProfile, String> {
+        if let Some(profile) = self.script_profile { return Ok(profile); }
+        let profile = ScriptProfile::load(&self.dat_directory)?;
+        self.script_profile = Some(profile);
+        Ok(profile)
+    }
     fn connect(v: &Value) -> Result<Self, String> {
         let host = text(v, "host")?;
         let port = word(v, "port")?;
@@ -299,13 +351,13 @@ impl Session {
             teleport: 0,
             force: 0,
             moveto: 0,
+            moveto_order: None,
             ready: false,
-            native_inventory: v["auth"].as_str()==Some("gls_direct"),
             characters_received: false,
             since: Instant::now(),
             skill_request: 0,
             entered: false,
-            selection_return: events::SelectionReturn::new(v["auth"].as_str()==Some("gls_direct")),
+            selection_return: events::SelectionReturn::default(),
             selection: selection::Selection::new(v["auth"].as_str()==Some("gls_direct")),
             preferences_dirty: false,
             logout_fence: preferences::LogoutFence::default(),
@@ -315,8 +367,10 @@ impl Session {
             last_examination_request: None,
             room_chat: room_chat::RoomChatState::default(),
             story_scenes: story_scenes::StoryScenes::default(),
-            friends: (v["auth"].as_str()!=Some("gls_direct")).then(friends::Friends::default),
-            bulk_inventory: if v["auth"].as_str()==Some("gls_direct"){None}else{Some(inventory_bulk::Profile::stock())},
+            script_profile: if v["dat_directory"].as_str().unwrap_or("").is_empty() && v["auth"]!="gls_direct" {
+                // Older loopback tools omit the DAT directory and use stock Legions.
+                Some(ScriptProfile::Legions)
+            } else { None },
             dat_directory: v["dat_directory"].as_str().unwrap_or("").to_owned(),
             craft_catalog:craft_catalog::Catalog::load(v["dat_directory"].as_str().unwrap_or("")),
             localization: localization::Localization::load(v["dat_directory"].as_str().unwrap_or("")),
@@ -335,7 +389,6 @@ impl Session {
             }
             "enter" if self.logout_started.is_none() => {
                 self.story_scenes.clear();
-                if let Some(friends)=&mut self.friends { friends.reset(); }
                 self.ready = false;
                 self.player = 0;
                 self.selection.reset();
@@ -398,17 +451,9 @@ impl Session {
                 emit(
                     json!({"event":"status","phase":"world","message":"Connected to server world"}),
                 );
-                if let Some(friends)=&mut self.friends {
-                    if !friends.subscribed {
-                        friends.request("list","",None,|packet| send(&mut self.client,packet))?;
-                        friends.request("mode","",None,|packet| send(&mut self.client,packet))?;
-                    }
-                }
             }
             "friends" if self.ready => {
-                let friends=self.friends.as_mut().ok_or("This server does not support the AC2E friends service.")?;
-                let mode=v.get("mode").map(|value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid friend availability.")).transpose()?;
-                friends.request(text(v,"action")?,v["name"].as_str().unwrap_or(""),mode,|packet| send(&mut self.client,packet))?;
+                emit(json!({"event":"friend_error","message":"Retail GUN friends are unavailable on this connection."}));
             }
             "move" if self.ready => {
                 let heading = v["heading"]
@@ -518,7 +563,8 @@ impl Session {
                 )?;
             }
             "stop_target" if self.ready => {
-                send(&mut self.client,stop_target(id(v,"id")?))?;
+                let request = self.script_profile()?.stop_target(id(v,"id")?);
+                send(&mut self.client,request)?;
             }
             "combat" if self.ready => {
                 let enabled = v["enabled"].as_bool().ok_or("Expected combat enabled flag")?;
@@ -566,22 +612,14 @@ impl Session {
                 emit(json!({"event":"skill_requested","request":self.skill_request,"skill":0x343}));
             }
             "loot" | "transmute_loot" if self.ready => {
-                if self.bulk_inventory.is_none(){self.bulk_inventory=Some(inventory_bulk::Profile::load(&self.dat_directory)?);}
-                let request=self.bulk_inventory.unwrap().request(id(v,"id")?,self.player,v["command"]=="transmute_loot");
+                let request=self.script_profile()?.request(id(v,"id")?,self.player,v["command"]=="transmute_loot");
                 send(&mut self.client,request)?;
             }
-            "open_container" if self.ready => {
-                send(
-                    &mut self.client,
-                    ScriptRequest::OpenContainer(id(v, "id")?).to_event(),
-                )?;
+            "open_container" | "take_item" if self.ready => {
+                send(&mut self.client, use_item(self.player, id(v,"id")?, 0))?;
             }
             "close_container" if self.ready => {
                 send(&mut self.client, ScriptRequest::CloseContainer(id(v,"id")?).to_event())?;
-            }
-            "take_item" if self.ready => {
-                send(&mut self.client, transfer_item(InvMoveDesc::new(
-                    id(v,"id")?,id(v,"container")?,word(v,"from")? as i32,self.player,-1,1)))?;
             }
             "move_item" if self.ready => {
                 send(
@@ -596,8 +634,11 @@ impl Session {
                     )),
                 )?;
             }
-            "drop_item" | "give_item" if self.ready => {
-                let event=world_item_request(v,self.player,self.native_inventory)?;
+            "withdraw_item" if self.ready => {
+                send(&mut self.client, chest_withdraw_request(v,self.player)?)?;
+            }
+            "drop_item" | "deposit_item" | "give_item" if self.ready => {
+                let event=world_item_request(v,self.player)?;
                 send(&mut self.client,event)?;
             }
             "equip" if self.ready => {
@@ -753,6 +794,7 @@ impl Session {
                                     self.teleport = o.physics.timestamps[1];
                                     self.force = o.physics.timestamps[2];
                                     self.moveto = o.physics.timestamps[3];
+                                    self.moveto_order = None;
                                 }
                                 ServerEvent::UpdatePosition(p) | ServerEvent::PositionCell(p)
                                     if p.sender.id == self.player =>
@@ -763,13 +805,16 @@ impl Session {
                                     if newer_stamp(self.force,p.force_position_stamp) {self.force=p.force_position_stamp;}
                                 }
                                 ServerEvent::Object(o) if o.sender.id == self.player && o.sender.instance == self.instance => {
-                                    if let ObjectAction::MoveTo {stamp,..} = &o.action {
-                                        if newer_stamp(self.moveto,*stamp) {self.moveto=*stamp;}
+                                    if let ObjectAction::MoveTo { params, stamp } = &o.action {
+                                        if let Some(command) = interaction_approach(
+                                            &mut self.moveto, &mut self.moveto_order, *stamp, o.sender.other, params,
+                                        ) {
+                                            emit(command);
+                                        }
                                     }
                                 }
                                 ServerEvent::CharExitGame => {
                                     self.story_scenes.clear();
-                                    if let Some(friends)=&mut self.friends { friends.reset(); }
                                     self.ready = false;
                                     self.player = 0;
                                     self.selection.reset();
@@ -785,13 +830,14 @@ impl Session {
                                 for value in values { emit(value); }
                                 continue;
                             }
-                            if matches!(&event, ServerEvent::Interp { function: ac2_gun_friends::EVENT_ID, .. }) {
-                                if self.ready {
-                                    if let Some(friends)=&mut self.friends {
-                                        if let Some(value)=friends.receive(&event,self.player) { emit(value); }
-                                    }
+                            if let ServerEvent::Interp {function: function @ (0x820e006a | 0x820e006c | 0x820e006d), arguments, ..} = &event {
+                                match self.script_profile() {
+                                    Ok(profile) => if let Some(value) = profile.decode(*function, arguments) {
+                                        emit(value);
+                                        continue;
+                                    },
+                                    Err(message) => { emit(json!({"event":"error","message":message})); continue; }
                                 }
-                                continue;
                             }
                             for value in self.selection_return.convert(event) {
                                 if value["event"]=="examination" {

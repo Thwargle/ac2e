@@ -134,65 +134,63 @@ mod tests {
         for race in ["human", "lugian", "tumerok"] {
             let trace = std::fs::read(path.join(format!("menhir-travel-{race}.wire"))).unwrap();
             let expected = std::fs::read(path.join(format!("menhir-done-{race}.wire"))).unwrap();
-            for native in [false, true] {
-                let mut events = crate::events::SelectionReturn::new(native);
-                let mut playback = StoryScenes::default();
-                let mut output = Vec::new();
-                let mut bytes = trace.as_slice();
-                while !bytes.is_empty() {
-                    let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-                    let event = ServerEvent::decode(
-                        &bytes[4..4 + length],
-                        ac2_net::protocol::Build::Legions7160,
-                    )
-                    .unwrap();
-                    if let Some(scene) = playback.receive(&event) {
-                        output.push(scene);
-                    } else {
-                        output.extend(events.convert(event));
-                    }
-                    bytes = &bytes[4 + length..];
+            let mut events = crate::events::SelectionReturn::default();
+            let mut playback = StoryScenes::default();
+            let mut output = Vec::new();
+            let mut bytes = trace.as_slice();
+            while !bytes.is_empty() {
+                let length = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+                let event = ServerEvent::decode(
+                    &bytes[4..4 + length],
+                    ac2_net::protocol::Build::Legions7160,
+                )
+                .unwrap();
+                if let Some(scene) = playback.receive(&event) {
+                    output.push(scene);
+                } else {
+                    output.extend(events.convert(event));
                 }
-                assert_eq!(output[0]["event"], "story_scenes", "{race}: {output:?}");
-                let scene = &output[0]["scenes"][0];
-                assert_eq!(scene["id"], 0x40000021u32);
-                assert_eq!(scene["act"], 0x40000008u32);
-                assert_eq!(scene["frames"].as_array().unwrap().len(), 19);
-                let fields = |event: &str, key: &str| {
-                    output
-                        .iter()
-                        .filter(|v| v["event"] == event)
-                        .map(|v| v[key].clone())
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(
-                    fields("portal_space", "active"),
-                    [json!(true), json!(false)]
-                );
-                assert_eq!(
-                    fields("fx", "fx"),
-                    [
-                        json!(0x4100000fu32),
-                        json!(0x8100028eu32),
-                        json!(0x410004fau32),
-                        json!(0x41000010u32)
-                    ]
-                );
-                let cells = fields("position", "cell");
-                let expected_cell = match race {
-                    "human" => 0x74ba0008u32,
-                    "lugian" => 0x6cb90034u32,
-                    _ => 0x8db70024u32,
-                };
-                assert_eq!(cells.len(), 2);
-                assert_ne!(cells[0], cells[1]);
-                assert_eq!(cells[1], expected_cell);
-                let (queue, done) = playback.finished(0x40000021).unwrap().encode();
-                assert_eq!(queue, 3);
-                // The sender allocates its own VM heap reference when echoing the list.
-                assert_eq!(expected[..20], done[..20]);
-                assert_eq!(expected[24..], done[24..]);
+                bytes = &bytes[4 + length..];
             }
+            assert_eq!(output[0]["event"], "story_scenes", "{race}: {output:?}");
+            let scene = &output[0]["scenes"][0];
+            assert_eq!(scene["id"], 0x40000021u32);
+            assert_eq!(scene["act"], 0x40000008u32);
+            assert_eq!(scene["frames"].as_array().unwrap().len(), 19);
+            let fields = |event: &str, key: &str| {
+                output
+                    .iter()
+                    .filter(|v| v["event"] == event)
+                    .map(|v| v[key].clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                fields("portal_space", "active"),
+                [json!(true), json!(false)]
+            );
+            assert_eq!(
+                fields("fx", "fx"),
+                [
+                    json!(0x4100000fu32),
+                    json!(0x8100028eu32),
+                    json!(0x410004fau32),
+                    json!(0x41000010u32)
+                ]
+            );
+            let cells = fields("position", "cell");
+            let expected_cell = match race {
+                "human" => 0x74ba0008u32,
+                "lugian" => 0x6cb90034u32,
+                _ => 0x8db70024u32,
+            };
+            assert_eq!(cells.len(), 2);
+            assert_ne!(cells[0], cells[1]);
+            assert_eq!(cells[1], expected_cell);
+            let (queue, done) = playback.finished(0x40000021).unwrap().encode();
+            assert_eq!(queue, 3);
+            // The sender allocates its own VM heap reference when echoing the list.
+            assert_eq!(expected[..20], done[..20]);
+            assert_eq!(expected[24..], done[24..]);
         }
     }
 }

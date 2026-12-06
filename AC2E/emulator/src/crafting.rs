@@ -32,7 +32,7 @@ pub const CATALYST: u32 = 0x470027a7;
 pub const TALLOW: u32 = CATALYST;
 /// Recipe ingredient package 01d4 field 12; native 01d4000c at 0xc9558
 /// reads this requirement and 01d40006 compares it with item quantity 0106.
-pub const TALLOW_QUANTITY: u16 = 100;
+pub const TALLOW_QUANTITY: u32 = 100;
 pub const HEALTH_OUTPUT: u32 = 0x47001745;
 pub const VIGOR_OUTPUT: u32 = 0x47001746;
 pub const MAX_INGREDIENTS: usize = 16;
@@ -187,7 +187,7 @@ pub fn item(definition: u32, id: u64, slot: u16) -> Result<Item, WorldError> {
     })
 }
 
-fn quantity(definition: u32) -> u16 {
+fn quantity(definition: u32) -> u32 {
     if definition == TALLOW {
         TALLOW_QUANTITY
     } else {

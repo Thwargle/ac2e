@@ -18,7 +18,7 @@ void SAC2GameUI::BuildFriends(const FIntRect& Box,const FIntRect& Clip,uint32 Pa
     };
     if(!Net.FriendsEnabled){
         Label(FIntRect(Box.Min+FIntPoint(8,35),Box.Max-FIntPoint(8,8)),
-            TEXT("This connection does not support friend-list synchronization. You can message players with /tell Name, message."));
+            TEXT("Retail GUN friends are unavailable on this connection. Use /tell Name, message to contact a player."));
         return;
     }
     constexpr uint32 AddButton=0xf10bd109,RemoveButton=0x29791999;

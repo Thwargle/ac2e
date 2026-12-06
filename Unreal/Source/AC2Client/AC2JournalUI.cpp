@@ -97,8 +97,10 @@ void SAC2GameUI::BuildJournal()
             const FIntPoint Offset(0,JournalBar.Min.Y+FMath::RoundToInt((JournalBar.Height()-Native.Nodes[J].Rect.Height())*(JournalMaxScroll?float(JournalScroll)/JournalMaxScroll:0))-Native.Nodes[J].Rect.Min.Y);
             for(int32 K=J;K<Native.Nodes.Num();++K){int32 P=K;while(P!=J && Native.Nodes.IsValidIndex(P))P=Native.Nodes[P].Parent;
                 if(P==J){Native.Nodes[K].Rect+=Offset;Native.Nodes[K].Clip=Native.Nodes[K].Rect;Native.Nodes[K].Clip.Clip(JournalBar);}}
-            JournalThumb=Native.Nodes[J].Rect;break;
-        }break;
+            JournalThumb=Native.Nodes[J].Rect;
+            break;
+        }
+        break;
     }
 }
 void SAC2GameUI::DragJournal(float Y)
@@ -147,7 +149,9 @@ bool SAC2GameUI::JournalAction(FName Name)
 }
 void SAC2GameUI::BuildLoot()
 {
-    auto* Net=Mode->Network.Get();if(!Net || Net->LootContainer.IsEmpty())return;
+    auto* Net=Mode->Network.Get();
+    if(!Net || Net->LootContainer.IsEmpty()){DisplayedLootItems.Reset();return;}
+    DisplayedLootItems=Net->LootItems;
     const auto T=[](const TCHAR* S){return FAC2UILayout::Token(S);};
     Native.Visibility.Add(T(TEXT("ExternalContainerField")),true);
     Native.Visibility.Add(T(TEXT("LootAllButton")),true);
@@ -194,7 +198,9 @@ void SAC2GameUI::BuildLoot()
         else for(const auto& Layer:Layers)
             Icons.Add({IconRect,Area,Layer.Image,1,FLinearColor(FColor(Layer.Color))});
         const FName Key(*FString::Printf(TEXT("LootItem%d"),I));Buttons.Add(Key,FSlateRect(R.Min.X,R.Min.Y,R.Max.X,R.Max.Y));
-        Hints.Add(Key,Net->ObjectName(Net->LootItems[I])+TEXT("\nDouble-click to take."));
+        Icons.Last().Quantity=FMath::Max(1,Net->ChestItemQuantity(Item));
+        Hints.Add(Key,Net->ObjectName(Item)+(Net->DepositChestType().IsSet()?
+            TEXT("\nDouble-click to take. Drag to a backpack slot to choose a quantity."):TEXT("\nDouble-click to take.")));
     }
 }
 
@@ -277,6 +283,27 @@ bool SAC2GameUI::SmokeJournalInput(int32 Step,FString& Error)
         }
         if(JournalMaxScroll<=0 || JournalThumb.IsEmpty())return Fail(TEXT("Expanded quest details did not create a scrollable list"));
         if(!Native.Nodes.ContainsByPredicate([](const auto& N){return N.Text.Contains(TEXT("Intended Level:"));}))return Fail(TEXT("Native quest detail template was not formatted"));
+        const uint32 Root=FAC2UILayout::Token(TEXT("QuestField"));
+        const auto Bounds=Native.Bounds(TEXT("QuestField"));
+        const auto OriginalOffset=Native.RootOffsets.FindRef(Root);
+        const auto& Geometry=GetCachedGeometry();
+        const FVector2D LocalHeader(Bounds.Min.X+Bounds.Width()/2,Bounds.Min.Y+12);
+        const auto Header=Geometry.LocalToAbsolute(LocalHeader*Scale);
+        const FVector2D Shift(Bounds.Min.X<80?64:-64,0);
+        auto DragPath=App.LocateWindowUnderMouse(Header,{Window.ToSharedRef()},false);
+        App.RoutePointerDownEvent(DragPath,FPointerEvent(0,Header,Header,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
+        if(DragWindow!=Root)return Fail(TEXT("Expanded quest header did not capture the pointer"));
+        for(int32 I=1;I<=64;++I){
+            const auto Pos=Geometry.LocalToAbsolute((LocalHeader+Shift*(I/64.))*Scale);
+            OnMouseMove(Geometry,FPointerEvent(0,Pos,Header,{EKeys::LeftMouseButton},EKeys::Invalid,0,FModifierKeysState()));
+        }
+        if(Native.Bounds(TEXT("QuestField")).Min!=Bounds.Min)return Fail(TEXT("Pointer samples rebuilt the journal before its next frame"));
+        const auto Release=Geometry.LocalToAbsolute((LocalHeader+Shift)*Scale);
+        App.RoutePointerUpEvent(DragPath,FPointerEvent(0,Release,Release,{},EKeys::LeftMouseButton,0,FModifierKeysState()));
+        if(Native.Bounds(TEXT("QuestField")).Min.X!=Bounds.Min.X+int32(Shift.X))return Fail(TEXT("Journal did not reach its release position"));
+        Native.RootOffsets.Add(Root,OriginalOffset);
+        GConfig->SetVector2D(TEXT("AC2.Windows"),*FString::Printf(TEXT("%08X"),Root),FVector2D(OriginalOffset),GGameUserSettingsIni);
+        GConfig->Flush(false,GGameUserSettingsIni);Rebuild();
         const auto StartThumb=JournalThumb;const auto BeforeScroll=JournalScroll;
         const auto P=GetCachedGeometry().LocalToAbsolute(FVector2D(JournalThumb.Min+JournalThumb.Size()/2)*Scale);
         OnMouseButtonDown(GetCachedGeometry(),FPointerEvent(0,P,P,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));

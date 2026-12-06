@@ -791,6 +791,25 @@ pub(crate) fn hand_parent(spawn: &[u8]) -> Result<(u64, u16), WorldError> {
     Ok((owner, instance))
 }
 
+/// Chest contents are introduced by CreateObject at instance 1, position stamp 0.
+pub(crate) fn contain_chest_item(id: u64) -> Vec<u8> {
+    let mut bytes = ac2_net::protocol::Opcode::CONTAIN.to_le_bytes().to_vec();
+    bytes.extend(id.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes
+}
+
+pub(crate) fn inventory_item_owner(id: u64, instance: u16, stamp: u16, owner: u64) -> Vec<u8> {
+    let mut bytes = ac2_net::protocol::Opcode::UPDATE_INSTANCE_ID_VISUAL.to_le_bytes().to_vec();
+    bytes.extend(id.to_le_bytes());
+    bytes.extend(instance.to_le_bytes());
+    bytes.extend(stamp.to_le_bytes());
+    bytes.extend(0x102u32.to_le_bytes());
+    bytes.extend(owner.to_le_bytes());
+    bytes
+}
+
 pub fn destroy_inventory_item(id: u64, instance: u16) -> Vec<u8> {
     let mut bytes = 0x100c2u32.to_le_bytes().to_vec();
     bytes.extend(id.to_le_bytes());

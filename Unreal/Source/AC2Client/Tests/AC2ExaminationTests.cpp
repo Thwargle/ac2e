@@ -55,7 +55,7 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
             J->SetStringField(TEXT("event"),Type);J->SetStringField(TEXT("id"),Id);return J;};
         auto ReceiveVital=[&](const TCHAR* Id,uint32 Key,int32 Value){auto J=Event(TEXT("quality"),Id);
             J->SetNumberField(TEXT("table"),4);J->SetNumberField(TEXT("key"),Key);J->SetNumberField(TEXT("value"),Value);Net.Handle(J);};
-        auto Profile=[&](const TCHAR* Id,const TCHAR* Name,const TCHAR* Stat){
+        auto Profile=[&](const TCHAR* Id,const TCHAR* Name,const TCHAR* Stat,bool LongProfile=true){
             auto J=Event(TEXT("examination"),Id);TArray<TSharedPtr<FJsonValue>> Nodes;
             auto Row=[&](const FString& Line){
                 auto N=MakeShared<FJsonObject>();N->SetNumberField(TEXT("kind"),0x40000004);
@@ -66,7 +66,7 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
             };
             Row(Name);Row(Stat);
             // Overflow the native panel to exercise retained scroll position.
-            for(int32 I=0;I<40;++I)Row(FString::Printf(TEXT("Description line %d"),I));
+            if(LongProfile)for(int32 I=0;I<40;++I)Row(FString::Printf(TEXT("Description line %d"),I));
             J->SetArrayField(TEXT("nodes"),Nodes);Net.Handle(J);
         };
         auto Shows=[&](const TCHAR* Text){return UI->Native.Nodes.ContainsByPredicate(
@@ -181,6 +181,27 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
             UI->ClosePanels();Due();ReadCommands();
         }
 
+        {
+            FString Error;
+            TestTrue(TEXT("Open native equipment properties"),Mode->CharacterCatalog.Open(Mode->DatDirectory,Error));
+            for(uint32 Did:{0x47000d21u,0x470037d7u}){
+                Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Did);
+                const auto* Helm=Mode->CharacterCatalog.Items.Find(Did);
+                if(!Helm || Helm->Name!=TEXT("Banded Leather Helm"))continue;
+                const TCHAR* Id=TEXT("811");
+                auto Item=MakeUnique<FAC2Network::FObject>();Item->Entity=Did;Item->GroundItem=true;
+                Net.Objects.Add(Id,MoveTemp(Item));UI->InspectTarget(Id);ReadCommands();
+                Profile(Id,TEXT("Banded Leather Helm"),TEXT("Value: 5 coins"),false);Tick();
+                if(Helm->HasArmor)TestTrue(TEXT("Basic examination shows template armor in the HUD"),
+                    Shows(*FString::Printf(TEXT("Armor: %d"),Helm->Armor)));
+                ReceiveVital(Id,0x262,17);
+                Profile(Id,TEXT("Banded Leather Helm"),TEXT("Value: 5 coins"),false);Tick();
+                TestTrue(TEXT("Instance armor overrides basic template armor in the HUD"),Shows(TEXT("Armor: 17")));
+                Profile(Id,TEXT("Banded Leather Helm"),TEXT("Armor: 19"),false);Tick();
+                TestTrue(TEXT("Native formatted armor takes precedence"),Shows(TEXT("Armor: 19")) && !Shows(TEXT("Armor: 17")));
+                Net.Handle(Event(TEXT("remove"),Id));UI->ClosePanels();Due();ReadCommands();
+            }
+        }
         Net.Handle(Event(TEXT("open_examination"),TEXT("303")));
         const FString ForcedCommands=ReadCommands();
         TestEqual(TEXT("Server read-object notice selects its object"),Net.TargetId,FString(TEXT("303")));

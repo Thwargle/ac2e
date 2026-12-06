@@ -82,6 +82,27 @@ pub fn validate_potion(portal: &mut Dat) -> io::Result<Metadata> {
 /// creates the contained object first, then queues this message. Native source
 /// owner fields remain null: this profile does not claim a prior owned item.
 pub fn acquired(owner: u64, item: &Item, metadata: Metadata) -> Result<Vec<u8>, WorldError> {
+    acquired_from(owner,item,metadata,None)
+}
+
+#[derive(Clone,Copy)]
+pub struct CorpseSource {
+    pub container:u64, pub item:u64, pub slot:u32,
+}
+pub fn acquired_from(owner:u64,item:&Item,metadata:Metadata,source:Option<CorpseSource>) -> Result<Vec<u8>,WorldError> {
+    pickup_receipt(owner, item, metadata, source, Pickup::Single)
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum BulkMove { Take, Absorbed, Full, Transmute }
+
+pub(crate) fn bulk_move(owner: u64, item: &Item, metadata: Metadata, source: CorpseSource, action: BulkMove) -> Result<Vec<u8>,WorldError> {
+    pickup_receipt(owner, item, metadata, Some(source), Pickup::Bulk(action))
+}
+
+pub(crate) enum Pickup { Single, Absorbed, Full, Bulk(BulkMove) }
+
+pub(crate) fn pickup_receipt(owner:u64,item:&Item,metadata:Metadata,source:Option<CorpseSource>,action:Pickup) -> Result<Vec<u8>,WorldError> {
     let Location::Bag(slot) = item.location else {
         return Err(WorldError::InvalidValue);
     };
@@ -133,15 +154,83 @@ pub fn acquired(owner: u64, item: &Item, metadata: Metadata) -> Result<Vec<u8>, 
         fields[48] = u32::from(item.quantity);
     }
     let mut tags = ACQUIRE_TAGS;
-    // Retained pickup captures exercise slot zero only (tag 2). Nonzero bag
-    // indices use the same package's uint fields as native move acknowledgments;
-    // matching-client nonzero-slot acquisition acceptance remains unverified.
+    if let Some(source)=source {
+        fields[12]=20;
+        for index in [16,36] {
+            fields[index]=source.container as u32;
+            fields[index+1]=(source.container>>32) as u32;
+        }
+        // AC2E allocates a durable bag IID at claim time. Preserve the former
+        // corpse IID as itemID and report the owned IID in splitItemID.
+        fields[44]=source.item as u32;
+        fields[45]=(source.item>>32) as u32;
+        fields[1]=source.slot;tags[1]=4;
+        if source.item!=item.id {fields[39]=source.slot;}
+    }
+    // The bulk path below uses signed slots even at destinations 66 and 78.
     if slot != 0 {
         tags[24] = 4;
         tags[50] = 4;
     }
     if fields[48] != 0 {
         tags[48] = 4;
+    }
+    if matches!(action, Pickup::Absorbed | Pickup::Bulk(BulkMove::Absorbed)) {
+        // Icefire #184850: Use absorbed the source. The destination IID
+        // is named by the following quantity update, not by the receipt.
+        fields[0] = 1;
+        fields[28] = 0;
+        fields[29] = 0;
+        fields[41] = 0;
+        fields[48] = item.quantity;
+        fields[50] = u32::MAX;
+        tags[28] = 0x82;
+        tags[48] = 4;
+        tags[50] = 2;
+    } else if matches!(action, Pickup::Full) {
+        fields[0] = 1;
+        // Single Use failures in 589419aa #3814 and #26284 carry the
+        // one-past-the-end backpack slot and keep the single-move flag (41).
+        for index in [11, 24, 50] {
+            fields[index] = u32::from(BAG_SLOTS);
+            tags[index] = 2;
+        }
+        fields[25] = item.quantity;
+        fields[40] = 1085;
+        if item.stack_limit > 1 {
+            tags[25] = 4;
+            fields[48] = item.quantity;
+            tags[48] = 4;
+        }
+    }
+    if let (Pickup::Bulk(action), Some(source)) = (action, source) {
+        // Bulk type 20 uses different flags and typed slot fields than single Use.
+        let full = action == BulkMove::Full;
+        let money = action == BulkMove::Transmute;
+        let to = if full {u32::from(BAG_SLOTS)} else if money {0} else {u32::from(slot)};
+        fields[0] = u32::from(full);
+        fields[13] = 1;
+        fields[14] = u32::from(money);
+        fields[25] = if full {item.quantity} else {0};
+        fields[31] = 1;
+        fields[39] = source.slot;
+        fields[40] = if full {1085} else {0};
+        fields[41] = 0;
+        fields[42] = 1;
+        fields[43] = u32::from(money);
+        fields[46] = 1;
+        for i in [11,24,50] {fields[i]=to; tags[i]=2;}
+        tags[39]=4;
+        tags[44]=0x84;
+        if action == BulkMove::Absorbed {
+            fields[0]=1;
+            fields[50]=u32::MAX;
+        }
+        if item.stack_limit>1 {
+            fields[48]=item.quantity;
+            if action != BulkMove::Absorbed { tags[25]=4; }
+            tags[48]=4;
+        }
     }
     let mut args = Vec::with_capacity(284);
     for value in [5u32, 1, 1, 0x44000100, 0, 0x01f80000, 51] {
@@ -163,4 +252,72 @@ pub fn removed(item: u64) -> Result<Vec<u8>, WorldError> {
         return Err(WorldError::InvalidValue);
     }
     crate::script::private_call(REMOVE, &crate::script::identity(item))
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+
+    #[test]
+    fn single_full_backpack_matches_legions_capacity_receipt() {
+        use ac2_net::protocol::{PackValue, PackedEntry, unpack_values};
+
+        fn root(wire: &[u8]) -> (Vec<u32>, Vec<u8>) {
+            let [PackValue::Reference(r)] = &unpack_values(&wire[12..]).unwrap()[..] else { panic!("move descriptor") };
+            let PackedEntry::Heap { object, .. } = &r.entries[0] else { panic!("descriptor root") };
+            (object.slots.clone(), object.tags.clone())
+        }
+        let (mut expected, tags) = root(include_bytes!("../tests/fixtures/legions-single-pickup-full.bin"));
+        let iid = |i: usize| u64::from(expected[i]) | u64::from(expected[i + 1]) << 32;
+        let mut item = potion(iid(44), 0);
+        item.definition = expected[22];
+        item.stack_limit = 1;
+        let source = CorpseSource { container: iid(16), item: item.id, slot: expected[1] };
+        let metadata = Metadata { icon: expected[6], physical: expected[38], implement: None, equipment: None };
+        let wire = pickup_receipt(iid(2), &item, metadata, Some(source), Pickup::Full).unwrap();
+        // The captured item's optional appearance object has a VM-local handle.
+        expected[30] = u32::MAX;
+        assert_eq!(root(&wire), (expected, tags));
+    }
+
+    #[test]
+    fn container_pickup_merges_match_icefire_receipts() {
+        let capture = include_bytes!("../tests/fixtures/container-pickup-merges.bin");
+        for (index, wire) in capture.chunks_exact(296).enumerate() {
+            let word = |n:usize| u32::from_le_bytes(wire[40+4*n..44+4*n].try_into().unwrap());
+            let iid = |n| u64::from(word(n)) | (u64::from(word(n+1)) << 32);
+            let item = Item { id:iid(44), definition:word(22), visual:0x1f000001, quantity:word(26),
+                stack_limit:100, equipment_mask:0, location:Location::Bag(0), roll:None };
+            let source = CorpseSource {container:iid(16),item:item.id,slot:word(1)};
+            let info = Metadata {implement:None,icon:word(6),physical:word(38),equipment:None};
+            let action = if index==0 {Pickup::Absorbed} else {Pickup::Bulk(BulkMove::Absorbed)};
+            let mut actual = pickup_receipt(iid(2),&item,info,Some(source),action).unwrap();
+            actual[20..24].copy_from_slice(&wire[20..24]);
+            assert_eq!(actual,wire);
+        }
+        assert_eq!(capture.len(),2*296);
+    }
+
+    // First three receipts are ordinals 2780, 2799 and 2823 of 589419aa…98b4.
+    // The fourth is ordinal 52 of d0a37a25…da27. Icefire uses the same
+    // move layouts in 113a731d…91e3 #1281 and 323db4f9…a2b2 #15972.
+    #[test]
+    fn type_20_bulk_moves_match_recorded_receipts() {
+        let packets=include_str!("../tests/fixtures/bulk-item-moves.hex");
+        let actions=[BulkMove::Take, BulkMove::Full, BulkMove::Full, BulkMove::Transmute, BulkMove::Transmute, BulkMove::Take];
+        assert_eq!(packets.lines().count(), actions.len());
+        for (line, action) in packets.lines().zip(actions) {
+            let wire:Vec<_>=(0..line.len()).step_by(2).map(|i|u8::from_str_radix(&line[i..i+2],16).unwrap()).collect();
+            let field=|i:usize|u32::from_le_bytes(wire[40+4*i..44+4*i].try_into().unwrap());
+            let iid=|i|u64::from(field(i)) | (u64::from(field(i+1))<<32);
+            let item=Item {id:iid(28), definition:field(22), visual:0x1f000001, equipment_mask:0, quantity:field(26),
+                stack_limit:if field(48)>0 {100} else {1},
+                location:Location::Bag(if action==BulkMove::Take {field(24) as u16} else {0}), roll:None};
+            let source=CorpseSource{container:iid(16),item:iid(44),slot:field(39)};
+            let metadata=Metadata{implement:None,icon:field(6),physical:field(38),equipment:None};
+            let mut actual=bulk_move(iid(2),&item,metadata,source,action).unwrap();
+            actual[20..24].copy_from_slice(&wire[20..24]); // VM-local root handle
+            assert_eq!(actual,wire);
+        }
+    }
 }

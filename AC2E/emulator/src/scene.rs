@@ -526,9 +526,19 @@ impl Scene {
         let wire=self.content.toggle_door(target)?;
         Ok(self.bodies.keys().filter(|id|self.receives(**id,target)).map(|id|Delivery{recipient:*id,data:wire.clone()}).collect())
     }
+    pub fn reachable_chest_capacity(&self, player:u64, chest:u64) -> Option<usize> {
+        let crate::services::Service::Chest{locked:false,max_items}=self.examination_content(player,chest)?.service? else{return None};
+        let bound=crate::store::CHEST_ITEM_LIMIT;
+        self.combat_distance(player,chest).filter(|d|*d<=4.).map(|_|max_items.map_or(bound,|n|bound.min(n as usize)))
+    }
+    pub fn viewed_chest(&self, player:u64) -> Option<u64> {
+        self.chest_viewers.get(&player).copied().filter(|chest|self.reachable_chest_capacity(player,*chest).is_some())
+    }
+    pub fn other_chest_viewers(&self, chest:u64, player:u64) -> impl Iterator<Item=u64> + '_ {
+        self.chest_viewers.keys().copied().filter(move |id|*id!=player && self.viewed_chest(*id)==Some(chest))
+    }
     pub fn open_chest(&mut self,observer:u64,target:u64)->std::io::Result<Vec<Delivery>> {
-        if self.examination_content(observer,target).and_then(|o|o.service)!=Some(crate::services::Service::Chest{locked:false})
-            || !self.combat_distance(observer,target).is_some_and(|d|d<=4.) {
+        if self.reachable_chest_capacity(observer,target).is_none() {
             return Err(std::io::Error::other("Chest is locked, unavailable or out of reach."));
         }
         if self.chest_viewers.get(&observer)==Some(&target){return Ok(Vec::new());}
@@ -1049,7 +1059,7 @@ mod tests {
     #[test]
     fn chest_state_has_multiple_viewers_late_observers_and_departure_cleanup() {
         let id=crate::content::NAMESPACE+1;let home=Placement::HUMAN_START;
-        let mut scene=Scene::with_content(crate::content::Content::fixture(id,home,Some(crate::services::Service::Chest{locked:false})));
+        let mut scene=Scene::with_content(crate::content::Content::fixture(id,home,Some(crate::services::Service::Chest{locked:false,max_items:Some(40)})));
         scene.enter(body(1,home.cell)).unwrap();scene.enter(body(2,home.cell)).unwrap();
         let open=scene.open_chest(1,id).unwrap();assert_eq!(open.len(),2);
         assert!(open.iter().all(|e|e.data[16..20]==crate::services::OPEN_MODE.to_le_bytes()));

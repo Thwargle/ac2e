@@ -459,13 +459,13 @@ mod tests {
         *p = out.professions;
         Ok(out.rewards)
     }
-    fn stone(id: u64, slot: u16, quantity: u16) -> Item {
+    fn stone(id: u64, slot: u16, quantity: u32) -> Item {
         Item {
             id,
             definition: STONE,
             visual: 0x1f000434,
             quantity,
-            stack_limit: u16::MAX,
+            stack_limit: crate::professions::stack_limit(STONE).expect("catalog material"),
             equipment_mask: 0,
             location: Location::Bag(slot),
             roll: None,

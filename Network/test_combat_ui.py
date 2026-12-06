@@ -21,13 +21,14 @@ def main():
     with content.open('a') as fixture:
         fixture.write('8140000000030700\t4700157e\t1f000d75\t02990109\t58\t238\t-44.606205\t1\t0\t0\t0\t-\n')
     env = dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='1')
+    env.setdefault('AC2_SMOKE_USER_SETTINGS', str(directory / 'GameUserSettings.ini'))
     # The passive Idol only retaliates after a hit. Keep its damage harmless,
     # but allow a reply before the player's ranged attacks kill it. A ten-second
     # attack interval can no longer exercise retaliation after passive aggro was fixed.
     # Damage/cadence are isolated test balance, not production creature rules.
     rules=directory/'encounters.tsv'
     rules.write_text((ROOT/'AC2E/emulator/content/development-encounters.tsv').read_text().replace(
-        'npc\t470007d1\t60\t6\t1500', 'npc\t470007d1\t60\t1\t1000'))
+        'npc\t470007d1\t60\t6\t1500', 'npc\t470007d1\t180\t1\t1000'))
     if '--mouse' in os.sys.argv:
         env['AC2_MOUSE_SMOKE'] = '1'
     if '--gameplay' in os.sys.argv:
@@ -69,9 +70,9 @@ def main():
         if '--mouse' in os.sys.argv:
             assert all(f'AC2 mouse controls step {step} passed' in client for step in range(10))
         report = {'result': 'PASS', 'directory': str(directory), 'equipped_magic': '--gameplay' in os.sys.argv,
-            'checks': ['native start/stop mouse buttons and ghosted states', 'Z toggles server and avatar stance',
+            'checks': ['native start/stop mouse buttons and ghosted states', 'combat toggle and peace binding update server and avatar stance',
                 'chat focus isolation and restored attack key', 'missing-target feedback',
-                'world creature mouse selection', 'server attack/hit/death animations, damage and native corpse loot window']}
+                ('world creature selection' if '--gameplay' in os.sys.argv else 'world creature double-click starts the fight'), 'server attack/hit/death animations, damage and native corpse loot window']}
         if '--gameplay' in os.sys.argv:
             report['checks'] += ['native portal hull picking', 'placed NPC foot alignment',
                 'mouse double-click replaces equipped weapons', 'native layered item icons and tooltip screenshot',
@@ -81,7 +82,7 @@ def main():
                 'selection follows item identity across recreation and reordering']
         if '--mouse' in os.sys.argv:
             report['checks'] += ['DAT usage cursor and pixel hotspot', 'native server examination in the DAT panel',
-                'double-click use without attacking', 'world zoom and panel scroll isolation',
+                'single-click selects without attacking', 'world zoom and panel scroll isolation',
                 'visible default cursor and inert Alt/middle capture toggles', 'camera orbit preserves network heading',
                 'native mouse-look crosshair and center inspection', 'wheel first/third-person transitions',
                 'held LMB orbit, RMB steer, both-button walking and capture-loss cleanup']

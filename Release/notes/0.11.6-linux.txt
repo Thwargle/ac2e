@@ -1,0 +1,5 @@
+AC2:Unreal 0.11.6 for Linux x86_64
+
+Choose an AC2E or Icefire server and sign in to create, select, enter, or delete a character. The client clears the roster on disconnect and waits for the server to confirm character deletion.
+
+Existing offline character files stay on disk. The game no longer reads them, so a damaged offline save cannot block Enter World on Icefire.

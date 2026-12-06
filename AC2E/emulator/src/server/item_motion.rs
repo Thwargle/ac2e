@@ -20,7 +20,6 @@ pub(super) fn begin(peer:&mut Peer,character:u64,action:Action,store:&Store,
     let origin=scene.player_placement(character).ok_or_else(||invalid("Wait until you arrive."))?;
     match &action {
         Action::Drop(request)=>{
-            if request.landblock!=origin.cell&0xffff0000 {return Err(invalid("Your destination has changed."));}
             request.moved.checked_command(character,&saved.inventory).map_err(other)?;
             let drop=store.drop_candidate(&peer.session.account,character,request.moved.item,origin)?;
             scene.validate_drop(&drop)?;
@@ -36,11 +35,14 @@ pub(super) fn begin(peer:&mut Peer,character:u64,action:Action,store:&Store,
             if *player!=character || !scene.combat_distance(character,*container).is_some_and(|d|d<=4.) {
                 return Err(invalid("Move within four meters of your loot."));
             }
-            let reward=loot.get(*container,character,now).ok_or_else(||invalid("No loot is available to your character."))?;
-            if reward.items.is_empty() || item.is_some_and(|id|!reward.items.iter().any(|i|i.id==id)) {
-                return Err(invalid("That item is no longer in the container."));
+            let placed = item.is_none() && matches!(scene.examination_content(character,*container).and_then(|o|o.service), Some(crate::services::Service::Chest{..}));
+            if !placed {
+                let reward=loot.get(*container,character,now).ok_or_else(||invalid("No loot is available to your character."))?;
+                if reward.items.is_empty() || item.is_some_and(|id|!reward.items.iter().any(|i|i.id==id)) {
+                    return Err(invalid("That item is no longer in the container."));
+                }
+                if item.is_some() && saved.inventory.free_slot().is_none(){return Err(invalid("Your backpack is full."));}
             }
-            if saved.inventory.free_slot().is_none(){return Err(invalid("Your backpack is full."));}
         },
         Action::Loot(_)=>return Err(invalid("This action has no pickup animation.")),
     }

@@ -50,7 +50,6 @@ class SAC2CharacterUI : public SCompoundWidget
     virtual FReply OnKeyDown(const FGeometry &, const FKeyEvent &) override;
     virtual void Tick(const FGeometry&, double, float) override;
     void Shutdown();
-    bool SmokeCreate(FString &Error);
     void SmokeEnter(){Enter();}
     EScreen CurrentScreen() const {return Screen;}
     bool SmokePreview(int32 Index);
@@ -68,6 +67,9 @@ class SAC2CharacterUI : public SCompoundWidget
     bool WaitingForAvatarAnimation() const { return PendingAvatar!=INDEX_NONE; }
 
   private:
+#if WITH_DEV_AUTOMATION_TESTS
+    friend class FAC2ServerCharacterManagementTest;
+#endif
     TWeakObjectPtr<AAC2GameMode> Mode;
     TWeakObjectPtr<AAC2Portrait> Portrait, Lineup, Selection;
     FSlateBrush SelectionBrush;
@@ -123,5 +125,4 @@ class SAC2CharacterUI : public SCompoundWidget
     void ResetAppearance();
     void Create();
     void Enter();
-    bool Persist(const FAC2CharacterStore &Previous);
 };

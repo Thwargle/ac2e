@@ -22,7 +22,7 @@ FString FAC2Network::ReplacementTarget(const FString& Excluded)
     FString Best;double BestDistance=MAX_dbl;uint64 BestId=MAX_uint64;
     for(const auto& Entry:Objects){
         const auto& O=*Entry.Value;
-        if(Entry.Key==Excluded || !Targetable(Entry.Key,O) || O.Health==0 ||
+        if(Entry.Key==Excluded || !Targetable(Entry.Key,O) || O.Dead || O.Health==0 ||
            (!O.Summoner.IsEmpty() && O.Summoner!=TEXT("0")) ||
            Fellows.ContainsByPredicate([&](const auto& F){return F.Id==Entry.Key;}))continue;
         if(((O.Cell&0xffff)>64)!=Indoors || (Indoors && (O.Cell>>16)!=(Cell>>16)))continue;

@@ -38,7 +38,13 @@ pub mod equipment;
 pub mod examination;
 pub mod groups;
 pub mod room_chat;
+#[cfg(test)]
 pub mod gun;
+#[cfg(not(test))]
+pub mod gun {
+    pub use ac2_gun_friends::element::Elem;
+    pub mod native;
+}
 pub mod interaction;
 pub mod inventory;
 mod totem;

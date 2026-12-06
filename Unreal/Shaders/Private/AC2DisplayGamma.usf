@@ -1,0 +1,13 @@
+#include "/Engine/Private/Common.ush"
+
+Texture2D LinearScene;
+SamplerState LinearSceneSampler;
+float InverseDisplayGamma;
+
+float4 MainPS(noperspective float4 UVAndScreenPos : TEXCOORD0) : SV_Target0
+{
+    // The game disables eye adaptation. Match UE's SDR gamma-only transfer on
+    // pre-exposed scene RGB. Slate composites its already authored UI afterward.
+    float4 color = LinearScene.SampleLevel(LinearSceneSampler, UVAndScreenPos.xy, 0);
+    return float4(pow(max(0, color.rgb * View.OneOverPreExposure), InverseDisplayGamma), color.a);
+}

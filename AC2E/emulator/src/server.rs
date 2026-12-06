@@ -43,11 +43,9 @@ mod recall;
 mod portal;
 mod logout;
 mod specialties;
-mod friends;
 #[cfg(test)]
 mod attack_tests;
 struct Peer {
-    friends: friends::Subscription,
     client_version: String,
     session: Session,
     transport: Transport,
@@ -193,7 +191,10 @@ impl Peer {
         self.validate_scene_space(events.len(), events.iter().map(Vec::len).sum())
     }
     fn validate_scene_space(&self, count: usize, bytes: usize) -> io::Result<usize> {
-        if self.scene_outbox.len().saturating_add(count) > 1024 {
+        // A full chest can produce four messages per sale plus two closing
+        // messages. Only an empty queue may admit a batch larger than 1024.
+        let limit = 1024.max(count.min(4 * crate::store::CHEST_ITEM_LIMIT + 2));
+        if self.scene_outbox.len().saturating_add(count) > limit {
             return Err(invalid("scene batch event limit"));
         }
         self.scene_bytes.checked_add(bytes)
@@ -661,7 +662,9 @@ fn examine_target(
         if let Some(tool)=crate::harvesting::tool(item.definition){lines.push(format!("Tool durability: {} / {}. Select a resource or corpse and double-click the tool.",tool.durability.saturating_sub(crate::harvesting::wear(profession,item)),tool.durability));}
         return names.item_response(target, item.definition, &lines).map_err(other);
     }
-    if let Some(item)=loot.inspect_item(target,character,now,|container|scene.can_observe(character,container)&&scene.combat_distance(character,container).is_some_and(|d|d<=4.)) {
+    let stored=scene.viewed_chest(character).and_then(|chest|store.chests.get(&chest))
+        .and_then(|items|items.iter().find(|item|item.id==target));
+    if let Some(item)=stored.or_else(||loot.inspect_item(target,character,now,|container|scene.can_observe(character,container)&&scene.combat_distance(character,container).is_some_and(|d|d<=4.))) {
         let mut lines=names.item_lines(item,"In the loot container.");
         lines.push("Double-click to pick up.".into());
         return names.item_response(target,item.definition,&lines).map_err(other);
@@ -686,7 +689,7 @@ fn examine_target(
             lines.push(match service {
                 Service::Vendor=>"Vendor. Double-click nearby to trade.",
                 Service::Door{locked:true}=>"Locked door.",Service::Door{locked:false}=>"Door. Double-click nearby to open or close.",
-                Service::Chest{locked:true}=>"Locked chest.",Service::Chest{locked:false}=>"Chest. Double-click nearby to open.",
+                Service::Chest{locked:true,..}=>"Locked chest.",Service::Chest{locked:false,..}=>"Chest. Double-click nearby to open.",
                 Service::Sign=>"Sign. Double-click to read.",
             }.into());
         }
@@ -1651,15 +1654,24 @@ fn item_service_transaction(
 fn item_service_transaction_quest(peer:&mut Peer,character:u64,items:&[crate::inventory::Command],changes:&[crate::progression::Command],completion:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,supplies:bool,practice:bool)->io::Result<Vec<crate::scene::Delivery>> {
     item_service_transaction_profile(peer,character,items,changes,completion,store,scene,metadata,supplies,practice,None,None,None,None,None,None,None)
 }
+struct ServiceCompletion {
+    events:Vec<Vec<u8>>,
+    corpse:Option<crate::item_services::CorpseSource>,
+    bulk:bool,
+}
+impl From<Vec<Vec<u8>>> for ServiceCompletion {
+    fn from(events:Vec<Vec<u8>>)->Self {Self{events,corpse:None,bulk:false}}
+}
 fn item_service_transaction_profile(
     peer: &mut Peer, character: u64,
     items: &[crate::inventory::Command], changes: &[crate::progression::Command],
-    mut completion: Vec<Vec<u8>>, store: &mut Store, scene: &mut crate::scene::Scene,
+    completion: impl Into<ServiceCompletion>, store: &mut Store, scene: &mut crate::scene::Scene,
     metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>, supplies: bool, practice: bool, shelter:Option<crate::quests::Command>, profession:Option<&crate::professions::Change>, arwic:Option<(crate::arwic_mines::Action,u64)>, nature:Option<(crate::nature_gathering::Action,u64)>,
     windmill:Option<(crate::windmill::Action,u64)>,
     esper:Option<(crate::esper_camp::Action,u64)>,
     notebook:Option<(crate::warder_notebook::Action,u64)>,
 ) -> io::Result<Vec<crate::scene::Delivery>> {
+    let ServiceCompletion {events:mut completion,corpse,bulk} = completion.into();
     let saved = &store.characters[&character];
     if !scene.can_observe(character, character) || !saved.progression.alive() || peer.combat {
         return Err(invalid(
@@ -1687,7 +1699,10 @@ fn item_service_transaction_profile(
         changes,
         first,
     )?};
-    let mut events = Vec::new();
+    // The recorded Scout acknowledgement precedes her potion grants.
+    let mut events = if shelter==Some(crate::quests::Command::ShelterTool) {
+        std::mem::take(&mut completion)
+    } else { Vec::new() };
     let mut removed = Vec::new();
     let mut granted = Vec::new();
     for command in items {
@@ -1722,7 +1737,11 @@ fn item_service_transaction_profile(
                     .map_err(other)?;
                 events
                     .push(world::create_inventory_item(item, character, instance).map_err(other)?);
-                events.push(crate::item_services::acquired(character, item, info).map_err(other)?);
+                let receipt=match corpse {
+                    Some(source) if bulk => crate::item_services::bulk_move(character,item,info,source,crate::item_services::BulkMove::Take),
+                    source => crate::item_services::acquired_from(character,item,info,source),
+                };
+                events.push(receipt.map_err(other)?);
                 granted.push((item.id, instance));
             }
             _ => return Err(invalid("Unsupported item service transition.")),
@@ -1733,6 +1752,9 @@ fn item_service_transaction_profile(
         events.push(crate::ui::skills_state(&saved.skills, &state).map_err(other)?);
     }
     events.append(&mut completion);
+    if shelter.is_none() {
+        events.extend(saved.quests.shelter_inventory_update(&saved.inventory,&bag).map_err(other)?);
+    }
     if supplies {
         let next = crate::quests::validate_supplies_exchange(&saved.quests, &saved.inventory, items, changes, first.ok_or_else(|| invalid("Missing supply reward identity"))?)?;
         events.extend(next.updates_since(&saved.quests).map_err(other)?);
@@ -1745,7 +1767,7 @@ fn item_service_transaction_profile(
     if let Some(command)=shelter {
         let (expected_items,expected_changes,next)=crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
         if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&expected_items) || crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&expected_changes) {return Err(invalid("Shelter exchange differs from canonical plan"));}
-        events.extend(next.updates_since(&saved.quests).map_err(other)?);
+        events.extend(next.updates_with_inventory(&saved.quests,Some(&bag)).map_err(other)?);
         events.push(script::chat(crate::shelter::guidance(next.shelter_phase()),1).map_err(other)?);
     }
     if let Some((action,time))=arwic {
@@ -1881,23 +1903,52 @@ fn group_publish(
 // Placements are discovered from the live scene, not a fixed list of IIDs.
 const TRAINING_MENTOR_ENTITY: u32 = crate::training_dialogue::MENTOR_ENTITY;
 
-fn use_shelter_guide(peer:&mut Peer,character:u64,target:u64,store:&mut Store,
+fn use_shelter_guide(peer:&mut Peer,character:u64,target:u64,gift:Option<&crate::inventory_request::GiveRequest>,store:&mut Store,
     scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,now:u64)->io::Result<Vec<crate::scene::Delivery>> {
     if peer.combat || !store.characters[&character].progression.alive() {return Err(invalid("Speak to the Shelter guides while alive and out of combat."));}
     let npc=scene.examination_content(character,target).ok_or_else(||invalid("Shelter guide is not visible."))?;
     let saved=&store.characters[&character];
+    if let Some(request)=gift {
+        if request.owner!=character {return Err(invalid("This gift does not belong to your character."));}
+        let offered=saved.inventory.items().find(|i|i.id==request.item)
+            .ok_or_else(||invalid("The offered item is no longer in your backpack."))?;
+        if offered.definition!=crate::shelter::TOOL {
+            return Err(invalid("This recipient does not accept that item."));
+        }
+        if npc.entity!=crate::shelter::SCOUT {return Err(invalid("Give the Imbued Digging Tool to the Shelter Scout."));}
+        if saved.quests.shelter_phase()!=3 {return Err(invalid(crate::shelter::guidance(saved.quests.shelter_phase())));}
+        if request.quantity!=1 || crate::shelter::owned(&saved.inventory,crate::shelter::TOOL)!=Some(request.item)
+            || offered.location!=crate::inventory::Location::Bag(request.slot) {
+            return Err(invalid("The Imbued Digging Tool must be in the selected backpack slot."));
+        }
+    }
     let (table,key,command)=if npc.entity==crate::shelter::SCOUT && saved.quests.shelter_phase()==3 && crate::shelter::owned(&saved.inventory,crate::shelter::TOOL).is_some() {
         (0x2500164b,0x11ded2d4,Some(crate::quests::Command::ShelterTool))
     } else {crate::shelter::introduction(&saved.quests,npc.entity).ok_or_else(||invalid("Complete the previous Shelter objective first."))?};
-    let mut events=vec![npc_use_completion(character,target,scene)?,crate::shelter::text(table,key).map_err(other)?];
-    peer.admit_npc_dialogue(now)?;
+    let mut events=Vec::new();
+    let (player_placement,distance)=npc_use_reach(character,target,scene)?;
+    if let Some(request)=gift {
+        let profile=metadata.get(&crate::shelter::TOOL).copied().flatten().ok_or_else(||invalid("Missing digging tool metadata."))?;
+        events.push(request.completion(crate::shelter::TOOL,profile).map_err(other)?);
+    } else {
+        peer.admit_npc_dialogue(now)?;
+        events.push(crate::interaction::success(character,target,player_placement,distance).map_err(other)?);
+    }
+    if npc.entity==crate::shelter::SCOUT {
+        // HearTell carries the localized line, localized speaker name, and the actual NPC instance.
+        let mut args=script::integer(0);
+        args.extend(script::localized(table,key).map_err(other)?);
+        args.extend(script::localized(table,0xa8607cec).map_err(other)?);
+        args.extend(script::identity(target));
+        events.push(script::private_call(crate::interaction::NPC_SPEECH,&args).map_err(other)?);
+    } else {events.push(crate::shelter::text(table,key).map_err(other)?);}
     if let Some(command)=command.filter(|c|crate::shelter::exchange(*c)) {
         let (items,rewards,_)=crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
         return item_service_transaction_profile(peer,character,&items,&rewards,events,store,scene,metadata,false,false,Some(command),None,None,None,None,None,None);
     }
     if let Some(c)=command {
         let next=saved.quests.apply(&c).map_err(other)?;
-        events.extend(next.updates_since(&saved.quests).map_err(other)?);
+        events.extend(next.updates_with_inventory(&saved.quests,Some(&saved.inventory)).map_err(other)?);
         if next.shelter_phase() != saved.quests.shelter_phase() {
             events.push(script::chat(crate::shelter::guidance(next.shelter_phase()),1).map_err(other)?);
         }
@@ -1937,11 +1988,7 @@ fn finish_shelter_glyph(peer:&mut Peer,character:u64,item:u64,target:u64,complet
     peer.motion=Some(prepared.motion);peer.target=None;peer.last_world_use_ms=Some(now);Ok(updates)
 }
 
-fn npc_use_completion(
-    owner: u64,
-    target: u64,
-    scene: &crate::scene::Scene,
-) -> io::Result<Vec<u8>> {
+fn npc_use_reach(owner:u64,target:u64,scene:&crate::scene::Scene)->io::Result<(Placement,f32)> {
     let player = scene
         .player_placement(owner)
         .ok_or_else(|| invalid("Player is not ready."))?;
@@ -1952,6 +1999,10 @@ fn npc_use_completion(
     let Some(distance) = distance else {
         return Err(invalid("Move within four metres of the NPC."));
     };
+    Ok((player,distance))
+}
+fn npc_use_completion(owner:u64,target:u64,scene:&crate::scene::Scene)->io::Result<Vec<u8>> {
+    let (player,distance)=npc_use_reach(owner,target,scene)?;
     crate::interaction::success(owner, target, player, distance).map_err(other)
 }
 fn npc_interaction_events(owner: u64, target: u64, scene: &crate::scene::Scene,
@@ -2375,16 +2426,17 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
     if !store.characters[&character].progression.alive() || !scene.combat_distance(character,container).is_some_and(|d|d<=4.) {
         return Err(invalid("Move within four meters of the defeated creature to loot it."));
     }
-    if let Some(crate::services::Service::Chest{locked})=scene.examination_content(character,container).and_then(|o|o.service) {
+    if let Some(crate::services::Service::Chest{locked,..})=scene.examination_content(character,container).and_then(|o|o.service) {
         if locked{return Err(invalid("This chest requires a key or quest condition."));}
         if matches!(request,Request::Open(_)) {
-            let events=vec![crate::loot::opened(container,None).map_err(other)?,
-                script::chat("This chest has no configured contents.",1).map_err(other)?];
+            let contents=store.chests.get(&container).map_or(&[][..],Vec::as_slice);
+            let mut events=vec![crate::loot::opened_items(container,&contents.iter().map(|i|i.id).collect::<Vec<_>>()).map_err(other)?];
+            for item in contents {events.push(world::create_inventory_item(item,container,1).map_err(other)?);}
             peer.validate_scene_batch(&events)?;
             let updates=scene.open_chest(character,container)?;
             peer.queue_ordered_batch(events)?;return Ok(updates);
         }
-        return Err(invalid("No loot is available in this chest."));
+        return placed_chest_bulk(peer, character, request, container, store, scene, metadata, &loot.catalog);
     }
     let reward=loot.get(container,character,now).ok_or_else(||invalid("No loot is available to your character."))?;
     let saved = &store.characters[&character];
@@ -2395,25 +2447,25 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
     }
     let pending=reward.items;
     if matches!(request,Request::Open(_)){
-        let mut events=pending.iter().map(|item|world::create_inventory_item(item,container,1).map_err(other)).collect::<io::Result<Vec<_>>>()?;
-        events.push(crate::loot::opened_items(container,&pending.iter().map(|i|i.id).collect::<Vec<_>>()).map_err(other)?);
+        let mut events=vec![crate::loot::opened_items(container,&pending.iter().map(|i|i.id).collect::<Vec<_>>()).map_err(other)?];
+        for item in &pending {events.push(world::create_inventory_item(item,container,1).map_err(other)?);}
         peer.queue_ordered_batch(events)?;
         return scene.close_chest(character,None);
     }
     if let Request::Transmute{player,..}=request {
         if player!=character{return Err(invalid("Loot request does not match this container."));}
-        let eligible=pending.iter().filter_map(|i|crate::merchants::sale_value(i).map(|(_,price)|(i.id,price*u32::from(i.quantity)))).collect::<Vec<_>>();
-        if eligible.is_empty(){return Err(invalid("No items in this container can be transmuted."));}
-        let total=eligible.iter().map(|(_,price)|price).sum();
-        let remaining=pending.iter().filter(|i|!eligible.iter().any(|(id,_)|*id==i.id)).map(|i|i.id).collect::<Vec<_>>();
-        let mut completion=eligible.iter().map(|(id,_)|world::destroy_inventory_item(*id,1)).collect::<Vec<_>>();
-        completion.push(if remaining.is_empty(){crate::loot::closed(container)}else{crate::loot::opened_items(container,&remaining)}.map_err(other)?);
-        completion.push(script::chat(&format!("Loot transmuted for {total} gold."),1).map_err(other)?);
-        // Journal the award before removing any corpse items. Quest and unknown
-        // item profiles have no sale value and remain in the container.
-        let updates=item_service_transaction(peer,character,&[],&[crate::progression::Command::AwardGold(total)],completion,store,scene,metadata)?;
-        for (id,_) in eligible{loot.claimed(container,id);}
-        return Ok(updates);
+        if pending.is_empty() {return Err(invalid("No items in this container can be transmuted."));}
+        let (sales,total,status)=loot.catalog.transmute_items(&pending)?;
+        let taken:Vec<_>=sales.iter().map(|&(id,_)|id).collect();
+        let remaining=pending.iter().filter(|i|!taken.contains(&i.id)).map(|i|i.id).collect::<Vec<_>>();
+        let mut completion=transmute_events(character,container,&pending,&sales,&saved.progression,metadata)?;
+        completion.push(crate::loot::bulk_done(container,player,&taken,&remaining,Some(total),status).map_err(other)?);
+        completion.push(crate::ui::backpack_contents(&saved.inventory).map_err(other)?);
+        peer.validate_scene_batch(&completion)?;
+        if total>0 {store.progression_command(&peer.session.account,character,crate::progression::Command::AwardGold(total))?;}
+        for id in taken {loot.claimed(container,id);}
+        peer.queue_ordered_batch(completion)?;
+        return Ok(Vec::new());
     }
     let Request::Take{player,item,..}=request else {unreachable!()};
     if player!=character || item.is_some_and(|id|!pending.iter().any(|i|i.id==id)){return Err(invalid("Loot request does not match this container."));}
@@ -2422,6 +2474,13 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
     let mut take = Vec::new();
     let mut withheld = None;
     for candidate in pending.iter().filter(|i|item.is_none_or(|id|id==i.id)) {
+        if matches!(candidate.definition,crate::shelter::TOOL|crate::shelter::GLYPH) {
+            let entity = if candidate.definition==crate::shelter::TOOL {crate::shelter::DIGGER} else {crate::shelter::SENTINEL};
+            if crate::shelter::drop(&saved.quests,&saved.inventory,entity)!=Some(candidate.definition) {
+                withheld=Some(invalid("You already have this item or have passed its Shelter objective."));
+                continue;
+            }
+        }
         if candidate.definition == crate::slavetaker::HEAD && reward.quest_run.is_some()
             && crate::slavetaker::drop_run(&saved.quests.recovered,&saved.inventory,quest_now) != reward.quest_run {
             withheld = Some(invalid("This head belongs to a different Slavetaker hunt."));
@@ -2443,14 +2502,39 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
         return Err(withheld.unwrap_or_else(||invalid("No loot was collected.")));
     }
     let mut updates=Vec::new();
+    let mut taken=Vec::new();
+    let full = item.is_none() && take.len() > saved.inventory.available_slots();
+    let rejected: Vec<_> = if full {
+        take.split_off(saved.inventory.available_slots()).iter().map(|i|i.id).collect()
+    } else { Vec::new() };
+    let status = if full {crate::loot::BulkStatus::backpack_full(!take.is_empty())} else {Default::default()};
+    if take.is_empty() && full {
+        let left=pending.iter().map(|i|i.id).collect::<Vec<_>>();
+        let mut receipts=full_backpack_moves(character,container,&pending,&rejected,metadata)?;
+        receipts.push(crate::loot::bulk_done(container,player,&[],&left,None,status).map_err(other)?);
+        peer.queue_ordered_batch(receipts)?;
+        return Ok(Vec::new());
+    }
+    let count=take.len();
+    if count==0 {return Err(invalid("Your backpack is full. Remaining loot stays in the container."));}
     for pending in take {
+        let current=loot.get(container,character,now).ok_or_else(||invalid("Loot is no longer available."))?;
+        let source_slot=current.items.iter().position(|i|i.id==pending.id).ok_or_else(||invalid("This item is no longer in the corpse."))?;
         let Some(slot)=store.characters[&character].inventory.free_slot() else {
             peer.queue_ordered_batch(vec![script::chat("Your backpack is full. Remaining loot stays in the container.",1).map_err(other)?])?;break;
         };
         let mut owned=pending.clone();owned.id=store.next_item_id()?;owned.location=crate::inventory::Location::Bag(slot);
-        let remaining=loot.get(container,character,now).unwrap().items.iter().filter(|i|i.id!=pending.id).map(|i|i.id).collect::<Vec<_>>();
-        let state=if remaining.is_empty(){crate::loot::closed(container)}else{crate::loot::opened_items(container,&remaining)}.map_err(other)?;
-        let completion=vec![world::destroy_inventory_item(pending.id,1),state];
+        let remaining=current.items.iter().filter(|i|i.id!=pending.id).map(|i|i.id).collect::<Vec<_>>();
+        let mut completion=vec![world::destroy_inventory_item(pending.id,1)];
+        taken.push(pending.id);
+        if item.is_some() {
+            let state=if remaining.is_empty(){crate::loot::closed(container)}else{crate::loot::opened_items(container,&remaining)};
+            completion.push(state.map_err(other)?);
+        } else if taken.len()==count {
+            let left_items:Vec<_>=current.items.iter().filter(|i|i.id!=pending.id).cloned().collect();
+            completion.extend(full_backpack_moves(character,container,&left_items,&rejected,metadata)?);
+            completion.push(crate::loot::bulk_done(container,player,&taken,&remaining,None,status).map_err(other)?);
+        }
         // Each item is journaled before it leaves the corpse. A full bag or a
         // failed transaction retains every item that was not granted.
         if pending.definition==crate::slavetaker::HEAD && loot.get(container,character,now).is_some_and(|r|r.quest_run.is_some()) {
@@ -2462,17 +2546,473 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
             updates.extend(notebook_transaction(peer,character,crate::warder_notebook::Action::Take,completion,store,scene,metadata)?);
         } else if pending.definition==crate::esper_camp::BONE {
             updates.extend(esper_transaction(peer,character,crate::esper_camp::Action::Bone,completion,store,scene,metadata)?);
-        } else {updates.extend(item_service_transaction(peer,character,&[crate::inventory::Command::Grant(owned)],&[],completion,store,scene,metadata)?);}
+        } else {
+            let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
+            updates.extend(item_service_transaction_profile(peer,character,&[crate::inventory::Command::Grant(owned)],&[],
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none()},store,scene,metadata,false,false,None,None,None,None,None,None,None)?);
+        }
         loot.claimed(container,pending.id);
     }
     Ok(updates)
 }
+fn full_backpack_moves(
+    owner: u64,
+    container: u64,
+    remaining: &[crate::inventory::Item],
+    rejected: &[u64],
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
+) -> io::Result<Vec<Vec<u8>>> {
+    let mut events = Vec::new();
+    for (slot, item) in remaining
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| rejected.contains(&i.id))
+    {
+        let info = metadata
+            .get(&item.definition)
+            .and_then(|m| *m)
+            .ok_or_else(|| invalid("Missing item metadata."))?;
+        let source = crate::item_services::CorpseSource {
+            container,
+            item: item.id,
+            slot: slot as u32,
+        };
+        events.push(
+            crate::item_services::bulk_move(
+                owner,
+                item,
+                info,
+                source,
+                crate::item_services::BulkMove::Full,
+            )
+            .map_err(other)?,
+        );
+    }
+    Ok(events)
+}
+
+/// Retail moves each sale to the money bag, updates gold and removes the
+/// temporary item before completing the batch. No backpack slot is consumed.
+fn transmute_events(
+    owner: u64,
+    container: u64,
+    contents: &[crate::inventory::Item],
+    sales: &[(u64, u32)],
+    initial: &crate::progression::Progression,
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
+) -> io::Result<Vec<Vec<u8>>> {
+    let mut events = Vec::new();
+    let mut state = initial.clone();
+    let mut sold = 0;
+    for (index, item) in contents.iter().enumerate() {
+        let Some(&(id, amount)) = sales.get(sold) else {
+            break;
+        };
+        if item.id != id {
+            continue;
+        }
+        let info = metadata
+            .get(&item.definition)
+            .and_then(|m| *m)
+            .ok_or_else(|| invalid("Missing transmutation metadata."))?;
+        let source = crate::item_services::CorpseSource {
+            container,
+            item: id,
+            slot: (index - sold) as u32,
+        };
+        events.push(world::contain_chest_item(id));
+        events.push(
+            crate::item_services::bulk_move(
+                owner,
+                item,
+                info,
+                source,
+                crate::item_services::BulkMove::Transmute,
+            )
+            .map_err(other)?,
+        );
+        let next = state
+            .apply(&crate::progression::Command::AwardGold(amount))
+            .map_err(other)?;
+        events.extend(next.private_changes(&state));
+        state = next;
+        events.push(crate::item_services::removed(id).map_err(other)?);
+        sold += 1;
+    }
+    Ok(events)
+}
+
+fn placed_chest_bulk(
+    peer: &mut Peer,
+    character: u64,
+    request: crate::loot::Request,
+    chest: u64,
+    store: &mut Store,
+    scene: &mut crate::scene::Scene,
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
+    catalog: &crate::loot::Catalog,
+) -> io::Result<Vec<crate::scene::Delivery>> {
+    use crate::loot::{BulkStatus, Request};
+    let (player, transmute) = match request {
+        Request::Take {
+            player, item: None, ..
+        } => (player, false),
+        Request::Transmute { player, .. } => (player, true),
+        _ => return Err(invalid("Unsupported chest action.")),
+    };
+    if player != character {
+        return Err(invalid("Chest request belongs to a different player."));
+    }
+    let contents = store.chests.get(&chest).map_or(&[][..], Vec::as_slice);
+    if scene.viewed_chest(character) != Some(chest) {
+        let status = BulkStatus {
+            detail: 1052,
+            result: 1052,
+        };
+        let left = contents.iter().map(|item| item.id).collect::<Vec<_>>();
+        peer.queue_ordered_batch(vec![
+            crate::loot::bulk_done(chest, character, &[], &left, transmute.then_some(0), status)
+                .map_err(other)?,
+        ])?;
+        return Ok(Vec::new());
+    }
+    let saved = &store.characters[&character];
+    let mut sales = Vec::new();
+    let (ids, gold, mut status) = if transmute {
+        let (quotes, total, status) = catalog.transmute_items(contents)?;
+        sales = quotes;
+        (
+            sales.iter().map(|&(id, _)| id).collect(),
+            Some(total),
+            status,
+        )
+    } else {
+        let mut ids = Vec::new();
+        let now = crate::recovered_quests::now();
+        for item in contents {
+            if check_key_take(&saved.quests, catalog, item.definition, now).is_err() {
+                continue;
+            }
+            ids.push(item.id);
+        }
+        (ids, None, BulkStatus::default())
+    };
+    let transfer =
+        store.bulk_chest_candidate(&peer.session.account, character, chest, &ids, gold)?;
+    let ids: Vec<_> = transfer.moved.iter().map(|(_, i)| i.id).collect();
+    if !transfer.full.is_empty() {status = BulkStatus::backpack_full(!ids.is_empty());}
+    let left: Vec<_> = transfer.contents.iter().map(|i| i.id).collect();
+    let mut personal = Vec::new();
+    let mut grants = Vec::new();
+    let mut removed = Vec::new();
+    for (slot, item) in &transfer.moved {
+        let destroy = world::destroy_inventory_item(item.id, 1);
+        if !transmute {
+            let info = metadata
+                .get(&item.definition)
+                .and_then(|info| *info)
+                .ok_or_else(|| invalid("Chest item metadata unavailable."))?;
+            let source = crate::item_services::CorpseSource {
+                container: chest,
+                item: item.id,
+                slot: u32::from(*slot),
+            };
+            personal.push(world::contain_chest_item(item.id));
+            if let Some(&(target,total)) = transfer.absorbed.get(&item.id) {
+                let instance = grants.iter().find(|&&(id,_)| id == target).map(|&(_,n)| n)
+                    .map_or_else(|| scene.inventory_instance(character,target).map_err(other), Ok)?;
+                let mut absorbed = item.clone();
+                absorbed.location = crate::inventory::Location::Bag(0);
+                personal.push(crate::item_services::bulk_move(character,&absorbed,info,source,
+                    crate::item_services::BulkMove::Absorbed).map_err(other)?);
+                personal.push(world::visual_int(target,instance,0x106,total));
+                personal.push(destroy.clone());
+                removed.push(destroy);
+                continue;
+            }
+            let instance = scene.admit_inventory_grant(character,item.id).map_err(other)?;
+            personal.push(
+                crate::item_services::bulk_move(
+                    character,
+                    item,
+                    info,
+                    source,
+                    crate::item_services::BulkMove::Take,
+                )
+                .map_err(other)?,
+            );
+            personal.push(world::inventory_item_owner(item.id, 1, 1, 0));
+            personal.push(world::inventory_item_owner(item.id, 1, 2, character));
+            // Across avatar lifetimes AC2E also has to introduce the new instance.
+            if instance != 1 {
+                personal
+                    .push(world::create_inventory_item(item, character, instance).map_err(other)?);
+            }
+            grants.push((item.id, instance));
+        }
+        removed.push(destroy);
+    }
+    if transmute {
+        personal.extend(transmute_events(
+            character,
+            chest,
+            contents,
+            &sales,
+            &saved.progression,
+            metadata,
+        )?);
+    } else {
+        personal.extend(full_backpack_moves(
+            character,
+            chest,
+            &transfer.contents,
+            &transfer.full,
+            metadata,
+        )?);
+    }
+    personal.extend(
+        saved
+            .quests
+            .shelter_inventory_update(&saved.inventory, &transfer.bag)
+            .map_err(other)?,
+    );
+    personal
+        .push(crate::loot::bulk_done(chest, character, &ids, &left, gold, status).map_err(other)?);
+    if transmute {
+        personal.push(crate::ui::backpack_contents(&transfer.bag).map_err(other)?);
+    }
+    let mut updates = Vec::new();
+    if !ids.is_empty() {
+        removed.push(crate::loot::opened_items(chest, &left).map_err(other)?);
+        for viewer in scene.other_chest_viewers(chest, character) {
+            updates.extend(removed.iter().map(|wire| crate::scene::Delivery {
+                recipient: viewer,
+                data: wire.clone().into(),
+            }));
+        }
+    }
+    peer.validate_scene_batch(&personal)?;
+    store.commit_bulk_chest(transfer)?;
+    for (id, instance) in grants {
+        scene
+            .inventory_granted(character, id, instance)
+            .map_err(other)?;
+    }
+    peer.queue_ordered_batch(personal)?;
+    Ok(updates)
+}
+
+fn chest_item_transfer(
+    peer: &mut Peer,
+    character: u64,
+    chest: u64,
+    id: u64,
+    drag: Option<&crate::inventory_request::ChestRequest>,
+    store: &mut Store,
+    scene: &mut crate::scene::Scene,
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
+    catalog: &crate::loot::Catalog,
+) -> io::Result<Vec<crate::scene::Delivery>> {
+    if scene.viewed_chest(character) != Some(chest) {
+        return Err(invalid("Open the chest within reach first."));
+    }
+    let capacity = scene.reachable_chest_capacity(character, chest)
+        .ok_or_else(|| invalid("Chest is out of reach."))?;
+    let saved = &store.characters[&character];
+    let deposit = drag.filter(|r| r.direction == 34);
+    let withdrawal = drag.filter(|r| r.direction == 20);
+    let transfer = if let Some(request) = deposit {
+        if request.moved.owner != character {
+            return Err(invalid("Invalid backpack owner."));
+        }
+        store.chest_deposit(
+            &peer.session.account,
+            character,
+            chest,
+            id,
+            request.moved.quantity as u32,
+            request.moved.destination,
+            capacity,
+        )?
+    } else {
+        let stored = store
+            .chests
+            .get(&chest)
+            .and_then(|items| items.iter().find(|i| i.id == id))
+            .ok_or_else(|| invalid("The item is no longer in this chest."))?;
+        check_key_take(
+            &saved.quests,
+            catalog,
+            stored.definition,
+            crate::recovered_quests::now(),
+        )?;
+        let index = store.chests[&chest].iter().position(|i| i.id == id).unwrap();
+        let (quantity, slot) = if let Some(request) = withdrawal {
+            if request.target != character || request.moved.owner != chest {
+                return Err(invalid("Invalid chest pickup owner."));
+            }
+            (request.moved.quantity as u32, request.moved.destination)
+        } else {
+            (stored.quantity, saved.inventory.pickup_slot(stored).unwrap_or(crate::inventory::BAG_SLOTS))
+        };
+        match store.chest_withdraw(&peer.session.account, character, chest, id, quantity, slot) {
+            Ok(transfer) => transfer,
+            Err(error) if error.get_ref().and_then(|e| e.downcast_ref::<crate::inventory::InventoryError>())
+                .is_some_and(|e| matches!(e, crate::inventory::InventoryError::NoSpace)) => {
+                let info = metadata.get(&stored.definition).and_then(|m| *m).ok_or_else(|| invalid("Missing chest item metadata."))?;
+                let source = crate::item_services::CorpseSource { container: chest, item: id, slot: index as u32 };
+                let mut rejected = stored.clone();
+                rejected.location = crate::inventory::Location::Bag(0);
+                rejected.quantity = quantity;
+                let wire = if let Some(request) = withdrawal {
+                    request.rejected(index as u16, stored.definition, info, 1085)
+                } else {
+                    crate::item_services::pickup_receipt(character, &rejected, info, Some(source), crate::item_services::Pickup::Full)
+                };
+                peer.queue_ordered_batch(vec![wire.map_err(other)?])?;
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let item = &transfer.item;
+    let info = metadata
+        .get(&item.definition)
+        .and_then(|m| *m)
+        .ok_or_else(|| invalid("Chest item metadata unavailable."))?;
+    let remaining = transfer
+        .stack
+        .as_ref()
+        .map_or(0, |s| s.source_quantity - s.moved);
+    let merged = transfer
+        .stack
+        .as_ref()
+        .is_some_and(|s| s.previous_target > 0);
+    let mut shared = Vec::new();
+    let mut personal = Vec::new();
+    let mut retired_source = None;
+    let instance = if let Some(request) = deposit {
+        let instance = scene.inventory_instance(character, id).map_err(other)?;
+        let source = saved
+            .inventory
+            .items()
+            .find(|i| i.id == id)
+            .ok_or_else(|| invalid("Missing deposit source."))?;
+        let crate::inventory::Location::Bag(slot) = source.location else {
+            return Err(invalid("Unequip the item first."));
+        };
+        personal.push(
+            request
+                .completion(
+                    slot,
+                    transfer.chest_slot,
+                    item.definition,
+                    info,
+                    (!merged).then_some(item.id),
+                    remaining > 0,
+                )
+                .map_err(other)?,
+        );
+        if remaining > 0 {
+            personal.push(world::visual_int(id, instance, 0x106, remaining));
+        }
+        if merged {
+            shared.push(world::visual_int(item.id, 1, 0x106, item.quantity));
+            if remaining == 0 {
+                retired_source = Some(instance);
+            }
+        } else {
+            shared.push(world::create_inventory_item(item, chest, 1).map_err(other)?);
+        }
+        None
+    } else {
+        let source = crate::item_services::CorpseSource {container: chest, item: id, slot: u32::from(transfer.chest_slot)};
+        let crate::inventory::Location::Bag(slot) = item.location else { return Err(invalid("Missing backpack slot.")); };
+        let receipt = if let Some(request) = withdrawal {
+            request.completion(transfer.chest_slot, slot, item.definition, info, (!merged).then_some(item.id), remaining > 0)
+        } else if merged {
+            let mut absorbed = store.chests[&chest][usize::from(transfer.chest_slot)].clone();
+            absorbed.location = crate::inventory::Location::Bag(0);
+            crate::item_services::pickup_receipt(character, &absorbed, info, Some(source), crate::item_services::Pickup::Absorbed)
+        } else {
+            crate::item_services::acquired_from(character, item, info, Some(source))
+        }.map_err(other)?;
+        if remaining > 0 {
+            shared.push(world::visual_int(id, 1, 0x106, remaining));
+        }
+        if merged {
+            let instance = scene.inventory_instance(character, item.id).map_err(other)?;
+            if remaining == 0 { personal.push(world::contain_chest_item(id)); }
+            personal.push(receipt);
+            personal.push(world::visual_int(item.id, instance, 0x106, item.quantity));
+            if remaining == 0 {
+                personal.push(world::destroy_inventory_item(id, 1));
+            }
+            None
+        } else {
+            let instance = scene.admit_inventory_grant(character, item.id).map_err(other)?;
+            personal.push(world::create_inventory_item(item, character, instance).map_err(other)?);
+            personal.push(receipt);
+            Some(instance)
+        }
+    };
+    shared.push(
+        crate::loot::opened_items(
+            chest,
+            &transfer.contents.iter().map(|i| i.id).collect::<Vec<_>>(),
+        )
+        .map_err(other)?,
+    );
+    if matches!(
+        item.definition,
+        crate::shelter::TOOL | crate::shelter::GLYPH
+    ) {
+        personal.extend(
+            saved
+                .quests
+                .shelter_inventory_update(&saved.inventory, &transfer.bag)
+                .map_err(other)?,
+        );
+    }
+    let mut updates = Vec::new();
+    for viewer in scene.other_chest_viewers(chest, character) {
+        if deposit.is_none() && remaining == 0 {
+            updates.push(crate::scene::Delivery {
+                recipient: viewer,
+                data: world::destroy_inventory_item(id, 1).into(),
+            });
+        }
+        for wire in &shared {
+            updates.push(crate::scene::Delivery {
+                recipient: viewer,
+                data: wire.clone().into(),
+            });
+        }
+    }
+    personal.extend(shared);
+    if let Some(instance) = retired_source {
+        personal.push(world::inventory_item_owner(id, instance, 1, 0));
+        personal.push(world::destroy_inventory_item(id, instance));
+    }
+    peer.validate_scene_batch(&personal)?;
+    let destination_id = item.id;
+    store.commit_chest(transfer)?;
+    if let Some(instance) = instance {
+        scene
+            .inventory_granted(character, destination_id, instance)
+            .map_err(other)?;
+    } else if deposit.is_some() && remaining == 0 {
+        scene.inventory_removed(character, id).map_err(other)?;
+    }
+    peer.queue_ordered_batch(personal)?;
+    Ok(updates)
+}
+
 fn drop_ground_item(peer:&mut Peer, character:u64, request:&crate::inventory_request::DropRequest,
     store:&mut Store, scene:&mut crate::scene::Scene,
     metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,now_ms:u64) -> io::Result<Vec<crate::scene::Delivery>> {
     if peer.last_inventory_ms.is_some_and(|last|now_ms.saturating_sub(last)<100) {return Err(invalid("Please wait before moving another item."));}
     let position=scene.player_placement(character).ok_or_else(||invalid("Wait until you arrive in the world."))?;
-    if request.landblock != position.cell & 0xffff0000 {return Err(invalid("Your destination has changed. Try dropping the item again."));}
     let saved=&store.characters[&character];
     request.moved.checked_command(character,&saved.inventory).map_err(other)?;
     if saved.professions.1.jobs.get(&request.moved.item).is_some_and(|j|j.point.is_none()){
@@ -2484,8 +3024,12 @@ fn drop_ground_item(peer:&mut Peer, character:u64, request:&crate::inventory_req
     // Validate the return-to-inventory profile before removing any ownership.
     crate::item_services::acquired(character,&dropped.item,info).map_err(other)?;
     let instance=scene.inventory_instance(character,dropped.item.id).map_err(other)?;
-    let events=vec![crate::item_services::removed(dropped.item.id).map_err(other)?,
+    let mut events=vec![request.completion(dropped.item.definition,info).map_err(other)?,
         world::destroy_inventory_item(dropped.item.id,instance)];
+    if matches!(dropped.item.definition,crate::shelter::TOOL|crate::shelter::GLYPH) {
+        let after=saved.inventory.apply(&crate::inventory::Command::ConsumeDense{item:dropped.item.id}).map_err(other)?;
+        events.extend(saved.quests.shelter_inventory_update(&saved.inventory,&after).map_err(other)?);
+    }
     peer.validate_scene_batch(&events)?;
     store.drop_item(&peer.session.account,character,dropped.item.id,position)?;
     scene.inventory_removed(character,dropped.item.id).map_err(other)?;
@@ -2500,8 +3044,13 @@ fn pickup_ground_item(peer:&mut Peer,character:u64,id:u64,store:&mut Store,scene
     check_key_take(&store.characters[&character].quests, catalog, item.definition, crate::recovered_quests::now())?;
     let info=metadata.get(&item.definition).and_then(|m|*m).ok_or_else(||invalid("Item metadata is unavailable."))?;
     let instance=scene.admit_inventory_grant(character,item.id).map_err(other)?;
-    let events=vec![world::create_inventory_item(&item,character,instance).map_err(other)?,
+    let mut events=vec![world::create_inventory_item(&item,character,instance).map_err(other)?,
         crate::item_services::acquired(character,&item,info).map_err(other)?];
+    if matches!(item.definition,crate::shelter::TOOL|crate::shelter::GLYPH) {
+        let saved=&store.characters[&character];
+        let after=saved.inventory.apply(&crate::inventory::Command::Grant(item.clone())).map_err(other)?;
+        events.extend(saved.quests.shelter_inventory_update(&saved.inventory,&after).map_err(other)?);
+    }
     peer.validate_scene_batch(&events)?;
     store.pickup_item(&peer.session.account,character,id)?;
     let deliveries=scene.remove_drop(id)?;
@@ -2512,12 +3061,12 @@ pub fn run(config: Config) -> io::Result<()> {
     run_with_auth(config, None)
 }
 pub fn run_with_auth(config: Config, auth_data: Option<PathBuf>) -> io::Result<()> {
-    run_with_services(config, auth_data, false, None)
+    run_with_services(config, auth_data, false)
 }
 pub fn run_local_accounts(config: Config, auth_data: PathBuf) -> io::Result<()> {
-    run_with_services(config, Some(auth_data), true, None)
+    run_with_services(config, Some(auth_data), true)
 }
-pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accounts: bool, gun_bind: Option<SocketAddr>) -> io::Result<()> {
+pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accounts: bool) -> io::Result<()> {
     println!("{}", crate::licensing::notice());
     if !config.bind.is_ipv4() || ((auth_data.is_none() || local_accounts) && !config.bind.ip().is_loopback()) {
         return Err(invalid(
@@ -2565,16 +3114,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
     // Replaying trained skills can initialize the process-wide skill catalog.
     // Select the native data profile before opening the character store.
     let mut store = Store::open(&config.data)?;
-    let gun_auth = auth_data.clone().map(crate::gun::GunAuth::Tickets).unwrap_or(crate::gun::GunAuth::Developer);
-    let gun = crate::gun::Hub::open(&config.data, gun_auth.clone())?;
-    // Both transports share the roster for the lifetime of the world store lock.
-    let _gun_adapter = if let Some(bind) = gun_bind {
-        let adapter = crate::gun::start_with_hub(crate::gun::GunConfig {
-            bind, data: config.data.clone(), auth: gun_auth,
-        }, Arc::clone(&gun))?;
-        println!("GUN adapter listening on TCP {} (custom XML, incompatible with stock GunDll.dll)", adapter.addr);
-        Some(adapter)
-    } else { None };
     let mut allegiances=crate::allegiance::membership::Memberships::open(&config.data.join("allegiances.journal"))?;
     allegiances.retain_characters(|id|store.characters.get(&id).is_some_and(|c|!c.deleted))?;
     // UI initialization sends the data's own UI state, so its client must read that data
@@ -2661,7 +3200,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                 let vigor = crate::crafting::validate_vigor(&mut portal)?;
                 inventory_metadata.insert(crate::crafting::VIGOR_OUTPUT, Some(vigor));
             }
-            for item in store.characters.values().filter(|c|!c.deleted).flat_map(|c|c.inventory.items()).chain(store.drops.values().map(|d|&d.item)) {
+            for item in store.characters.values().filter(|c|!c.deleted).flat_map(|c|c.inventory.items()).chain(store.drops.values().map(|d|&d.item)).chain(store.chests.values().flatten()) {
                     portal.read(item.definition)?;
                     portal.read(item.visual)?;
                     if !inventory_metadata.contains_key(&item.definition) {
@@ -2770,6 +3309,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
     if unreal_gameplay {
         let mut portal=crate::dat::Dat::open(config.game_data.as_ref().unwrap().join("portal.dat"))?;
         corpse_loot.catalog=crate::loot::Catalog::load_with_rules(&mut portal,&mut inventory_metadata,&world_rules)?;
+        corpse_loot.catalog.load_transmutation(config.game_data.as_ref().unwrap(),inventory_metadata.keys().copied())?;
     }
     let mut encounters = config
         .encounters
@@ -2909,7 +3449,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
     let mut next_progression_tick = 0;
     let mut next_stop_check = 0;
     let mut next_checkpoint = 5000;
-    let mut next_gun_publish = 0;
     let mut diagnosed_events = BTreeSet::new();
     let mut diagnosed_application_errors = BTreeSet::new();
     let mut diagnosed_packet_errors = BTreeSet::new();
@@ -3069,7 +3608,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                 | Phase::InWorld { character } = old.session.phase
                                 {
                                     if active_characters.get(&character) == Some(&old_addr) {
-                                        friends::depart(&mut active_characters, &gun, &store, character);
+                                        active_characters.remove(&character);
                                         if let Some(runtime) = &mut encounters {
                                             runtime.stop(character);
                                         }
@@ -3110,7 +3649,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         let previous = peers.insert(
                             addr,
                             Peer {
-                                friends: Default::default(),
                                 client_version: login.version.clone(),
                                 session: Session::new(login.account.clone(), cookie, now_ms),
                                 login_proof: proof,
@@ -3157,7 +3695,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                 previous.session.phase
                             {
                                 if active_characters.get(&character) == Some(&addr) {
-                                    friends::depart(&mut active_characters, &gun, &store, character);
+                                    active_characters.remove(&character);
                                     if let Some(runtime) = &mut encounters {
                                         runtime.stop(character);
                                     }
@@ -3344,10 +3882,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             ));
                                         }
                                     };
-                                    if function_id == ac2_gun_friends::REQUEST_ID {
-                                        peer.friend_request(&gun, character, &store, &arguments, now_ms)?;
-                                        return Ok(replies);
-                                    }
                                     let request = match script::decode(function_id, &arguments) {
                                         Ok(request) => request,
                                         Err(error) => {
@@ -4239,6 +4773,31 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 }
                                                 return Ok(replies);
                                             }
+                                            if request.target==0 && request.item>>48==crate::inventory::ITEM_NAMESPACE>>48
+                                                && !store.characters[&character].inventory.items().any(|i|i.id==request.item) {
+                                                if let Some(chest)=scene.viewed_chest(character) {
+                                                    if request.owner!=character{return Err(invalid("Chest pickup owner mismatch."));}
+                                                    match chest_item_transfer(peer,character,chest,request.item,None,&mut store,&mut scene,&inventory_metadata,&corpse_loot.catalog) {
+                                                        Ok(updates)=>deliveries.extend(updates),
+                                                        Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                    }
+                                                    return Ok(replies);
+                                                }
+                                            }
+                                            if request.item>>48==0x8191 {
+                                                let result = (|| {
+                                                    if request.owner!=character || request.target!=0 {return Err(invalid("Invalid corpse item use."));}
+                                                    let (container,_) = corpse_loot.contained_item(request.item, character, now_ms,
+                                                        |id| scene.can_observe(character,id)).ok_or_else(||invalid("This corpse item is no longer available."))?;
+                                                    let take=crate::loot::Request::Take{container,player:character,item:Some(request.item)};
+                                                    item_motion::begin(peer,character,item_motion::Action::Loot(take),&store,&mut scene,&corpse_loot,&mut encounters,now_ms)
+                                                })();
+                                                match result {
+                                                    Ok(updates)=>deliveries.extend(updates),
+                                                    Err(error)=>peer.queue_ordered_batch(vec![script::chat(&format!("Loot rejected: {error}"),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
                                             if request.item>>48==0x8180 {
                                                 if !config.initialize_ui || request.owner!=character || request.target!=0 {return Err(invalid("Invalid ground item pickup."));}
                                                 match item_motion::begin(peer,character,item_motion::Action::Pickup(request.item),&store,&mut scene,&corpse_loot,&mut encounters,now_ms) {
@@ -4391,7 +4950,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             }
                                             if unreal_gameplay && service_entity.is_some_and(|entity| crate::shelter::supported(entity, request.item)) {
                                                 if request.owner != character {return Err(invalid("Shelter use owner mismatch."));}
-                                                match use_shelter_guide(peer,character,request.item,&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                                match use_shelter_guide(peer,character,request.item,None,&mut store,&mut scene,&inventory_metadata,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
                                                     Err(error)=>replies.extend(peer.send_event(&script::chat(&error.to_string(),1).map_err(other)?,now)?),
                                                 }
@@ -4797,6 +5356,19 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         now,
                                                     )?,
                                                 ),
+                                            }
+                                        }
+                                        script::Request::ChestMove(request) => {
+                                            let chest = if request.direction == 20 {request.moved.owner} else {request.target};
+                                            match chest_item_transfer(peer,character,chest,request.moved.item,Some(&request),&mut store,&mut scene,&inventory_metadata,&corpse_loot.catalog) {
+                                                Ok(updates)=>deliveries.extend(updates),
+                                                Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                            }
+                                        }
+                                        script::Request::InventoryGive(request) => {
+                                            match use_shelter_guide(peer,character,request.recipient,Some(&request),&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                                Ok(updates)=>deliveries.extend(updates),
+                                                Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                             }
                                         }
                                         script::Request::InventoryDrop(request) => {
@@ -6037,7 +6609,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                     );
                                     store.flush_positions()?;
                                     peer.begin_logout(character_id, list)?;
-                                    friends::depart(&mut active_characters, &gun, &store, character_id);
+                                    active_characters.remove(&character_id);
                                     if let Some(runtime) = &mut encounters {
                                         runtime.stop(character_id);
                                     }
@@ -6377,7 +6949,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         let slavetaker_run = if entity == crate::slavetaker::BURUN && !ai.loot_proof {
                             crate::slavetaker::drop_run(&saved.quests.recovered,&saved.inventory,crate::recovered_quests::now())
                         } else {None};
-                        let quest_item=if slavetaker_run.is_some() {Some(crate::slavetaker::head())}
+                        let shelter_item=crate::shelter::drop(&saved.quests,&saved.inventory,entity)
+                            .and_then(|definition|crate::shelter::item(definition,1,0));
+                        let quest_item=if shelter_item.is_some() {shelter_item}
+                            else if slavetaker_run.is_some() {Some(crate::slavetaker::head())}
                             else if shreth_run.is_some() {Some(crate::omishan_collection::rawhide())}
                             else if hammer {Some(crate::arwic_mines::item(crate::arwic_mines::HAMMER,1,0,1)?)}
                             else if entity==crate::warder_notebook::BANDIT&&!ai.loot_proof&&saved.quests.notebook.can_loot(&saved.inventory,crate::recovered_quests::now()) {Some(crate::warder_notebook::item(crate::warder_notebook::NOTEBOOK,1,0)?)}
@@ -6389,42 +6964,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         if let Some(started) = shreth_run.or(slavetaker_run) {corpse_loot.bind_quest_run(actor,started);}
                         if notebook {corpse_loot.bind_quest_run(actor,saved.quests.notebook.started);}
                         if count>0 {updates.push(crate::scene::Delivery{recipient:player,data:script::chat("Loot remains on the defeated creature. Double-click its body to open it.",1).map_err(other)?.into()});}
-                    }
-                    crate::encounters::Event::Item {
-                        player,
-                        item,
-                        instance,
-                    } => {
-                        let metadata = inventory_metadata
-                            .get(&item.definition)
-                            .and_then(|entry| *entry)
-                            .ok_or_else(|| {
-                                invalid("Encounter item metadata was not initialized")
-                            })?;
-                        let spawn =
-                            world::create_inventory_item(&item, player, instance).map_err(other)?;
-                        let acquired = crate::item_services::acquired(player, &item, metadata)
-                            .map_err(other)?;
-                        scene
-                            .inventory_granted(player, item.id, instance)
-                            .map_err(other)?;
-                        updates.push(crate::scene::Delivery {
-                            recipient: player,
-                            data: spawn.into(),
-                        });
-                        updates.push(crate::scene::Delivery {
-                            recipient: player,
-                            data: acquired.into(),
-                        });
-                        updates.push(crate::scene::Delivery {
-                            recipient: player,
-                            data: script::chat(
-                                match item.definition {crate::shelter::TOOL=>"Collected Imbued Digging Tool: return to the Shelter Scout.",crate::shelter::GLYPH=>"Collected Menhir Glyph: target the Menhir Portal and use the glyph.",crate::item_services::POTION_DEFINITION=>"Training reward: a health potion was placed in your bag.",_=>"Collected equipment: open your backpack to inspect and equip it."},
-                                1,
-                            )
-                            .map_err(other)?
-                            .into(),
-                        });
                     }
                     crate::encounters::Event::Quest { player, previous, book } => {
                         for event in book.updates_since(&previous).map_err(other)? {
@@ -6693,7 +7232,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                     peer.session.phase
                 {
                     if active_characters.get(&character) == Some(&addr) {
-                        friends::depart(&mut active_characters, &gun, &store, character);
+                        active_characters.remove(&character);
                         if let Some(runtime) = &mut encounters {
                             runtime.stop(character);
                         }
@@ -6797,21 +7336,6 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
             );
             next_report = now_ms + 10_000;
         }
-        if now_ms >= next_gun_publish {
-            next_gun_publish = now_ms + 500;
-            // Friends see a character in the world as logged in and in game.
-            gun.update_online(active_characters.iter().filter_map(|(id, addr)| {
-                let peer = peers.get(addr)?;
-                if peer.session.phase != (Phase::InWorld { character: *id }) { return None; }
-                let character = store.characters.get(id)?;
-                Some((character.name.clone(), character.account.clone()))
-            }));
-            let revision = gun.world_revision();
-            for peer in peers.values_mut() {
-                // A full outbox retains the last delivered revision for retry.
-                let _ = peer.refresh_friends(&gun, revision);
-            }
-        }
         std::thread::sleep(Duration::from_millis(2));
     }
     store.flush_positions()?;
@@ -6907,7 +7431,6 @@ mod tests {
 
     pub(super) fn peer() -> Peer {
         Peer {
-            friends: Default::default(),
             client_version: "7148".into(),
             session: Session::new("local".into(), 1, 0),
             transport: Transport::new(1, 2, 1, 1),

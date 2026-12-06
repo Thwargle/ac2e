@@ -6,7 +6,12 @@ use serde_json::{json, Value};
 
 pub fn request(id: u64, build: Build) -> ClientEvent {
     if build==Build::Legions7160 {
-        return ScriptRequest::Examine(ExaminationRequest::object(id)).to_event();
+        // Legions gmExaminationUI (004316A0) registers four groups. The retail
+        // Ctrl-click handler (00431550) combines them in the request mask.
+        // Our single scrolling panel displays every group together.
+        let mut profile = ExaminationRequest::object(id);
+        profile.extra[2] = 0x203 | 0x18c | 0x10 | 0x60;
+        return ScriptRequest::Examine(profile).to_event();
     }
     let words = [
         5,
@@ -129,15 +134,17 @@ mod tests {
         assert_eq!(&arguments[40..], &[0; 4]);
     }
     #[test]
-    fn legions_request_includes_the_authored_object_flags_before_heap_size() {
+    fn legions_request_asks_for_all_four_examine_sections() {
         let ClientEvent::Interp{function,arguments,encrypted}=request(0x800000000000002a,Build::Legions7160) else {panic!()};
         assert_eq!(function,0x820a0007);assert!(!encrypted);
         assert_eq!(arguments.len(),48);
         assert_eq!(&arguments[32..40],&0x800000000000002au64.to_le_bytes());
-        assert_eq!(&arguments[40..44],&0x203u32.to_le_bytes());
+        assert_eq!(&arguments[40..44],&0x3ffu32.to_le_bytes());
         assert_eq!(&arguments[44..48],&0u32.to_le_bytes());
         let ScriptRequest::Examine(decoded)=ScriptRequest::decode(function,&arguments).unwrap().unwrap() else {panic!()};
-        assert_eq!(decoded,ExaminationRequest::object(0x800000000000002a));
+        assert_eq!(decoded.extra, [0, 0, 0x3ff]);
+        assert_eq!(decoded.kind, ExaminationRequest::OBJECT);
+        assert_eq!(decoded.admin, 0);
     }
     #[test]
     fn rich_profile_retains_icon_layers_styles_tabs_and_empty_lines() {

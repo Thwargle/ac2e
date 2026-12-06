@@ -3,7 +3,8 @@ param(
     [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.8',
     [string]$Inno = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     [string]$Python = 'python',
-    [switch]$UseArchivedGame
+    [switch]$UseArchivedGame,
+    [string]$TestDatDirectory
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
@@ -26,10 +27,27 @@ if (!$UseArchivedGame) {
     & (Join-Path $root 'Build-AC2Audio.ps1')
     Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/Build.bat') @('AC2UnrealEditor','Win64','Development',"-Project=$project",'-WaitMutex','-NoHotReloadFromIDE')
     Run (Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe') @($project,'-run=AC2Inspect','-MaterialsOnly','-unattended','-nop4','-NullRHI')
-    Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/RunUAT.bat') @('BuildCookRun',"-project=$project",'-noP4','-platform=Win64','-clientconfig=Shipping','-build','-cook','-stage','-pak','-archive',"-archivedirectory=$archive",'-unattended','-utf8output')
+    Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/RunUAT.bat') @('-WaitForUATMutex','BuildCookRun','-ubtargs=-WaitMutex',"-project=$project",'-noP4','-platform=Win64','-clientconfig=Shipping','-build','-cook','-stage','-pak','-archive',"-archivedirectory=$archive",'-unattended','-utf8output')
 }
 if (!(Test-Path (Join-Path $native 'AC2Unreal-Win64-Shipping.exe'))) { throw 'The cooked Shipping game is missing.' }
 Copy-Item -LiteralPath (Join-Path $root 'Network/Bridge/target/release/ac2-network-bridge.exe'),(Join-Path $root 'Audio/Bridge/target/release/ac2-audio-player.exe') -Destination $native
+# Exercise the packaged executable and cooked materials together before creating the installer.
+if (!$TestDatDirectory) {
+    $installed = Join-Path $root "Asheron's Call 2 - Legions"
+    if (Test-Path -LiteralPath (Join-Path $installed 'portal.dat')) { $TestDatDirectory = $installed }
+}
+if ($TestDatDirectory) {
+    $dats = (Resolve-Path -LiteralPath $TestDatDirectory).Path
+    $qa = Join-Path $out ("avatar-qa/" + [guid]::NewGuid().ToString('N'))
+    $arguments = '-AC2AvatarPickingSmoke -AC2UISmoke -RenderOffscreen -windowed -ForceRes -ResX=1024 -ResY=768 -unattended -nosound -nosplash -AC2DatDir="{0}" -UserDir="{1}"' -f $dats, $qa
+    $game = Start-Process -FilePath (Join-Path $native 'AC2Unreal-Win64-Shipping.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
+    $report = Join-Path $qa 'Saved/Diagnostics/AC2UI-smoke.txt'
+    if ($game.ExitCode -ne 0 -or !(Test-Path -LiteralPath $report) -or (Get-Content -Raw -LiteralPath $report).Trim() -ne 'PASS') {
+        throw "Packaged avatar chooser failed (exit $($game.ExitCode)). See $report"
+    }
+} else {
+    Write-Warning 'Avatar chooser test skipped because no local DAT installation was found. Supply -TestDatDirectory to run it.'
+}
 $notices = Join-Path $payload 'Notices'
 New-Item -ItemType Directory -Path $notices -Force | Out-Null
 foreach ($pair in @(@('References/AC2_Rusted/LICENSE','AGPL-3.0.txt'),@('References/AC2_Rusted/NOTICE.md','AC2_Rusted.md'),@('Network/Bridge/NOTICE.md','Network.md'),@('Audio/Bridge/NOTICE.md','Audio.md'),@('Release/Credits.txt','Credits.txt'))) {

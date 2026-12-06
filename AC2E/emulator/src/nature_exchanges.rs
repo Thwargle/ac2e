@@ -15,14 +15,14 @@ pub struct Asset {
     physical: u32,
     quality_hash: String,
     #[serde(default)]
-    pub stack_limit: u16,
+    pub stack_limit: u32,
 }
 #[derive(Deserialize)]
 pub struct Rule {
     pub npc: Asset,
     pub input: u32,
     pub output: u32,
-    pub quantity: u16,
+    pub quantity: u32,
 }
 #[derive(Deserialize)]
 pub struct Content {
@@ -36,7 +36,7 @@ pub struct Gathering {
     pub shrine: Asset,
     pub recipe: u32,
     pub recipe_sha256: String,
-    pub yield_quantity: u16,
+    pub yield_quantity: u32,
     pub regrowth_seconds: u64,
 }
 pub fn content() -> &'static Content {
@@ -182,7 +182,7 @@ pub fn plan(npc: u32, item: u64, bag: &Inventory, first: u64) -> io::Result<Vec<
 mod tests {
     use super::*;
     use crate::inventory::{BAG_SLOTS, ITEM_NAMESPACE};
-    fn bag(definition: u32, quantity: u16) -> Inventory {
+    fn bag(definition: u32, quantity: u32) -> Inventory {
         let d = asset(definition);
         Inventory::default()
             .apply(&Command::Grant(Item {

@@ -158,8 +158,7 @@ individual. Allegiance supports native profiles, Swear/Accept/Decline/Break,
 consent checks, cycle prevention and private chat. Patron links are persisted in
 `allegiances.journal` under the world's exclusive lock; deleting a character
 splits their links without silently reassigning vassals. Rank progression and
-allegiance XP pass-up are not implemented. On AC2E, the Friends tab lists the
-account's saved friends and updates their presence as they enter and leave.
+allegiance XP pass-up are not implemented. The Friends tab reports that the retail GUN service is unavailable.
 
 Missile initialization can arrive before its object creation. The client now
 retains bounded, instance-checked pending activations and starts the detached
@@ -805,11 +804,8 @@ are validated against the archived 7230 portal records, including Flame Bolt;
 Legions keeps its separate tables. A matching native 7230 client's full gameplay
 acceptance is still unverified. See the [7230 profile notes](AC2E/emulator/content/7230/README.md).
 
-The AC2E Friends tab works through the regular game login. The server stores
-account rosters in `gun-users.json` and pushes changes to connected clients.
-The optional TCP/XML adapter shares those rosters and provides its own ignore
-lists and tells. Operators can enable the adapter with
-`--gun-adapter-bind 127.0.0.1:12310`.
+The client and AC2E have retired the two private world opcodes for Friends and
+the optional TCP/XML listener. Existing accounts retain their saved rosters.
 
 The original client uses a separate DirectPlay 8 connection on UDP port 2310.
 Stock `GunDll.dll` login and Icefire friend-list synchronization remain open.

@@ -44,6 +44,7 @@ def main():
         else:raise AssertionError('Wrong password accepted')
         login=post('login',password)
         assert login['created'] is False
+        assert 'corpse_item_use' not in login
         try:post('login','short','invalid_password_test')
         except urllib.error.HTTPError as e:assert e.code==400
         else:raise AssertionError('Short initial password accepted')

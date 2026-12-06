@@ -1,4 +1,5 @@
 #include "AC2GameMode.h"
+#include "AC2DisplayGamma.h"
 #include "Camera/PlayerCameraManager.h"
 #include "AC2GameInstance.h"
 #include "AC2LoginProfiles.h"
@@ -60,7 +61,11 @@ void AAC2GameMode::BeginPlay()
     // exposure would grade that finished image a second time.
     if (auto* Viewport=GetWorld()->GetGameViewport())
     {
-        Viewport->EngineShowFlags.SetTonemapper(false);
+        DisplayGamma = FSceneViewExtensions::NewExtension<FAC2DisplayGamma>(GetWorld());
+        // The controller test can exercise the Shipping shader under the development RHI debugger.
+        const bool TestShippingGamma = FParse::Param(FCommandLine::Get(), TEXT("AC2TestShippingGamma")) &&
+            FParse::Param(FCommandLine::Get(), TEXT("AC2ControllerSmoke"));
+        Viewport->EngineShowFlags.SetTonemapper(TestShippingGamma);
         Viewport->EngineShowFlags.SetEyeAdaptation(false);
         Viewport->EngineShowFlags.SetBloom(false);
         Viewport->EngineShowFlags.SetColorGrading(false);
@@ -76,14 +81,8 @@ void AAC2GameMode::BeginPlay()
     bUISmoke = FParse::Param(FCommandLine::Get(), TEXT("AC2UISmoke"));
     bMapSmoke = FParse::Param(FCommandLine::Get(), TEXT("AC2MapSmoke"));
     bControllerSmoke = FParse::Param(FCommandLine::Get(), TEXT("AC2ControllerSmoke"));
-    CharacterSavePath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Characters/characters.json"));
-    if (bSmoke || bUISmoke || bMapSmoke || bControllerSmoke || bEnvironmentSmoke)
-        CharacterSavePath = FPaths::Combine(
-            FPaths::ProjectSavedDir(), TEXT("Diagnostics"),
-            TEXT("UI-test-") + FGuid::NewGuid().ToString(EGuidFormats::Digits) + TEXT(".json"));
     const bool Online = FParse::Param(FCommandLine::Get(), TEXT("AC2Online"));
-    CharacterDataReady = CharacterCatalog.Open(DatDirectory, CharacterError) &&
-                         (Online || Characters.Load(CharacterSavePath, CharacterCatalog, CharacterError));
+    CharacterDataReady = CharacterCatalog.Open(DatDirectory, CharacterError);
     if (!CharacterDataReady && CharacterError.IsEmpty())
         CharacterError = TEXT("The installed DATs use an unsupported character-data format.");
     FParse::Value(FCommandLine::Get(), TEXT("AC2Block="), StartBlock);
@@ -146,7 +145,7 @@ bool AAC2GameMode::OpenWorld()
 void AAC2GameMode::LeaveWorld()
 {
     if(Audio){Audio->Music(0);Audio->Environment({},FVector::ZeroVector,true);Audio->Scenery({},true);Audio->SetGroove(0);}
-    FrontEnd=true;OfflineEntering=false;OfflineDeparture=false;NetworkTravel=false;bWaiting=true;bRevealing=false;WaitingForExitAnimation=false;
+    FrontEnd=true;SmokeAvatarEntering=false;OfflineDeparture=false;NetworkTravel=false;bWaiting=true;bRevealing=false;WaitingForExitAnimation=false;
     ArrivalRender.Reset();
     if(auto* PC=GetWorld()->GetFirstPlayerController())
         if(auto* P=Cast<AAC2Explorer>(PC->GetPawn())){P->SetHeld(true);P->SetActorHiddenInGame(true);}
@@ -193,6 +192,11 @@ void AAC2GameMode::Connect(const FAC2ConnectionSettings& Settings)
         UGameplayStatics::OpenLevel(this,FName(*UGameplayStatics::GetCurrentLevelName(this,true)));
         return;
     }
+    if (!CharacterDataReady)
+    {
+        ShowLogin(CharacterError);
+        return;
+    }
     LastLogin.Host=Settings.Host;LastLogin.Port=Settings.Port;LastLogin.Account=Settings.Account;
     LastLogin.DirectLogin=Settings.DirectLogin;LastLogin.Protocol=Settings.Protocol;HasLastLogin=true;
     LastLogin.DatDirectory=DatDirectory;
@@ -202,23 +206,9 @@ void AAC2GameMode::Connect(const FAC2ConnectionSettings& Settings)
         if(H->CharacterUI)H->CharacterUI->Open(SAC2CharacterUI::EScreen::Select);
     Network->Start(&Settings);
 }
-void AAC2GameMode::Offline()
-{
-    Network.Reset();Characters=FAC2CharacterStore();
-    if(!Characters.Load(CharacterSavePath,CharacterCatalog,CharacterError)){ShowLogin(CharacterError);return;}
-    if(auto* H=Cast<AAC2HUD>(GetWorld()->GetFirstPlayerController()->GetHUD()))
-        if(H->CharacterUI)H->CharacterUI->Open(Characters.Characters.IsEmpty()?SAC2CharacterUI::EScreen::Create:SAC2CharacterUI::EScreen::Select);
-}
-bool AAC2GameMode::EnterOfflineCharacter()
-{
-    if(!FrontEnd)return PlaceCharacter();
-    if(!OpenWorld())return false;
-    if(!AC2::ParseBlock(StartBlock,InitialBlock)||!LoadBlock(InitialBlock))return false;
-    OfflineEntering=true;
-    return true;
-}
 void AAC2GameMode::EndPlay(const EEndPlayReason::Type Reason)
 {
+    DisplayGamma.Reset();
     EnvironmentModel.Reset();
     Network.Reset();
     if (Stream)
@@ -461,7 +451,7 @@ void AAC2GameMode::UpdateEnvironment(float Delta)
     NativeLights.Ambient=K.AmbientColor*K.Ambient;
     FAC2PreviewLight NativeSun; NativeSun.Directional=true; NativeSun.Direction=K.LightDirection();
     NativeSun.Diffuse=K.DirectColor; NativeSun.Intensity=K.Direct; NativeLights.Lights.Add(NativeSun);
-    UpdateAC2WorldLighting(GetWorld(),NativeLights,[&](const FVector& Position,FAC2PreviewLighting& Lights){return Stream->InteriorLighting(Position,Lights);});
+    UpdateAC2WorldLighting(GetWorld(),NativeLights,[&](const FVector& Position,FAC2PreviewLighting& Lights,uint32 Cell){return Stream->InteriorLighting(Position,Lights,Cell);});
     EffectSync -= Delta;
     if (EffectSync <= 0)
     {
@@ -521,7 +511,7 @@ void AAC2GameMode::Tick(float Delta)
         if(auto* Instance=GetGameInstance<UAC2GameInstance>();Instance&&Instance->PendingLogin.IsSet()){
             auto Settings=MoveTemp(Instance->PendingLogin.GetValue());Instance->PendingLogin.Reset();
             LastAccountEndpoint=Instance->AccountEndpoint;ShowLogin();
-            if(CharacterDataReady)Connect(Settings);else ShowLogin(CharacterError);
+            Connect(Settings);
             Settings.DirectPassword.Reset();Settings.Ticket.Reset();
         } else ShowLogin();
         return;
@@ -623,7 +613,7 @@ void AAC2GameMode::Tick(float Delta)
         AudioGrooveSync=2;
         Audio->SetGroove(Network?Network->MusicGroove():0);
     }
-    if (!bWaiting && !CharacterUIStarted && !bSmoke && !bEnvironmentSmoke)
+    if (!bWaiting && !CharacterUIStarted && (bUISmoke || bMapSmoke))
     {
         if (HUD)
         {
@@ -636,9 +626,9 @@ void AAC2GameMode::Tick(float Delta)
             }
         }
     }
-    if(OfflineEntering&&!bWaiting)
+    if(SmokeAvatarEntering&&!bWaiting)
     {
-        OfflineEntering=false;FrontEnd=false;P->SetActorHiddenInGame(false);P->SetDead(false);P->SetHeld(bRevealing);
+        SmokeAvatarEntering=false;FrontEnd=false;P->SetActorHiddenInGame(false);P->SetDead(false);P->SetHeld(bRevealing);
         if(auto* H=Cast<AAC2HUD>(PC->GetHUD()))if(H->GameUI)H->GameUI->RestoreOptions();
         if(auto* H=Cast<AAC2HUD>(PC->GetHUD()))if(H->CharacterUI)H->CharacterUI->NetworkEntered();
     }
@@ -1496,7 +1486,7 @@ void AAC2PlayerController::Burst()
 }
 void AAC2PlayerController::CombatMode()
 {
-    if(auto* M=GetWorld()->GetAuthGameMode<AAC2GameMode>()) M->SetCombat(!M->InCombat());
+    if(auto* M=GetWorld()->GetAuthGameMode<AAC2GameMode>()) M->SetCombat(false);
 }
 bool AAC2GameMode::InCombat() const
 {
@@ -1615,7 +1605,7 @@ void AAC2PlayerController::CloseUI()
             return;
         }
     if (auto *H = Cast<AAC2HUD>(GetHUD()))
-        if (H->GameUI && H->GameUI->ClosePanels())
+        if (H->GameUI && H->GameUI->ClosePanels(true))
             return;
     if (auto *H = Cast<AAC2HUD>(GetHUD()))
         if (H->CharacterUI && H->CharacterUI->IsOpen())
@@ -1653,14 +1643,10 @@ void AAC2PlayerController::CharacterStats()
 }
 void AAC2PlayerController::CharacterSelect()
 {
-    if (auto* M=GetWorld()->GetAuthGameMode<AAC2GameMode>()) if(M->Network) {M->Network->Logout();return;}
-    if(auto* M=GetWorld()->GetAuthGameMode<AAC2GameMode>())M->LeaveWorld();
-    if (auto *H = Cast<AAC2HUD>(GetHUD()))
-    {
-        H->InitializeCharacterUI();
-        if (H->CharacterUI)
-            H->CharacterUI->Open(SAC2CharacterUI::EScreen::Select);
-    }
+    auto* Mode = GetWorld()->GetAuthGameMode<AAC2GameMode>();
+    if (!Mode) return;
+    if (Mode->Network && Mode->Network->IsWorld())
+        Mode->Network->Logout();
 }
 void AAC2GameMode::UIAction(FName Action)
 {

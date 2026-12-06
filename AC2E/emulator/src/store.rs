@@ -13,6 +13,8 @@ use std::{
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PHYSICAL_VALUES: usize = 256;
 mod compaction;
+mod chests;
+pub(crate) use chests::CHEST_ITEM_LIMIT;
 mod drops;
 pub use drops::DroppedItem;
 
@@ -111,6 +113,7 @@ pub struct Store {
     lock: PathBuf,
     pub characters: BTreeMap<u64, Character>,
     pub drops: BTreeMap<u64, DroppedItem>,
+    pub(crate) chests: chests::Contents,
     poisoned: bool,
     positions_path: PathBuf,
     positions: BTreeMap<u64, Placement>,
@@ -181,6 +184,7 @@ impl Store {
                 lock: lock.clone(),
                 characters,
                 drops: journal.drops,
+                chests: journal.chests,
                 poisoned: false,
                 positions_path,
                 positions,
@@ -804,7 +808,7 @@ impl Store {
         let plan=crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)?;
         if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty() {return Ok(());}
         let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
-        self.append_record(&format!("m1\t{id}\t{}\t{time}\t{first}",action.encode()))?;
+        self.append_record(&format!("m2\t{id}\t{}\t{time}\t{first}",action.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;Ok(())
     }
     pub fn notebook_transaction(&mut self,account:&str,id:u64,action:crate::warder_notebook::Action,time:u64)->io::Result<()> {
@@ -1199,7 +1203,7 @@ impl Store {
                 return Err(error);
             }
         };
-        if before.characters != self.characters || before.drops != self.drops || before.revision != self.revision {
+        if before.characters != self.characters || before.drops != self.drops || before.chests != self.chests || before.revision != self.revision {
             self.poisoned = true;
             return Err(invalid("journal differs from active character state"));
         }
@@ -1229,6 +1233,7 @@ impl Store {
         };
         if after.characters != before.characters
             || after.drops != before.drops
+            || after.chests != before.chests
             || after.revision != before.revision
             || after.relocations.len() != before.relocations.len()
             || before.relocations.iter().any(|(id, (_, position))| {
@@ -1342,6 +1347,7 @@ pub fn decode_journal(bytes: &[u8]) -> io::Result<BTreeMap<u64, Character>> {
 struct JournalState {
     characters: BTreeMap<u64, Character>,
     drops: BTreeMap<u64, DroppedItem>,
+    chests: chests::Contents,
     relocations: BTreeMap<u64, (u64, Placement)>,
     revision: u64,
 }
@@ -1399,6 +1405,7 @@ fn decode_journal_collect(
         std::str::from_utf8(bytes).map_err(|_| invalid("invalid character journal encoding"))?;
     let mut records: BTreeMap<u64, Character> = BTreeMap::new();
     let mut drops = BTreeMap::new();
+    let mut chests = BTreeMap::new();
     let mut relocations = BTreeMap::new();
     let mut revision = 0u64;
     let mut run = compaction::Run::default();
@@ -2017,7 +2024,7 @@ fn decode_journal_collect(
             publish_encounter_shares(&mut records, shared);
             continue;
         }
-        if fields.len()==5 && fields[0]=="m1" {
+        if fields.len()==5 && matches!(fields[0],"m1"|"m2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid lesson owner"))?;
             let action=crate::arwic_mines::Action::decode(fields[2])?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid lesson time"))?;
@@ -2025,7 +2032,9 @@ fn decode_journal_collect(
             let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Lesson identity overflow"))?;
             if first!=expected {return Err(invalid("Lesson item identity mismatch"));}
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Lesson owner unavailable"))?;
-            let plan=crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)?;
+            let plan=if fields[0]=="m1" {
+                crate::arwic_mines::plan_with_iron_limit(&c.quests,&c.inventory,action,first,time,u32::from(u16::MAX))
+            } else {crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)}?;
             let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
             c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
         }
@@ -2128,6 +2137,10 @@ fn decode_journal_collect(
             }
             character.inventory = inventory;
             character.progression = progression;
+            continue;
+        }
+        if matches!((fields[0], fields.len()), ("cd1" | "ct1", 6) | ("cb1" | "cb2", 5) | ("cs1" | "cw1", 9)) {
+            chests::replay(&fields,&mut records,&mut chests)?;
             continue;
         }
         if matches!((fields[0],fields.len()), ("wd1" | "wp1",4) | ("wd2",5) | ("wx1",3)) {
@@ -2306,6 +2319,7 @@ fn decode_journal_collect(
     Ok(JournalState {
         characters: records,
         drops,
+        chests,
         relocations,
         revision,
     })
@@ -3217,7 +3231,7 @@ mod tests {
             assert!(s.characters[&1].professions.1.jobs.contains_key(&id));
             s.windmill_transaction("local",1,Action::Locate{item:id,point:[t[0] as u32,(t[1] as f32).to_bits(),(t[2] as f32).to_bits(),(t[3] as f32).to_bits()]},101).unwrap();
             let id=s.next_item_id().unwrap();let slot=s.characters[&1].inventory.free_slot().unwrap();
-            s.inventory_command("local",1,crate::inventory::Command::Grant(crate::inventory::Item{id,definition:STONE,visual:0x1f000434,quantity:25,stack_limit:u16::MAX,equipment_mask:0,location:crate::inventory::Location::Bag(slot),roll:None})).unwrap();
+            s.inventory_command("local",1,crate::inventory::Command::Grant(crate::inventory::Item{id,definition:STONE,visual:0x1f000434,quantity:25,stack_limit:crate::professions::stack_limit(STONE).expect("catalog material"),equipment_mask:0,location:crate::inventory::Location::Bag(slot),roll:None})).unwrap();
             s.windmill_transaction("local",1,Action::Stone(id),102).unwrap();s.compact_journal().unwrap();
         }
         {

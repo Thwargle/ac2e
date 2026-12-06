@@ -208,7 +208,7 @@ impl Content {
     }
     pub fn set_chest_open(&mut self,id:u64,open:bool)->io::Result<Option<Arc<[u8]>>> {
         let object=self.objects.get_mut(&id).filter(|o|o.active).ok_or_else(||invalid("Chest unavailable."))?;
-        if object.service!=Some(crate::services::Service::Chest{locked:false}) {return Err(invalid("Chest cannot be opened."));}
+        if !matches!(object.service,Some(crate::services::Service::Chest{locked:false,..})) {return Err(invalid("Chest cannot be opened."));}
         if object.door_open==open{return Ok(None);}
         let stamp=object.visual_stamp.checked_add(2).ok_or_else(||invalid("Chest state limit reached."))?;
         let wire:Arc<[u8]>=crate::services::door_mode(id,object.instance,stamp,open).into();

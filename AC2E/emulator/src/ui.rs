@@ -482,7 +482,7 @@ pub fn player_all_quests_options(
         ],
     );
     if let Some(book) = quests {
-        args.extend(book.list_graph()?);
+        args.extend(book.list_with_inventory(inventory)?);
     } else {
         graph(&mut args, &[Object::native(0xa1, &[0])]);
     }
@@ -522,9 +522,22 @@ pub fn player_all_quests_options(
     args.extend(script::integer(0)); // Empty effect/inventory sequence.
     inventory_map(&mut args, inventory, true);
     inventory_map(&mut args, inventory, false);
-    // Four empty development bags. Capacity is policy, not a recovered grant.
+    pack_backpack(&mut args,inventory);
+    args.extend(script::integer(1));
+    args.extend(script::integer(0));
+    script::private_call(LOAD, &args)
+}
+
+pub(crate) fn backpack_contents(inventory: &crate::inventory::Inventory) -> Result<Vec<u8>,WorldError> {
+    let mut args=Vec::new();
+    pack_backpack(&mut args,Some(inventory));
+    script::private_call(0x820e0053,&args)
+}
+
+fn pack_backpack(args:&mut Vec<u8>, inventory:Option<&crate::inventory::Inventory>) {
+    // Four backpack segments in the local capacity policy.
     graph(
-        &mut args,
+        args,
         &[
             Object::native(0x65, &[4, 2, 3, 4, 5]),
             Object::interpreted(0x24a7, &[(42, INT), (bag_count(inventory, 0, 42), INT)]),
@@ -533,7 +546,7 @@ pub fn player_all_quests_options(
             Object::interpreted(0x24a7, &[(12, INT), (bag_count(inventory, 66, 78), INT)]),
         ],
     );
-    graph(&mut args, &[Object::native(0x3b, &[0])]);
+    graph(args, &[Object::native(0x3b, &[0])]);
     let mut bag_items = Vec::new();
     if let Some(inventory) = inventory {
         for item in inventory.items() {
@@ -547,10 +560,7 @@ pub fn player_all_quests_options(
     for id in bag_items {
         list.extend([id as u32, (id >> 32) as u32]);
     }
-    graph(&mut args, &[Object::native(0x3b, &list)]);
-    args.extend(script::integer(1));
-    args.extend(script::integer(0));
-    script::private_call(LOAD, &args)
+    graph(args, &[Object::native(0x3b, &list)]);
 }
 
 fn bag_count(inventory: Option<&crate::inventory::Inventory>, start: u16, end: u16) -> u32 {

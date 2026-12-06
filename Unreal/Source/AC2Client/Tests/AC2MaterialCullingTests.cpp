@@ -83,7 +83,7 @@ bool FAC2TentCullingTest::RunTest(const FString&)
             FAC2PreviewLighting Lighting;Lighting.Ambient=FLinearColor(.7,.7,.7);
             if(Preview)State->Assets->SetPreviewLighting(Lighting,FTransform::Identity);
             TestTrue(TEXT("Load exact native tent"),State->Assets->DrawModel(0x1f00192d,State->Model,Root));
-            if(!Preview)UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&){return false;});
+            if(!Preview)UpdateAC2WorldLighting(World,Lighting,[](const FVector&,FAC2PreviewLighting&,uint32){return false;});
             State->Bounds=State->Assets->ModelBounds();
             AddInfo(FString::Printf(TEXT("Tent bounds: %s"),*State->Bounds.ToString()));
             auto* Camera=World->SpawnActor<AActor>();

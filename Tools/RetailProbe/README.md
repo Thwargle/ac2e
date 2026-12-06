@@ -83,11 +83,9 @@ Omit `--selected` to examine the null-target case. The harness supplies only the
 physics StopBehavior return value; it does not simulate combat or contact a server.
 
 `--move-desc` executes `InvMoveDesc::3F` for a synthetic corpse-to-player transfer,
-preserving the native constructor's unsigned ID and ordinal tags. Set
-`AC2_MOVE_ORACLE` to its JSON output to run the ignored
-`native_loot_transfer_matches_installed_dat_constructor` test. Both oracles were
-checked against the locally patched Icefire DAT snapshot. No recovered binary
-fixtures or DAT contents are committed.
+preserving the native constructor's unsigned ID and ordinal tags. Ordinary
+corpse pickup sends `Use` for the contained item. The server assigns move type
+20 in its receipt. The recorded Human tutorial verifies both operations.
 
 `--move-desc drop` and `--move-desc give` instead use a synthetic player-owned
 stack of three items. They execute the same constructor, then its native move-type
@@ -99,6 +97,16 @@ Set `AC2_DROP_ORACLE` or `AC2_GIVE_ORACLE` to the corresponding JSON and run the
 ignored `native_ground_drop_matches_dat_constructor_and_direction` or
 `native_give_matches_dat_constructor_and_direction` bridge test. Both modes were
 checked separately against stock Legions and the patched Icefire snapshot.
+
+`--move-desc deposit` runs the native constructor and type-34 setter for a
+70,001-unit backpack-to-chest move. Set `AC2_DEPOSIT_ORACLE` to its JSON and
+run `partial_chest_request_matches_dat_constructor_and_captured_target_type`
+in the bridge. The test supplies the two observed chest types separately.
+
+`--move-desc withdraw` builds a 70,001-unit chest-to-backpack descriptor with
+source slot 7 and destination slot 4. Set `AC2_WITHDRAW_ORACLE` to its JSON
+and run the ignored `chest_withdraw_matches_dat_constructor` bridge test.
+The separate DAT classifier test checks both chest types against a player.
 
 `--bulk-desc` executes the named `InvTakeAllDesc` and `InvTransmuteAllDesc`
 constructors in the selected DAT. Stock Legions and Icefire allocate different

@@ -392,76 +392,19 @@ void SAC2CharacterUI::Refresh()
     }
     Content->SetContent(Creation());
 }
-bool SAC2CharacterUI::Persist(const FAC2CharacterStore &Previous)
-{
-    if(Mode->Network) return false;
-    if (!Mode->CharacterDataReady || !Mode->Characters.Save(Mode->CharacterSavePath, Message))
-    {
-        Mode->Characters = Previous;
-        return false;
-    }
-    return true;
-}
 void SAC2CharacterUI::Create()
 {
-    const auto *A = Mode->CharacterCatalog.Avatar(Race, Sex);
-    if (!A || !Mode->CharacterDataReady)
+    if (!Mode->Network || !Mode->Network->IsSelection() || !Mode->CharacterDataReady)
         return;
-    if(Mode->Network) {Mode->Network->Create(DraftName,*A,A->Heights[HeightIndex],A->Builds[BuildIndex],Appearance);return;}
-    auto Previous = Mode->Characters;
-    if (!Mode->Characters.Create(DraftName, Race, Sex, A->Heights[HeightIndex], A->Builds[BuildIndex],
-                                 Mode->CharacterCatalog, Message, &Appearance) ||
-        !Persist(Previous))
-    {
-        Refresh();
-        return;
-    }
-    Enter();
+    const auto* Avatar = Mode->CharacterCatalog.Avatar(Race, Sex);
+    if (Avatar && Avatar->Heights.IsValidIndex(HeightIndex) && Avatar->Builds.IsValidIndex(BuildIndex))
+        Mode->Network->Create(DraftName, *Avatar, Avatar->Heights[HeightIndex], Avatar->Builds[BuildIndex], Appearance);
 }
 void SAC2CharacterUI::Enter()
 {
-    auto *P = Mode->Characters.Active();
-    if (!P || !Mode->CharacterDataReady)
-        return;
-    if(Mode->Network) {Mode->Network->Enter(P->Id);return;}
-    const auto *A = Mode->CharacterCatalog.Avatar(P->Race, P->Sex);
-    auto *PC = Mode->GetWorld()->GetFirstPlayerController();
-    auto *Pawn = PC ? Cast<AAC2Explorer>(PC->GetPawn()) : nullptr;
-    if (!A || !Pawn ||
-        !Pawn->ApplyAvatar(A->Physics, P->Height, P->Build,
-                           A->Resolve(P->Appearance, P->ClothingMask(Mode->CharacterCatalog))))
-    {
-        Message = TEXT("The character model could not be loaded.");
-        Refresh();
-        return;
-    }
-    if (!Mode->EnterOfflineCharacter())
-    {
-        Message = TEXT("No clear space for this character here. Choose a smaller body or return after "
-                       "traveling to an open area.");
-        Refresh();
-        return;
-    }
-    if (!Mode->Characters.Save(Mode->CharacterSavePath, Message))
-    {
-        Refresh();
-        return;
-    }
-    Mode->Notice = TEXT("Welcome, ") + P->Name;
-    if(!Mode->InWorld())return; // Opaque selection remains until placement and streaming finish.
-    Screen = EScreen::Stats;
-    Close();
-}
-bool SAC2CharacterUI::SmokeCreate(FString &Error)
-{
-    DraftName = TEXT("UI Adventurer");
-    Create();
-    if ((IsOpen() && Mode->InWorld()) || !Mode->Characters.Active())
-    {
-        Error = Message;
-        return false;
-    }
-    return true;
+    if (Mode->Network && Mode->Network->IsSelection() && Mode->CharacterDataReady)
+        if (const auto* Character = Mode->Characters.Active())
+            Mode->Network->Enter(Character->Id);
 }
 bool SAC2CharacterUI::SmokePreview(int32 Index)
 {

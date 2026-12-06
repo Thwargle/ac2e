@@ -57,7 +57,7 @@ class AAC2GameMode : public AGameModeBase
     bool InWorld() const { return !FrontEnd; }
     bool WantsPortalSpace() const
     {
-        return OfflineEntering || NetworkTravel || bTeleport || PendingCell || bRevealing ||
+        return SmokeAvatarEntering || NetworkTravel || bTeleport || PendingCell || bRevealing ||
                (Network && (Network->Phase == TEXT("entering") || Network->NeedsPlacement ||
                             Network->PortalSpaceRequested || (WaitingForExitAnimation && Network->PlayingStoryScene())));
     }
@@ -75,19 +75,17 @@ class AAC2GameMode : public AGameModeBase
     FAC2ConnectionSettings LastLogin;
     FString LastAccountEndpoint;
     bool HasLastLogin=false;
-    void Offline();
-    bool EnterOfflineCharacter();
     void Recall();
     TUniquePtr<FAC2Network> Network;
     FAC2CharacterCatalog CharacterCatalog;
     FAC2CharacterStore Characters;
-    FString CharacterSavePath, CharacterError;
+    FString CharacterError;
     bool CharacterDataReady = false;
     float StrikeCooldown() const
     {
         return FMath::Clamp(AttackCooldown / .5f, 0.f, 1.f);
     }
-    FString Notice = TEXT("Offline sandbox / local NPCs");
+    FString Notice;
     UPROPERTY() TObjectPtr<AAC2Mob> Target;
     const TArray<TWeakObjectPtr<AAC2Mob>> &MobList() const
     {
@@ -125,6 +123,7 @@ class AAC2GameMode : public AGameModeBase
     bool SceneReadyToReveal();
     TUniquePtr<FAC2Audio> Audio;
     TUniquePtr<FAC2WorldStream> Stream;
+    TSharedPtr<class FAC2DisplayGamma, ESPMode::ThreadSafe> DisplayGamma;
     TUniquePtr<FAC2SkyRenderer> Sky;
     TUniquePtr<FAC2FarTerrain> Far;
     TUniquePtr<FAC2Effects> Effects;
@@ -139,7 +138,7 @@ class AAC2GameMode : public AGameModeBase
     FVector Destination = FVector::ZeroVector, LastSafe = FVector::ZeroVector,
             StreamFocus = FVector::ZeroVector;
     bool bReady = false, bTeleport = false, bWaiting = false, bSmoke = false, bSmokeJumped = false;
-    bool FrontEnd=true, LoginStarted=false, OfflineEntering=false;
+    bool FrontEnd=true, LoginStarted=false, SmokeAvatarEntering=false;
     int32 SmokeStage = 0;
     float SmokeTime = 0, StageTime = 0;
     FVector SmokeStart = FVector::ZeroVector;
@@ -149,6 +148,7 @@ class AAC2GameMode : public AGameModeBase
     bool OfflineDeparture = false;
     int32 UIStage = 0;
     float UITime = 0;
+    bool StartSmokeAvatar(FString& Error);
     void UISmokeTick(float DeltaTime);
     bool bControllerSmoke=false;
     int32 ControllerStage=0;

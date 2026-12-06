@@ -10,7 +10,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Door { locked: bool },
-    Chest { locked: bool },
+    Chest { locked: bool, max_items: Option<u32> },
     Sign,
     Vendor,
 }
@@ -105,7 +105,7 @@ impl Profiles {
                     })
                 } else if did == 3723 {
                     // Chest templates (Drudge Potion, Encomium and Supply chests).
-                    Some(Service::Chest {locked:[0x41000195,0x410000b6,0x41000133,0x41000131,0x41000135]
+                    Some(Service::Chest {max_items:props.get(&0x41000218).copied(),locked:[0x41000195,0x410000b6,0x41000133,0x41000131,0x41000135]
                         .iter().any(|k|props.get(k).is_some_and(|v|*v!=0))})
                 } else if did == 411 || (4000..=4075).contains(&did) {
                     // WLib RoadSignTemplate and its town/gateway subclasses.

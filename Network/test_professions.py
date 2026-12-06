@@ -135,7 +135,7 @@ def main():
             mark=len(p.events);p.send('logout',id=p.id);until(p,mark,'selection');p.close();peers.remove(p)
             p=craft.connect(character=character);peers.append(p)
             bag=until(p,0,'inventory')['items'];mark=len(p.events)
-            p.send('drop_item',id=survey['id'],**{'from':bag.index(survey['id'])},quantity=1,landblock=0x02990000)
+            p.send('drop_item',id=survey['id'],**{'from':bag.index(survey['id'])},quantity=1)
             until(p,mark,'chat',lambda e:'cannot be dropped' in str(e))
             assert not any(e.get('event')=='inventory_remove' and e.get('id')==survey['id'] for e in p.events[mark:])
             mark=len(p.events);p.send('examine',id=survey['id']);panel=until(p,mark,'examination');assert 'Survey site:' in str(panel)

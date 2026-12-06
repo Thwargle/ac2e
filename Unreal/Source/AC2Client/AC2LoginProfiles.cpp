@@ -17,6 +17,13 @@ bool Match(const FString& V,const TCHAR* Pattern){FRegexMatcher M(FRegexPattern(
 bool IdValid(const FString& V){FGuid G;return FGuid::ParseExact(V,EGuidFormats::Digits,G);}
 FString Id(){return FGuid::NewGuid().ToString(EGuidFormats::Digits);}
 }
+FString AC2Icefire::StorageHost(const FString& EndpointHost, int32 GamePort, bool Direct)
+{
+    if (Direct && GamePort == Port && EndpointHost.Equals(Host, ESearchCase::IgnoreCase))
+        return PreviousHost;
+    return EndpointHost.ToLower();
+}
+
 FString FAC2ServerProfile::Scope() const
 {
     FString URL=Endpoint.TrimStartAndEnd().ToLower();URL.RemoveFromEnd(TEXT("/"));
@@ -46,7 +53,7 @@ void FAC2LoginProfiles::Defaults(const FString& DefaultDat)
     Servers.Add({Id(),TEXT("AC2E local"),TEXT("127.0.0.1"),TEXT("http://127.0.0.1:19400"),TEXT("7148"),DefaultDat,9000,false});
     FString IceDat=FPaths::ConvertRelativePathToFull(FPaths::ProjectDir()/TEXT("../Saved/IcefireClient"));
     if(!IFileManager::Get().FileExists(*(IceDat/TEXT("portal.dat"))))IceDat=DefaultDat;
-    Servers.Add({Id(),TEXT("Icefire"),TEXT("icefire.portalspace.net"),TEXT(""),TEXT("7160"),IceDat,8610,true});
+    Servers.Add({Id(),TEXT("Icefire"),AC2Icefire::Host,TEXT(""),TEXT("7160"),IceDat,AC2Icefire::Port,true});
     SelectedServer=Servers[0].Id;
 }
 bool FAC2LoginProfiles::Load(const FString& File,FString& Error)
@@ -67,7 +74,10 @@ bool FAC2LoginProfiles::Load(const FString& File,FString& Error)
            (Type!=TEXT("ac2e")&&Type!=TEXT("icefire"))||!(*J)->TryGetStringField(TEXT("host"),P.Host)||
            !(*J)->TryGetStringField(TEXT("endpoint"),P.Endpoint)||!(*J)->TryGetStringField(TEXT("protocol"),P.Protocol)||
            !(*J)->TryGetStringField(TEXT("dat_directory"),P.DatDirectory)||!(*J)->TryGetNumberField(TEXT("port"),Port)||Port<1||Port>65534||Port!=FMath::FloorToDouble(Port))return Bad();
-        P.Icefire=Type==TEXT("icefire");P.Port=int32(Port);Ids.Add(P.Id);Servers.Add(P);
+        P.Icefire=Type==TEXT("icefire");P.Port=int32(Port);
+        if (P.Icefire && P.Port == AC2Icefire::Port && P.Host.Equals(AC2Icefire::PreviousHost, ESearchCase::IgnoreCase))
+            P.Host=AC2Icefire::Host;
+        Ids.Add(P.Id);Servers.Add(P);
     }
     TSet<FString> AccountIds;
     for(const auto& V:*A){
@@ -136,6 +146,9 @@ bool FAC2LoginProfiles::ForgetPassword(FAC2AccountProfile& Account,FString& Erro
 {
 #if PLATFORM_WINDOWS
     if(CredDeleteW(*CredentialTarget(Account),CRED_TYPE_GENERIC,0)||GetLastError()==ERROR_NOT_FOUND){Account.CredentialScope.Reset();return true;}
-#endif
     Error=TEXT("Windows could not remove the saved password.");return false;
+#else
+    Account.CredentialScope.Reset();
+    return true;
+#endif
 }

@@ -1,4 +1,5 @@
 #include "AC2GameMode.h"
+#include "AC2DisplayGamma.h"
 #include "AC2Explorer.h"
 #include "AC2CharacterUI.h"
 #include "AC2GameUI.h"
@@ -42,7 +43,7 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
         }
         for (TActorIterator<ASkyLight> It(GetWorld()); It; ++It) ++Ambient;
         for (TActorIterator<AExponentialHeightFog> It(GetWorld()); It; ++It) ++Fog;
-        return Suns==Expected && Ambient==Expected && Fog==Expected;
+        return Suns==Expected && Ambient==Expected && Fog==0; // Native range fog uses a scene pass.
     };
     auto Capture=[](const TCHAR* Name){FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("Screenshots")/Name,true,false);};
     switch(ControllerStage)
@@ -52,8 +53,7 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
         {Finish(TEXT("World or default avatar loaded before login"));return;}
         Capture(TEXT("AC2Controller-login.png"));break;
     case 1:
-        Offline();
-        if(!H->CharacterUI->SmokeCreate(Error)){Finish(Error);return;}
+        if(!StartSmokeAvatar(Error)){Finish(Error);return;}
         break;
     case 2: {
         if(!InWorld()||bWaiting||bRevealing||WaitingForExitAnimation){ControllerNext=ControllerTime+.5f;return;}
@@ -64,8 +64,9 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
            !P->Camera->PostProcessSettings.bOverride_MotionBlurAmount || P->Camera->PostProcessSettings.MotionBlurAmount!=0)
         {Finish(TEXT("Temporal AA or motion blur enabled for CPU-skinned models"));return;}
         const auto* Viewport=GetWorld()->GetGameViewport();
-        if(!Viewport || Viewport->EngineShowFlags.Tonemapper || Viewport->EngineShowFlags.Bloom ||
-           Viewport->EngineShowFlags.EyeAdaptation || Viewport->EngineShowFlags.ColorGrading ||
+        if(!Viewport || !Viewport->EngineShowFlags.PostProcessing ||
+           (Viewport->EngineShowFlags.Tonemapper && (!DisplayGamma || !DisplayGamma->HasRendered())) ||
+           Viewport->EngineShowFlags.Bloom || Viewport->EngineShowFlags.EyeAdaptation ||
            IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage"))->GetFloat()!=100)
         {Finish(TEXT("Native display gamma / full-resolution policy not applied"));return;}
         UE_LOG(LogTemp,Display,TEXT("AC2 render: native display gamma, 100%% resolution, spatial FXAA, motion blur off, DAT sunlight direction PASS"));
@@ -98,7 +99,7 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
         if(!P->GetCharacterMovement()->IsFalling()){Finish(TEXT("Jump did not enter air"));return;}
         Capture(TEXT("AC2Controller-jumping.png"));break;
     case 7:
-        if(InCombat() || P->GetNativeMode()!=AC2Motion::Peace){Finish(TEXT("Offline Z did not restore peace"));return;}
+        if(!H->GameUI->SmokeCombatInput(5,Error)){Finish(Error);return;}
         if(!P->PlayBehavior(AC2Motion::Attack,AC2Motion::Unarmed)){Finish(TEXT("Native attack animation missing"));return;}
         ControllerNext=ControllerTime+.2f;++ControllerStage;return;
     case 8:Capture(TEXT("AC2Controller-attack.png"));break;
@@ -121,8 +122,11 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
         if(InWorld()||bReady||!P->IsHidden()){Finish(TEXT("Logout left world visible"));return;}
         if(!CheckEnvironment(0)){Finish(TEXT("Logout left lights or fog active"));return;}
         break;
-    case 16:Capture(TEXT("AC2Controller-selection.png"));break;
-    case 17:H->CharacterUI->SmokeEnter();break;
+    case 16:
+        if (H->CharacterUI->CurrentScreen() != SAC2CharacterUI::EScreen::Login)
+        {Finish(TEXT("Logout did not return to server login"));return;}
+        Capture(TEXT("AC2Controller-logout.png"));break;
+    case 17:if (!StartSmokeAvatar(Error)) {Finish(Error);return;} break;
     case 18:
         if(!InWorld()||bWaiting||bRevealing||WaitingForExitAnimation){ControllerNext=ControllerTime+.5f;return;}
         if(!P->HasModel()||P->IsHidden()||P->IsHeld()){Finish(TEXT("Reentry failed"));return;}

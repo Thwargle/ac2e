@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test)
+param([switch]$Test,[switch]$PrepareOnly)
 $ErrorActionPreference='Stop'
 $cargo=Join-Path $PSScriptRoot 'Tools/Rust/cargo/bin/cargo.exe'
 if(Test-Path -LiteralPath $cargo) {
@@ -22,6 +22,7 @@ if($LASTEXITCODE -ne 0){
     & git -C $reference apply $ambientPatch
     if($LASTEXITCODE -ne 0){throw 'Ambient audio patch failed.'}
 }
+if ($PrepareOnly) { return }
 & $cargo build --release --locked --manifest-path $manifest
 if($LASTEXITCODE -ne 0){throw 'AC2 DAT audio build failed.'}
 if($Test){

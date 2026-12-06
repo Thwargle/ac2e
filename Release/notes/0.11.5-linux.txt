@@ -1,0 +1,3 @@
+AC2:Unreal 0.11.5 for Linux x86_64
+
+Fixed the black avatar chooser during character creation on Icefire. All ten avatars can be previewed and selected, and selecting an avatar opens customization.

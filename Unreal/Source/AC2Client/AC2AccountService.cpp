@@ -11,6 +11,20 @@ struct FInternet
     ~FInternet(){if(Handle)WinHttpCloseHandle(Handle);}
 };
 }
+#elif PLATFORM_LINUX
+#include "HAL/FileManager.h"
+#include <curl/curl.h>
+namespace
+{
+size_t AppendReply(char* Data, size_t Size, size_t Count, void* Context)
+{
+    auto& Bytes = *static_cast<TArray<uint8>*>(Context);
+    if (!Size || Count > static_cast<size_t>(8192 - Bytes.Num()) / Size) return 0;
+    const size_t Length = Size * Count;
+    Bytes.Append(reinterpret_cast<const uint8*>(Data), static_cast<int32>(Length));
+    return Length;
+}
+}
 #endif
 FAC2AccountReply AC2AccountLogin(const FString& URL,const FString& JSON)
 {
@@ -41,6 +55,45 @@ FAC2AccountReply AC2AccountLogin(const FString& URL,const FString& JSON)
         Bytes.SetNum(Offset+Read);
     }
     FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Bytes.GetData()),Bytes.Num());Reply.Body=FString(Text.Length(),Text.Get());
+#elif PLATFORM_LINUX
+    CURL* Request = curl_easy_init();
+    if (!Request) return Reply;
+    curl_slist* Headers = curl_slist_append(nullptr, "Content-Type: application/json");
+    if (Headers)
+    {
+        const FTCHARToUTF8 Address(*URL), Payload(*JSON);
+        TArray<uint8> Bytes;
+        curl_easy_setopt(Request, CURLOPT_URL, Address.Get());
+        curl_easy_setopt(Request, CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(Request, CURLOPT_FOLLOWLOCATION, 0L);
+        curl_easy_setopt(Request, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(Request, CURLOPT_TIMEOUT_MS, 10000L);
+        curl_easy_setopt(Request, CURLOPT_HTTPHEADER, Headers);
+        curl_easy_setopt(Request, CURLOPT_POSTFIELDS, Payload.Get());
+        curl_easy_setopt(Request, CURLOPT_POSTFIELDSIZE, static_cast<long>(Payload.Length()));
+        curl_easy_setopt(Request, CURLOPT_WRITEFUNCTION, AppendReply);
+        curl_easy_setopt(Request, CURLOPT_WRITEDATA, &Bytes);
+        for (const char* Bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem"})
+        {
+            if (IFileManager::Get().FileExists(UTF8_TO_TCHAR(Bundle)))
+            {
+                curl_easy_setopt(Request, CURLOPT_CAINFO, Bundle);
+                break;
+            }
+        }
+        long Status = 0;
+        if (curl_easy_perform(Request) == CURLE_OK && curl_easy_getinfo(Request, CURLINFO_RESPONSE_CODE, &Status) == CURLE_OK)
+        {
+            Reply.Status = static_cast<uint32>(Status);
+            if (Bytes.Num())
+            {
+                const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Bytes.GetData()), Bytes.Num());
+                Reply.Body = FString(Text.Length(), Text.Get());
+            }
+        }
+        curl_slist_free_all(Headers);
+    }
+    curl_easy_cleanup(Request);
 #endif
     return Reply;
 }

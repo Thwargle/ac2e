@@ -16,16 +16,35 @@ bool FAC2LoginProfilesTest::RunTest(const FString&)
     TestTrue(TEXT("Load absent profiles"),Profiles.Load(File,Error));Profiles.Defaults(AC2::ResolveDatDirectory(TEXT("")));
     TestEqual(TEXT("Separate AC2E and Icefire defaults"),Profiles.Servers.Num(),2);
     auto& Server=Profiles.Servers[1];TestTrue(TEXT("Icefire direct GLS"),Server.Icefire);TestEqual(TEXT("Icefire game port"),Server.Port,8610);
+    TestEqual(TEXT("New installs use the current Icefire hostname"),Server.Host,FString(AC2Icefire::Host));
+    auto OldServer=Server;
+    OldServer.Host=AC2Icefire::PreviousHost;
+    TestEqual(TEXT("Public realm keeps its existing DAT cache and character preference key"),
+        AC2Icefire::StorageHost(Server.Host,Server.Port,true),OldServer.Host);
+    TestEqual(TEXT("Alternate ports keep independent local storage"),
+        AC2Icefire::StorageHost(Server.Host,Server.Port+1,true),Server.Host);
     FAC2AccountProfile Account{FGuid::NewGuid().ToString(EGuidFormats::Digits),Server.Id,TEXT("ProfileTest"),TEXT("")};
     const FString Secret=FGuid::NewGuid().ToString()+TEXT("-OnlyForThisTest");
-    TestTrue(TEXT("Store in current user's credential vault"),Profiles.StorePassword(Account,Server,Secret,Error));
+    TestEqual(TEXT("Password storage requires a supported credential vault"), Profiles.StorePassword(Account,Server,Secret,Error), PLATFORM_WINDOWS != 0);
     Profiles.Accounts.Add(Account);Profiles.SelectedServer=Server.Id;Profiles.SelectedAccount=Account.Id;
     TestTrue(TEXT("Save metadata"),Profiles.Save(Error));
     FString Json;FFileHelper::LoadFileToString(Json,*File);TestFalse(TEXT("JSON never contains the password"),Json.Contains(Secret));
     TestFalse(TEXT("JSON has no password field"),Json.Contains(TEXT("\"password\"")));
     FAC2LoginProfiles Reloaded;TestTrue(TEXT("Reload profiles"),Reloaded.Load(File,Error));
     TestEqual(TEXT("Restore selected server"),Reloaded.SelectedServer,Server.Id);TestEqual(TEXT("Restore selected account"),Reloaded.SelectedAccount,Account.Id);
-    FString Read;TestTrue(TEXT("Read vault after restart"),Reloaded.ReadPassword(Reloaded.Accounts[0],Reloaded.Servers[1],Read));TestEqual(TEXT("Password roundtrip"),Read,Secret);Read.Reset();
+    // Load an existing profile with a renamed label and an additional private realm.
+    auto Private=OldServer;Private.Id=FGuid::NewGuid().ToString(EGuidFormats::Digits);Private.Port++;
+    Reloaded.Servers[1]=OldServer;Reloaded.Servers[1].Name=TEXT("My Icefire");
+    Reloaded.Servers.Add(Private);
+    TestTrue(TEXT("Write legacy fixture"),Reloaded.Save(Error));
+    TestTrue(TEXT("Load legacy fixture"),Reloaded.Load(File,Error));
+    TestTrue(TEXT("Only the former default endpoint migrates"),
+        Reloaded.Servers[1].Host==AC2Icefire::Host && Reloaded.Servers[1].Name==TEXT("My Icefire") &&
+        Reloaded.Servers[1].DatDirectory==Server.DatDirectory && Reloaded.Servers[2].Host==Private.Host &&
+        Reloaded.Servers[1].Id==Server.Id && Reloaded.SelectedAccount==Account.Id);
+    FString Read;
+#if PLATFORM_WINDOWS
+    TestTrue(TEXT("Read vault after restart"),Reloaded.ReadPassword(Reloaded.Accounts[0],Reloaded.Servers[1],Read));TestEqual(TEXT("Password roundtrip"),Read,Secret);Read.Reset();
     auto Changed=Server;Changed.Host=TEXT("other.example");TestFalse(TEXT("Never reuse saved password on a different host"),Reloaded.ReadPassword(Account,Changed,Read));
     Changed=Server;Changed.Port++;TestFalse(TEXT("Never reuse saved password on a different port"),Reloaded.ReadPassword(Account,Changed,Read));
     Changed=Server;Changed.Icefire=false;TestFalse(TEXT("Never reuse saved password across server types"),Reloaded.ReadPassword(Account,Changed,Read));
@@ -34,6 +53,9 @@ bool FAC2LoginProfilesTest::RunTest(const FString&)
     TestTrue(TEXT("AC2E credential"),Profiles.StorePassword(Local,Changed,Secret,Error));
     Changed.Endpoint=TEXT("https://other.example");TestFalse(TEXT("Account service URL is part of credential identity"),Profiles.ReadPassword(Local,Changed,Read));
     TestTrue(TEXT("Remove AC2E credential"),Profiles.ForgetPassword(Local,Error));
+#else
+    TestFalse(TEXT("Linux prompts for a password on sign-in"), Reloaded.ReadPassword(Account,Server,Read));
+#endif
     TestTrue(TEXT("Remove Icefire credential"),Reloaded.ForgetPassword(Reloaded.Accounts[0],Error));
     TestFalse(TEXT("Removed password cannot be read"),Profiles.ReadPassword(Account,Server,Read));
     FFileHelper::SaveStringToFile(TEXT("broken json"),*File);FAC2LoginProfiles Broken;

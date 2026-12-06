@@ -49,16 +49,25 @@ def main():
     hidden = next(e[0] for e in archive.entries() if e[0] >> 16 == cell >> 16 and
                   256 <= e[0] & 0xffff < 0xfffe and e[0] not in visible)
     spawn = [59.060577, 240.199, -44.606205]
-    source = next(line.split('\t') for line in content.read_text().splitlines()[1:]
-                  if line and not line.startswith('#') and line.split('\t')[1] == '470007d1')
-    fixture_ids = [0x8140000000030200 + n for n in range(4)]
-    with content.open('a') as output:
-        for iid, room, offset in [(fixture_ids[0], adjacent, 12), (fixture_ids[1], adjacent, 1),
-                                  (fixture_ids[2], hidden, 1), (fixture_ids[3], adjacent, 14)]:
-            row = source[:]
-            row[0], row[3] = f'{iid:016x}', f'{room:08x}'
-            row[4:7] = [str(spawn[0] + offset), str(spawn[1]), str(spawn[2])]
-            output.write('\t'.join(row) + '\n')
+    # The encounter system recognizes the authored practice Idol instance IDs.
+    # Move four of those fixtures into the rooms used by this disposable world.
+    practice = ROOT / 'AC2E/emulator/tests/fixtures/human-practice-world.tsv'
+    fixture_ids = [int(row[0], 16) for line in practice.read_text().splitlines()
+                   if len(row := line.split('\t')) > 1 and row[1] == '470007d1'][:4]
+    assert len(fixture_ids) == 4
+    placements = dict(zip(fixture_ids, [(adjacent, 12), (adjacent, 1), (hidden, 1), (adjacent, 14)]))
+    lines = content.read_text().splitlines()
+    for index, line in enumerate(lines):
+        row = line.split('\t')
+        if len(row) < 7 or row[1] != '470007d1':
+            continue
+        placement = placements.pop(int(row[0], 16), None)
+        if placement:
+            room, offset = placement
+            row[3:7] = [f'{room:08x}', str(spawn[0] + offset), str(spawn[1]), str(spawn[2])]
+            lines[index] = '\t'.join(row)
+    assert not placements, placements
+    content.write_text('\n'.join(lines) + '\n')
     env = dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='1')
     log = (directory / 'server.log').open('w', encoding='utf-8')
     password = 'AC2e-' + uuid.uuid4().hex
@@ -80,7 +89,7 @@ def main():
                auth / 'account-stop.request')
         launch(['serve', '--bind', '127.0.0.1:19492', '--auth-data', str(auth), '--data', str(world),
                 '--game-data', str(DAT_DIRECTORY), '--content', str(content), '--initialize-ui', 'true',
-                '--lifestones', 'false', '--portals', 'false', '--seconds', '90'],
+                '--lifestones', 'false', '--portals', 'false', '--seconds', '180'],
                world / 'stop.request')
         for index, name in enumerate(['Recovery Hero', 'Recovery Observer']):
             ticket = login(f'combat_recovery_{index}')
@@ -97,15 +106,20 @@ def main():
         far, near, hidden_id, magic_target = map(str, fixture_ids)
         until(a, 0, 'object', lambda e: e['id'] == near)
         assert not any(e.get('event') == 'object' and e['id'] == hidden_id for e in a.events)
-        for command in ['combat', 'attack']:
-            start, observed = len(a.events), len(b.events)
-            a.send('target', id=far)
-            a.send(command, **({'enabled': True} if command == 'combat' else {'id': far}))
-            until(a, start, 'chat', lambda e: 'out of attack range' in str(e).lower())
-            until(a, start, 'combat', lambda e: not e['enabled'], timeout=4)
-            until(a, start, 'mode', lambda e: e['id'] == a.id and e['mode'] == 0x40000001)
-            until(b, observed, 'mode', lambda e: e['id'] == a.id and e['mode'] == 0x40000001)
-            assert not any(e.get('event') == 'hit' for e in a.events[start:])
+        # AC2E enters stance independently of the current selection.
+        a.send('target', id=far)
+        start = len(a.events)
+        a.send('combat', enabled=True)
+        until(a, start, 'combat', lambda e: e['enabled'])
+        a.send('combat', enabled=False)
+        until(a, start, 'combat', lambda e: not e['enabled'])
+        start, observed = len(a.events), len(b.events)
+        a.send('attack', id=far)
+        until(a, start, 'chat', lambda e: 'out of attack range' in str(e).lower())
+        until(a, start, 'combat', lambda e: not e['enabled'], timeout=4)
+        until(a, start, 'mode', lambda e: e['id'] == a.id and e['mode'] == 0x40000001)
+        until(b, observed, 'mode', lambda e: e['id'] == a.id and e['mode'] == 0x40000001)
+        assert not any(e.get('event') == 'hit' for e in a.events[start:])
         inventory = next(e for e in a.events if e.get('event') == 'inventory')
         sword = next(e for e in a.events if e.get('event') == 'object' and e.get('container') == a.id and e['entity'] == 0x470007ee)
         start = len(a.events)
@@ -126,15 +140,19 @@ def main():
         until(a, start, 'hit', lambda e: e['id'] == a.id)
         until(b, observed, 'hit', lambda e: e['id'] == near)
         until(a, start, 'quality', lambda e: e.get('id') == near and e['key'] == 0x102 and e['value'] == 0)
-        until(a, start, 'combat', lambda e: not e['enabled'])
+        # Finishing an attack leaves a living character in combat stance.
+        stop = len(a.events)
+        a.send('combat', enabled=False)
+        until(a, stop, 'combat', lambda e: not e['enabled'])
         for peer, mark in [(a, start), (b, observed)]:
             until(peer, mark, 'behavior', lambda e: e['id'] == near and e['behavior'] == 0x4100001f and e['mode'] == 0x41000005)
         # The old 1.5s removal cut the Idol's 2.375s native death short.
         time.sleep(2.6)
         for peer, mark in [(a, start), (b, observed)]:
             assert not any(e.get('event') == 'remove' and e['id'] == near for e in peer.events[mark:])
-        for peer, mark in [(a, start), (b, observed)]:
-            until(peer, mark, 'remove', lambda e: e['id'] == near, timeout=5)
+        # Lootable corpses occupy the spawn for 60 seconds. Check expiry after
+        # the ranged encounters so other combat can proceed during that period.
+        corpse_observers = [(a, start), (b, observed)]
         # Identical coordinates in a non-visible room never become a valid target.
         start = len(a.events)
         a.send('attack', id=hidden_id); time.sleep(.5)
@@ -163,7 +181,9 @@ def main():
             start, observed = len(a.events), len(b.events)
             a.send('attack', id=target)
             until(a, start, 'quality', lambda e: e.get('id') == target and e['key'] == 0x102 and e['value'] == 0)
-            until(a, start, 'combat', lambda e: not e['enabled'])
+            stop = len(a.events)
+            a.send('combat', enabled=False)
+            until(a, stop, 'combat', lambda e: not e['enabled'])
             for peer, mark in [(a, start), (b, observed)]:
                 until(peer, mark, 'quality', lambda e: e.get('id') == target and e['key'] == 0x102 and e['value'] == 0)
                 health = [e['value'] for e in peer.events[mark:] if e.get('event') == 'quality' and e.get('id') == target and e['key'] == 0x102]
@@ -174,8 +194,10 @@ def main():
                 until(peer, mark, 'remove', lambda e: e['id'] == missile['id'])
                 assert not any(e.get('event') == 'hit' and e.get('id') == a.id for e in peer.events[mark:])
             time.sleep(.2)
+        for peer, mark in corpse_observers:
+            until(peer, mark, 'remove', lambda e: e['id'] == near, timeout=65)
         report = {'result': 'PASS', 'directory': str(directory), 'checks': [
-            'authenticated combat-button and attack-key range failures restore local/remote peace',
+            'stance toggles independently of selection and out-of-range attacks restore local and remote peace',
             'rejected attacks do not deal damage', 'weapon equips immediately after failed attack',
             'no-target stance toggle still works', 'melee damage, retaliation and death across visible room boundary',
             'both clients retain corpse through the full native death before removal',

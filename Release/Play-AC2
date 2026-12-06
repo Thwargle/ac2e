@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Launch the Linux client and manage optional verified, per-user updates."""
+import argparse
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+FEED = 'https://thwargle.com/ac2-unreal/release.json'
+BASE = 'https://thwargle.com/downloads/ac2'
+GAME = Path('AC2Unreal/Binaries/Linux/AC2Unreal-Linux-Shipping')
+HELPERS = [GAME.with_name(name) for name in ('ac2-network-bridge', 'ac2-audio-player')]
+REQUIRED = [GAME, *HELPERS, Path('Play-AC2'), Path('VERSION')]
+
+
+def version(text):
+    if not isinstance(text, str) or not re.fullmatch(r'[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}', text):
+        raise ValueError('Invalid release version')
+    return tuple(map(int, text.split('.')))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def release(opener):
+    with opener.open(FEED, timeout=5) as response:
+        raw = response.read(8193)
+    if len(raw) > 8192:
+        raise ValueError('Update feed too large')
+    feed = json.loads(raw)
+    number = feed['version']
+    version(number)
+    asset = feed.get('linux')
+    if asset is None:
+        return None
+    expected = f'{BASE}/v{number}/AC2-Unreal-Linux-x86_64-{number}.tar.gz'
+    if (asset['archive'] != expected or type(asset['bytes']) is not int or
+            not 0 < asset['bytes'] <= 8 * 1024**3 or not re.fullmatch('[a-f0-9]{64}', asset['sha256'])):
+        raise ValueError('Invalid Linux release metadata')
+    return number, asset
+
+
+def install(opener, number, asset, versions):
+    with tempfile.TemporaryDirectory(dir=versions) as temporary:
+        work = Path(temporary)
+        archive = work / 'download'
+        sha = hashlib.sha256()
+        count = 0
+        with opener.open(asset['archive'], timeout=60) as response, archive.open('xb') as dest:
+            while True:
+                block = response.read(1024 * 1024)
+                if not block:
+                    break
+                count += len(block)
+                if count > asset['bytes']:
+                    raise ValueError('Oversized download')
+                sha.update(block)
+                dest.write(block)
+        if count != asset['bytes'] or sha.hexdigest() != asset['sha256']:
+            raise ValueError('Linux download failed verification')
+        root = work / 'game'
+        root.mkdir()
+        prefix = f'AC2-Unreal-Linux-x86_64-{number}'
+        total = 0
+        with tarfile.open(archive, 'r|gz') as package:
+            for index, item in enumerate(package):
+                path = PurePosixPath(item.name)
+                if (path.is_absolute() or '..' in path.parts or not path.parts or path.parts[0] != prefix or
+                        not (item.isdir() or item.isfile()) or index > 100000):
+                    raise ValueError('Invalid archive member')
+                dest = root.joinpath(*path.parts[1:])
+                if item.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+                total += item.size
+                if total > 12 * 1024**3:
+                    raise ValueError('Oversized installation')
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with package.extractfile(item) as src, dest.open('xb') as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                dest.chmod(0o755 if item.mode & 0o111 else 0o644)
+        if not all((root / p).is_file() for p in REQUIRED) or (root / 'VERSION').read_text().strip() != number:
+            raise ValueError('Incomplete Linux update')
+        root.rename(versions / number)
+
+
+def latest(root, versions):
+    candidates = [root]
+    for folder in versions.iterdir():
+        if (folder / 'VERSION').is_file() and folder.name == (folder / 'VERSION').read_text().strip():
+            candidates.append(folder)
+    return max(candidates, key=lambda candidate: version((candidate / 'VERSION').read_text().strip()))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dat-dir', type=Path, help='save the folder containing your original game DATs')
+    parser.add_argument('--update', action='store_true', help='check for and install a verified Linux update, then exit')
+    parser.add_argument('--auto-update', choices=['on', 'off'], help='check for updates before launching')
+    args, game_args = parser.parse_known_args()
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'ac2-unreal'
+    versions = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'ac2-unreal/versions'
+    config.mkdir(parents=True, exist_ok=True)
+    versions.mkdir(parents=True, exist_ok=True)
+    with (versions / '.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prefs = config / 'launcher.json'
+        settings = json.loads(prefs.read_text()) if prefs.exists() else {}
+        if args.dat_dir:
+            dat = args.dat_dir.expanduser().resolve()
+            if not all((dat / name).is_file() for name in ('portal.dat', 'cell_1.dat', 'local_English.dat')):
+                parser.error('DAT folder must contain portal.dat, cell_1.dat and local_English.dat')
+            settings['dat_dir'] = str(dat)
+        if args.auto_update:
+            settings['auto_update'] = args.auto_update == 'on'
+        if args.dat_dir or args.auto_update:
+            with tempfile.NamedTemporaryFile(mode='w', dir=config, delete=False) as tmp:
+                json.dump(settings, tmp)
+            os.replace(tmp.name, prefs)
+        original = Path(__file__).resolve().parent
+        root = latest(original, versions)
+        if root != original:
+            next_launcher = str(root / 'Play-AC2')
+            os.execv(next_launcher, [next_launcher, *sys.argv[1:]])
+        current = (root / 'VERSION').read_text().strip()
+        if args.update or settings.get('auto_update'):
+            try:
+                opener = urllib.request.build_opener(NoRedirect())
+                entry = release(opener)
+                if entry and version(entry[0]) > version(current):
+                    print(f'Downloading AC2:Unreal {entry[0]} for Linux.', flush=True)
+                    install(opener, *entry, versions)
+                    root = versions / entry[0]
+                elif args.update:
+                    print(f'AC2:Unreal {current} is the latest installed Linux release.')
+            except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, http.client.HTTPException) as error:
+                print(f'Update check failed: {error}', file=sys.stderr)
+                if args.update:
+                    return 1
+        if args.update:
+            return 0
+    if not settings.get('dat_dir'):
+        parser.error('Set your game data once with ./Play-AC2 --dat-dir "/path/to/Asheron\'s Call 2"')
+    if not any(arg.lower() in ('-sm5', '-sm6') for arg in game_args):
+        game_args.append('-sm5')
+    os.chdir(root)
+    os.execv(str(root / GAME), [str(root / GAME), '-SaveToUserDir', '-AC2DatDir=' + settings['dat_dir'], *game_args])
+
+
+if __name__ == '__main__':
+    sys.exit(main())

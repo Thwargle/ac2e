@@ -41,10 +41,15 @@ bool FAC2DungeonShadowTest::RunTest(const FString&)
         }
         // Load real cell lights, including more than the old eight-light cap.
         TestTrue(TEXT("Dungeon fixture exceeds the old shadow budget"),Lights.Num()>8);
+        FAC2PreviewLighting RoomLight;
+        const FVector BeyondRoom=AC2::BlockOrigin(0x03fd)+FVector(0,0,1000000);
+        TestFalse(TEXT("An unplaced viewer above the room uses outdoor lighting"),Stream->InteriorLighting(BeyondRoom,RoomLight));
+        TestTrue(TEXT("Authored geometry keeps its room lamps even when its bounds centre lies outside"),
+            Stream->InteriorLighting(BeyondRoom,RoomLight,0x03fd0130) && !RoomLight.Lights.IsEmpty());
         for(auto* Light:Lights) {
             Camera->SetActorLocation(Light->GetComponentLocation());
             FAC2PreviewLighting Ambient;
-            UpdateAC2WorldLighting(World,Ambient,[](const FVector&,FAC2PreviewLighting&){return false;});
+            UpdateAC2WorldLighting(World,Ambient,[&](const FVector& P,FAC2PreviewLighting& L,uint32 Cell){return Stream->InteriorLighting(P,L,Cell);});
             for(auto* Other:Lights) {
                 if(!Other->CastShadows) {
                     AddError(TEXT("Moving to another torch disables an existing light's shadows"));return true;
