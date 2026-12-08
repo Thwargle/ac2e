@@ -26,8 +26,10 @@ if (!$UseArchivedGame) {
     & (Join-Path $root 'Build-AC2Network.ps1') -BridgeOnly
     & (Join-Path $root 'Build-AC2Audio.ps1')
     Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/Build.bat') @('AC2UnrealEditor','Win64','Development',"-Project=$project",'-WaitMutex','-NoHotReloadFromIDE')
+    # Build both targets with the global UBT lock before UAT cooks and stages them.
+    Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/Build.bat') @('AC2Unreal','Win64','Shipping',"-Project=$project",'-WaitMutex','-NoHotReloadFromIDE')
     Run (Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe') @($project,'-run=AC2Inspect','-MaterialsOnly','-unattended','-nop4','-NullRHI')
-    Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/RunUAT.bat') @('-WaitForUATMutex','BuildCookRun','-ubtargs=-WaitMutex',"-project=$project",'-noP4','-platform=Win64','-clientconfig=Shipping','-build','-cook','-stage','-pak','-archive',"-archivedirectory=$archive",'-unattended','-utf8output')
+    Run (Join-Path $EngineRoot 'Engine/Build/BatchFiles/RunUAT.bat') @('-WaitForUATMutex','BuildCookRun','-ubtargs=-WaitMutex',"-project=$project",'-noP4','-platform=Win64','-clientconfig=Shipping','-skipbuildeditor','-skipbuildclient','-cook','-stage','-pak','-archive',"-archivedirectory=$archive",'-unattended','-utf8output')
 }
 if (!(Test-Path (Join-Path $native 'AC2Unreal-Win64-Shipping.exe'))) { throw 'The cooked Shipping game is missing.' }
 Copy-Item -LiteralPath (Join-Path $root 'Network/Bridge/target/release/ac2-network-bridge.exe'),(Join-Path $root 'Audio/Bridge/target/release/ac2-audio-player.exe') -Destination $native
