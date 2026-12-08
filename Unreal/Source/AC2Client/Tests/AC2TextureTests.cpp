@@ -1,4 +1,8 @@
 #include "AC2TextureMips.h"
+#include "AC2TextureDetail.h"
+#include "DeviceProfiles/DeviceProfile.h"
+#include "DeviceProfiles/DeviceProfileManager.h"
+#include "Engine/TextureLODSettings.h"
 #include "AC2AssetReader.h"
 #include "AC2Assets.h"
 #include "Engine/Texture2D.h"
@@ -82,6 +86,39 @@ bool FAC2AuthoredTextureMipsTest::RunTest(const FString&)
     TestTrue(TEXT("verified more than the top level"), Matched > 1);
     TestEqual(TEXT("missing tail completed"), Mips.Last().SizeX, 1);
     TestEqual(TEXT("missing tail height"), Mips.Last().SizeY, 1);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2TexturePreferenceTest, "AC2.Data.TexturePreferences",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAC2TexturePreferenceTest::RunTest(const FString&)
+{
+    const FString Directory = AC2::ResolveDatDirectory(TEXT("../Asheron's Call 2 - Legions"));
+    FAC2AssetLibrary Library;
+    FString Error;
+    if (!TestTrue(TEXT("Open active DAT set"), Library.Open(Directory, Error))) return false;
+    constexpr uint32 Id = 0x40000000;
+    UAC2TextureDetail::SetPreferences(4, true, true);
+    auto* World = Library.Texture(Id);
+    auto* UI = Library.Texture(Id, true);
+    if (!TestNotNull(TEXT("World texture"), World) || !TestNotNull(TEXT("Independent HUD sampler"), UI)) return false;
+    const int32 Full = World->GetSizeX();
+    auto* LOD = UDeviceProfileManager::Get().GetActiveProfile()->GetTextureLODSettings();
+    TestEqual(TEXT("Default filters across mips at oblique angles"), LOD->GetSamplerFilter(World), ETextureSamplerFilter::AnisotropicLinear);
+    for (int32 Detail : {0, 1, 2, 3, 4, 2, 4})
+    {
+        UAC2TextureDetail::SetPreferences(Detail, true, false);
+        TestEqual(TEXT("Authored detail changes the existing texture"), World->GetSizeX(), Full >> (4 - Detail));
+        TestEqual(TEXT("HUD retains its resolution"), UI->GetSizeX(), Full);
+        TestTrue(TEXT("Materials keep the same texture object"), Library.Texture(Id) == World);
+        TestEqual(TEXT("Trilinear without anisotropy"), LOD->GetSamplerFilter(World), ETextureSamplerFilter::Trilinear);
+    }
+    UAC2TextureDetail::SetPreferences(4, false, false);
+    TestEqual(TEXT("Bilinear without mip interpolation"), LOD->GetSamplerFilter(World), ETextureSamplerFilter::Bilinear);
+    UAC2TextureDetail::SetPreferences(4, false, true);
+    TestEqual(TEXT("Anisotropic without mip interpolation"), LOD->GetSamplerFilter(World), ETextureSamplerFilter::AnisotropicPoint);
+    UAC2TextureDetail::SetPreferences(4, true, true);
+    AddInfo(FString::Printf(TEXT("Texture %08X restored to %dx%d"), Id, World->GetSizeX(), World->GetSizeY()));
     return true;
 }
 

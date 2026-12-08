@@ -52,7 +52,11 @@ bool FAC2GeneralChatTest::RunTest(const FString&)
         }
         Enter(TEXT("/cgarbage hello"));TestTrue(TEXT("Similar unknown command never broadcasts"),Read().IsEmpty());
         Enter(TEXT("/say nearby"));TestTrue(TEXT("Nearby chat retains its own channel"),Read().Contains(TEXT("\"channel\":\"say\"")));
+        Enter(TEXT("/r before a tell"));TestTrue(TEXT("Unaddressed reply stays private"),Read().IsEmpty());
+        Enter(TEXT("/rt before a tell"));TestTrue(TEXT("Retell needs a recipient"),Read().IsEmpty());
+        const int32 BeforeSend = UI->Log.Lines.Num();
         Enter(TEXT("/tell Other Player, private"));const FString Tell=Read();
+        TestEqual(TEXT("Submitting a tell does not print a delivery receipt"),UI->Log.Lines.Num(),BeforeSend);
         TestTrue(TEXT("Private chat remains private"),Tell.Contains(TEXT("\"channel\":\"tell\"")) && Tell.Contains(TEXT("Other Player")));
         auto Literal=[](const TCHAR* Text){auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("literal"),Text);return J;};
         auto Chat=MakeShared<FJsonObject>();Chat->SetStringField(TEXT("event"),TEXT("chat"));
@@ -60,11 +64,45 @@ bool FAC2GeneralChatTest::RunTest(const FString&)
         Chat->SetObjectField(TEXT("text"),Literal(TEXT("Hello, Ω!")));Net.Handle(Chat);
         TestEqual(TEXT("Incoming global chat shows channel and sender"),UI->Log.Lines.Last().Text,FString(TEXT("[General] Other Player: Hello, Ω!")));
         Chat->RemoveField(TEXT("channel"));Chat->SetNumberField(TEXT("kind"),32);
-        Chat->SetStringField(TEXT("format"),TEXT("tell_sent"));Net.Handle(Chat);
+        // Icefire and AC2E both return a localized DisplayStringInfo sender receipt.
+        auto Receipt=MakeShared<FJsonObject>();Receipt->SetStringField(TEXT("event"),TEXT("chat"));
+        Receipt->SetNumberField(TEXT("kind"),32);auto Line=MakeShared<FJsonObject>();
+        Line->SetStringField(TEXT("resolved"),TEXT("You tell Other Player, \"Hello, Ω!\""));Receipt->SetObjectField(TEXT("text"),Line);
+        const int32 BeforeReceipt = UI->Log.Lines.Num();Net.Handle(Receipt);
+        TestEqual(TEXT("One accepted tell adds one line"),UI->Log.Lines.Num(),BeforeReceipt+1);
+        Net.Handle(Receipt);TestEqual(TEXT("Two identical server receipts remain distinct"),UI->Log.Lines.Num(),BeforeReceipt+2);
         TestEqual(TEXT("Accepted outgoing tell is visible with its recipient"),UI->Log.Lines.Last().Text,FString(TEXT("You tell Other Player, \"Hello, Ω!\"")));
         TestEqual(TEXT("Tell type reaches the chat log"),UI->Log.Lines.Last().NativeType,32u);
         Chat->SetStringField(TEXT("format"),TEXT("tell"));Net.Handle(Chat);
         TestEqual(TEXT("Incoming tell retains quoted message formatting"),UI->Log.Lines.Last().Text,FString(TEXT("Other Player tells you, \"Hello, Ω!\"")));
+        auto ExpectRequest=[&](const FString& Input,const FString& Channel,const FString& Body,const FString& Recipient=FString()){
+            Enter(Input);TSharedPtr<FJsonObject> Request;
+            if(TestTrue(*Input,FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Request))){
+                TestEqual(TEXT("Transport"),Request->GetStringField(TEXT("channel")),Channel);
+                TestEqual(TEXT("Message"),Request->GetStringField(TEXT("text")),Body);
+                if(!Recipient.IsEmpty())TestEqual(TEXT("Recipient"),Request->GetStringField(TEXT("recipient")),Recipient);
+                else TestFalse(TEXT("Channel chat has no private recipient"),Request->HasField(TEXT("recipient")));
+            }
+        };
+        ExpectRequest(TEXT("/tell Older Name,hello there"),TEXT("tell"),TEXT("hello there"),TEXT("Older Name"));
+        ExpectRequest(TEXT("/SEND Birch hello"),TEXT("tell"),TEXT("hello"),TEXT("Birch"));
+        ExpectRequest(TEXT("/r my answer, thanks"),TEXT("tell"),TEXT("my answer, thanks"),TEXT("Other Player"));
+        ExpectRequest(TEXT("/RT again"),TEXT("tell"),TEXT("again"),TEXT("Birch"));
+        Chat->SetObjectField(TEXT("speaker"),Literal(TEXT("New Sender")));Net.Handle(Chat);
+        auto Npc=MakeShared<FJsonObject>();Npc->SetStringField(TEXT("resolved"),TEXT("Shelter Scout"));
+        Chat->SetObjectField(TEXT("speaker"),Npc);Net.Handle(Chat);Net.Handle(Receipt);
+        ExpectRequest(TEXT("/REPLY hello"),TEXT("tell"),TEXT("hello"),TEXT("New Sender"));
+        ExpectRequest(TEXT("/retell hello"),TEXT("tell"),TEXT("hello"),TEXT("Birch"));
+        for(const TCHAR* Invalid:{TEXT("/r"),TEXT("/reply   "),TEXT("/tell , hello"),TEXT("/t No Message,"),TEXT("/rr hello")}){
+            Enter(Invalid);TestTrue(TEXT("Malformed private command sends nothing"),Read().IsEmpty());
+        }
+        ExpectRequest(TEXT("/c nearby"),TEXT("say"),TEXT("nearby"));
+        ExpectRequest(TEXT("/EM waves"),TEXT("emote"),TEXT("waves"));
+        ExpectRequest(TEXT("/g grouped"),TEXT("fellowship"),TEXT("grouped"));
+        ExpectRequest(TEXT("/as guild"),TEXT("allegiance"),TEXT("guild"));
+        ExpectRequest(TEXT("/auction selling"),TEXT("auction"),TEXT("selling"));
+        ExpectRequest(TEXT("/yell hello"),TEXT("broadcast"),TEXT("hello"));
+        ExpectRequest(TEXT("/ck hello"),TEXT("kingdom"),TEXT("hello"));
         Chat->SetStringField(TEXT("format"),TEXT("speech"));Chat->SetStringField(TEXT("speaker_id"),Player.Id);Chat->SetNumberField(TEXT("kind"),16);Net.Handle(Chat);
         TestEqual(TEXT("Own nearby speech is identified as own speech"),UI->Log.Lines.Last().Text,FString(TEXT("You say, \"Hello, Ω!\"")));
         const uint32 Types[]={1,2,4,8,16,32,64,128,0x10000,0x20000,0x80000,0x100,0x20020};
@@ -91,6 +129,8 @@ bool FAC2GeneralChatTest::RunTest(const FString&)
         Capability->RemoveField(TEXT("speaker"));const int32 Lines=UI->Log.Lines.Num();Net.Handle(Capability);
         TestTrue(TEXT("Wire capability survives native metadata stripping"),Net.MapTravelEnabled);
         TestEqual(TEXT("Capability stays out of visible chat"),UI->Log.Lines.Num(),Lines);
+        Net.ClearWorld();Enter(TEXT("/r new character"));TestTrue(TEXT("Reply target clears on logout"),Read().IsEmpty());
+        Enter(TEXT("/rt new character"));TestTrue(TEXT("Retell target clears on logout"),Read().IsEmpty());
         Net.Phase=TEXT("selection");Enter(TEXT("/cg should not send"));
         TestTrue(TEXT("No global chat outside world"),Read().IsEmpty());
     }

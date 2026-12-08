@@ -85,8 +85,13 @@ struct FAC2WorldStream::FImpl
         // This small 512-triangle cook is synchronous so a committed tile has a floor.
         B.Terrain->CreateMeshSection(0, B.Mesh.Vertices, B.Mesh.Indices, B.Mesh.Normals, B.Mesh.UVs, TArray<FColor>(),
                                      TArray<FProcMeshTangent>(), true);
-        B.Terrain->SetMaterial(0, B.Assets->UploadTerrain());
-        RegisterAC2WorldMaterial(Cast<UMaterialInstanceDynamic>(B.Terrain->GetMaterial(0)),B.Terrain,false);
+        if (B.Assets->UploadTiledTerrain(*B.Terrain, B.Mesh))
+            B.Terrain->SetMeshSectionVisible(0, false); // keep the original collision mesh
+        else
+        {
+            B.Terrain->SetMaterial(0, B.Assets->UploadTerrain());
+            RegisterAC2WorldMaterial(Cast<UMaterialInstanceDynamic>(B.Terrain->GetMaterial(0)),B.Terrain,false);
+        }
         B.Water = B.Assets->Water();
         if (B.Water.Present)
         {
@@ -277,7 +282,7 @@ void FAC2WorldStream::Tick(const FVector &Position)
                     if(!Cell.Open(FPaths::Combine(Directory,TEXT("cell_1.dat")),2,State->LastError))return false;
                     const auto Neighborhood=LoadAC2TerrainNeighborhood(Cell,Job->Id,1);
                     Job->Mesh=BuildAC2TerrainMesh(Defs,Job->Land,&Neighborhood);
-                    if(!Job->Assets->PrepareBlock(Directory, Defs, Job->Land, Job->Mesh, State->LastError))return false;
+                    if(!Job->Assets->PrepareBlock(Directory, Defs, Job->Land, Job->Mesh, State->LastError, true))return false;
                     AppendAC2ShoreWaterMesh(Job->Id,Job->Assets->Water(),FVector::ZeroVector,Defs,Neighborhood,Job->WaterSurface,&Cell);
                     return true;
                 });
@@ -604,6 +609,16 @@ void FAC2WorldStream::SetDistantWaterActive(bool Active)
         if(Pair.Value->WaterMesh)Pair.Value->WaterMesh->SetVisibility(Impl->ExteriorVisible && !Active);
         if(Pair.Value->ShoreMesh)Pair.Value->ShoreMesh->SetVisibility(Impl->ExteriorVisible && !Active);
     }
+}
+bool FAC2WorldStream::InteriorFloorAt(uint32 Cell, const FVector& Feet, double MaxDistance, double& Height) const
+{
+    const auto* Block=Impl->Blocks.Find(Cell>>16);
+    if(!Block || !(*Block)->Complete)return false;
+    const FVector Origin=AC2::BlockOrigin(Cell>>16);
+    double LocalHeight;
+    if(!(*Block)->Assets->InteriorFloorAt(Cell,Feet-Origin,MaxDistance,LocalHeight))return false;
+    Height=Origin.Z+LocalHeight;
+    return true;
 }
 bool FAC2WorldStream::InteriorCellAt(const FVector& Feet,uint32& Cell) const
 {

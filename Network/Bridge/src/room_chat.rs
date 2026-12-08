@@ -9,6 +9,14 @@ use std::collections::BTreeMap;
 
 const GENERAL: u32 = 0x80000; // CPlayerShell::CG's channel, NOT a room ID.
 
+// CPlayer::channel looks up the current room by TextType on both DAT families.
+const PUBLIC_CHANNELS: [(&str, &str, u32); 4] = [
+    ("general", "General", GENERAL),
+    ("auction", "Trade", 0x100000),
+    ("broadcast", "Region", 0x200000),
+    ("kingdom", "Kingdom", 0x400000),
+];
+
 #[derive(Default)]
 pub(crate) struct RoomChatState {
     pub turbine: bool,
@@ -58,16 +66,19 @@ impl RoomChatState {
 
     pub fn request_channel(&mut self, channel: &str, message: &str) -> Result<Vec<u8>, String> {
         if message.trim().is_empty() || message.len() > 2048 || message.chars().any(char::is_control) {
-            return Err("Use /cg followed by a message (up to 2048 bytes).".into());
+            return Err("Enter a room message of up to 2048 bytes on one line.".into());
         }
         if !self.turbine {
             return Err("This server has not enabled the supported room-chat service.".into());
         }
         let (room, flags) = match channel {
-            "general" => (self.channels.get(&GENERAL).copied().unwrap_or(0), 0),
             "fellowship" => (self.fellowship, 1),
             "allegiance" => (self.allegiance, 1),
-            _ => return Err("Unknown chat channel.".into()),
+            _ => {
+                let (_, _, kind) = PUBLIC_CHANNELS.iter().find(|(name, _, _)| *name == channel)
+                    .ok_or("Unknown chat channel.")?;
+                (self.channels.get(kind).copied().unwrap_or(0), 0)
+            }
         };
         if room == 0 { return Err(format!("No {channel} chat room is assigned to this character.")); }
         self.context = self.context.wrapping_add(1).max(1);
@@ -113,7 +124,8 @@ impl RoomChatState {
             }
             ServerEvent::Chat(data) => Some(match ChatMessage::decode(data) {
                 Ok(ChatMessage::RoomChat(chat)) => {
-                    let (label, kind) = if self.channels.get(&GENERAL) == Some(&chat.room) { ("General", GENERAL) }
+                    let (label, kind) = if let Some(&(_, label, kind)) = PUBLIC_CHANNELS.iter()
+                        .find(|(_, _, kind)| self.channels.get(kind) == Some(&chat.room) && chat.room != 0) { (label, kind) }
                         else if self.fellowship != 0 && self.fellowship == chat.room { ("Fellowship", 0x40) }
                         else if self.allegiance != 0 && self.allegiance == chat.room { ("Allegiance", 0x80) }
                         else { ("Room", 0x10) };

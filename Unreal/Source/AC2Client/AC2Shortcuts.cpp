@@ -250,8 +250,12 @@ TArray<FAC2IconLayer> SAC2GameUI::ShortcutLayers(const FAC2Shortcut& Binding) co
     const int32 Index=ShortcutItemIndex(Binding.Item);
     if(Index!=INDEX_NONE){
         const auto& Item=Mode->Characters.Active()->Items[Index];
-        if(Item.Visual)Layers=Assets->IconLayers(Item.Visual,Item.Aspects);
-        if(Layers.IsEmpty())if(const auto* Definition=Mode->CharacterCatalog.Items.Find(Item.Definition))Layers.Add({0,Definition->Icon,0xffffffff});
+        Layers=Mode->Network ? Mode->Network->ItemIconLayers(Item.NetworkId,*Assets) : Assets->IconLayers(Item.Visual,Item.Aspects);
+        if (Layers.IsEmpty()) {
+            uint32 Image=Mode->Network ? Mode->Network->ItemIcon(Item.NetworkId) : 0;
+            if (!Image) if (const auto* D=Mode->CharacterCatalog.Items.Find(Item.Definition)) Image=D->Icon;
+            if (Image) Layers.Add({0,Image,0xffffffff});
+        }
     }
     return Layers;
 }

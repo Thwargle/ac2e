@@ -63,17 +63,16 @@ bool FAC2PreviewLightingTest::RunTest(const FString&)
             TestTrue(TEXT("Native camera ambient"), FMath::IsNearlyEqual(Human.Lighting.Ambient.R,.2f));
         }
     }
-    FAC2DatArchive Portal; FAC2CharacterCatalog Catalog; TArray<uint8> Bytes;
-    if (TestTrue(TEXT("Creation matrix loaded"), Portal.Open(Directory / TEXT("portal.dat"),1,Error) &&
-        Portal.Read(0x70000390,Bytes,Error) && Catalog.DecodeMatrix(Bytes)))
+    FAC2CharacterCatalog Catalog;
+    if (TestTrue(TEXT("Creation matrix and body visuals loaded"), Catalog.Open(Directory,Error)))
     {
-        const uint32 Visuals[] = {0x1f000023,0x1f000024,0x1f000025,0x1f000079,0x1f000026,0x1f00007a};
-        for (int32 I=0; I<6; ++I)
+        for (int32 I=0; I<Catalog.Avatars.Num(); ++I)
         {
+            const auto& A = Catalog.Avatars[I];
             TArray<FLinearColor> DefaultTints;
+            TArray<UTexture*> DefaultSkinTextures;
             for (bool Last : {false,true})
             {
-                const auto& A = Catalog.Avatars[I];
                 auto Choices = A.Defaults();
                 if (Last) for (auto& C : Choices) C.Value = A.Choices[C.Key].Num()-1;
                 auto Creation = A.Resolve(Choices);
@@ -85,20 +84,49 @@ bool FAC2PreviewLightingTest::RunTest(const FString&)
                 auto* Second = World->SpawnActor<AAC2Portrait>();
                 FAC2AssetLibrary Creator, LoggedIn;
                 if (TestTrue(TEXT("Both preview appearances load"), Creator.Open(Directory,Error) && LoggedIn.Open(Directory,Error) &&
-                    Creator.DrawModel(A.Physics,First,First->Body,Creation) && LoggedIn.DrawModel(Visuals[I],Second,Second->Body,Login)))
+                    Creator.DrawModel(A.Physics,First,First->Body,Creation) && LoggedIn.DrawModel(A.BodyVisual,Second,Second->Body,Login)))
                     TestEqual(FString::Printf(TEXT("Avatar %d %s colors survive native login"),I,Last?TEXT("last"):TEXT("default")),
                         LoggedIn.AppearanceFingerprint(),Creator.AppearanceFingerprint());
-                TArray<FLinearColor> Tints;TInlineComponentArray<UProceduralMeshComponent*> Meshes(First);
+                TArray<FLinearColor> Tints;
+                TArray<UTexture*> SkinTextures;
+                TInlineComponentArray<UProceduralMeshComponent*> Meshes(First);
                 for(auto* Mesh:Meshes)for(int32 Slot=0;Slot<Mesh->GetNumMaterials();++Slot)
                     if(auto* M=Cast<UMaterialInstanceDynamic>(Mesh->GetMaterial(Slot))){
                         Tints.Add(M->K2_GetVectorParameterValue(TEXT("Tint")));
+                        if (A.Race == 8)
+                        {
+                            // Drudge skin replaces the base texture. Both models share DAT texture resources.
+                            SkinTextures.Add(M->K2_GetTextureParameterValue(TEXT("Albedo")));
+                            SkinTextures.Add(M->K2_GetTextureParameterValue(TEXT("AC2Stage0Texture")));
+                        }
                         if(M->K2_GetVectorParameterValue(TEXT("AC2Stage1Color")).R==8){
                             TestNotNull(TEXT("Native signed detail sampler has its DAT default"),M->K2_GetTextureParameterValue(TEXT("AC2Stage1Texture")));
                             TestTrue(TEXT("Palette stage is reached after detail texture"),M->K2_GetVectorParameterValue(TEXT("AC2Stage2Color")).R>1);
                         }
                     }
-                if(!Last)DefaultTints=Tints;
-                else TestTrue(FString::Printf(TEXT("Avatar %d sliders change rendered material colors"),I),Tints!=DefaultTints);
+                if (!Last && A.Race==1 && A.Sex==4096)
+                {
+                    auto Skin=A.Choices[4].Last();
+                    auto Variant=[&](uint32 Group){
+                        FAC2AssetLibrary Model; auto* Actor=World->SpawnActor<AAC2Portrait>();
+                        Skin.PartGroup=Group;
+                        auto Appearance=Creation; Appearance.Add(Skin);
+                        TestTrue(TEXT("Scoped skin variant loads"),Model.Open(Directory,Error) && Model.DrawModel(A.Physics,Actor,Actor->Body,Appearance));
+                        const uint32 Hash=Model.AppearanceFingerprint();Actor->Destroy();return Hash;};
+                    const uint32 Base=Creator.AppearanceFingerprint();
+                    TestEqual(TEXT("An absent part cannot recolor any character mesh"),Variant(0xcafebeef),Base);
+                    TestNotEqual(TEXT("A global skin change reaches the character"),Variant(0),Base);
+                    TestNotEqual(TEXT("An override for the native body group reaches its meshes"),Variant(0x81000001),Base);
+                }
+                if (!Last)
+                {
+                    DefaultTints = MoveTemp(Tints);
+                    DefaultSkinTextures = MoveTemp(SkinTextures);
+                }
+                else if (A.Race == 8)
+                    TestTrue(TEXT("Drudge skin swaps the renderer’s bound texture"), SkinTextures != DefaultSkinTextures);
+                else
+                    TestTrue(FString::Printf(TEXT("Avatar %d sliders change rendered material colors"), I), Tints != DefaultTints);
                 First->Destroy(); Second->Destroy();
             }
         }

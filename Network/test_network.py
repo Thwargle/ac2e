@@ -105,16 +105,31 @@ def main():
         b.wait('chat',lambda e:'AC2 network smoke' in str(e))
         # The same sender must respect AC2E's 500 ms chat rate limit.
         time.sleep(.6)
-        a.send('chat',text='Private Alpha to Beta',channel='tell',recipient='Network Beta')
-        b.wait('chat',lambda e:'Private Alpha to Beta' in str(e))
-        b.send('chat',text='Private Beta to Alpha',channel='tell',recipient='Network Alpha')
-        a.wait('chat',lambda e:'Private Beta to Alpha' in str(e))
+        def check_tell(sender, receiver, name, recipient, body):
+            start_send, start_receive = len(sender.events), len(receiver.events)
+            sender.send('chat',text=body,channel='tell',recipient=recipient)
+            heard = receiver.wait('chat',lambda e:e.get('format')=='tell' and e['text']['literal']==body)
+            assert (heard['speaker']['literal'],heard['speaker_id'])==(name,sender.id),heard
+            receipt = sender.wait('chat',lambda e:e.get('text',{}).get('key')==0x47b869af)
+            fields = {v['key']:v['text']['literal'] for v in receipt['text']['variables']}
+            assert fields=={0x1c069478:recipient,0x9b4e3800:body},receipt
+            return [(sender,start_send,body),(receiver,start_receive,body)]
+        checks=check_tell(a,b,'Network Alpha','Network Beta','Private Alpha to Beta')
+        checks+=check_tell(b,a,'Network Beta','Network Alpha','Private Beta to Alpha')
+        time.sleep(.6)
+        a.send('chat',text='waves hello',channel='emote')
+        for peer in (a,b):
+            emote=peer.wait('chat',lambda e:e.get('text',{}).get('key')==0x9222ab42)
+            fields={v['key']:v['text']['literal'] for v in emote['text']['variables']}
+            assert fields=={0x9d066c50:'Network Alpha',0x2b367d48:'waves hello'} and emote['kind']==0x40,emote
         target=next(e for e in a.events if e.get('event')=='object' and e.get('entity')==0x470007d1)
         a.send('attack',id=target['id'])
         a.wait('quality',lambda e:e.get('id')==target['id'] and e.get('key')==0x102 and e.get('value')==0,timeout=25)
         item=next((e for e in a.events if e.get('event')=='object' and e.get('container')==a.id),None)
         if item is None: item=a.wait('object',lambda e:e.get('container')==a.id)
         assert item['entity']!=0 and item['quantity']==1,item
+        for peer, start, body in checks:
+            assert sum(e.get('event')=='chat' and body in str(e) for e in peer.events[start:])==1,body
         a.send('stop_attack')
         a.send('logout',id=a.id)
         b.wait('remove',lambda e:e['id']==a.id)

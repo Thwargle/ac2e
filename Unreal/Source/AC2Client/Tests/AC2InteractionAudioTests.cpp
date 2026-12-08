@@ -1,6 +1,7 @@
 #include "AC2NativeUI.h"
 #include "AC2Audio.h"
 #include "AC2Network.h"
+#include "AC2PortalSpace.h"
 #include "AC2GameMode.h"
 #include "AC2Explorer.h"
 #include "Components/AudioComponent.h"
@@ -127,6 +128,42 @@ bool FAC2InteractionAudioTest::RunTest(const FString&)
                 }
                 TestTrue(TEXT("Native pickup produces audible PCM in Unreal's output queue"),Audible);
                 TestTrue(TEXT("PCM buffering remains bounded to 100 ms"),MaxQueued>0 && MaxQueued<=4410*4);
+
+                FAC2DatArchive Portal;
+                TArray<uint8> Bytes;
+                FAC2PortalSounds Sounds;
+                if (TestTrue(TEXT("Read the DAT portal loops"), Portal.Open(Directory/TEXT("portal.dat"),1,Error) &&
+                    Portal.Read(0x28000003, Bytes, Error) && Sounds.Decode(Bytes) && !Sounds.Loops.IsEmpty()))
+                {
+                    double Time = 1;
+                    auto AudibleDuringInterval = [&]()
+                    {
+                        bool Heard = false;
+                        for (int32 I = 0; I < 30; ++I)
+                        {
+                            FPlatformProcess::Sleep(.005f);
+                            Audio.Tick(Time);
+                            Time += .02;
+                            // Drain the procedural buffer just as the audio device would.
+                            int16 PCM[8820] = {};
+                            const int32 Size = Output->GeneratePCMData(reinterpret_cast<uint8*>(PCM), UE_ARRAY_COUNT(PCM));
+                            for (int32 S = 0; S < Size / int32(sizeof(int16)); ++S) Heard |= PCM[S] != 0;
+                        }
+                        return Heard;
+                    };
+                    const uint32 Loop = Audio.PlayWorldLoop(Sounds.Loops[0]);
+                    TestTrue(TEXT("Portal loop reaches world output"), Loop && AudibleDuringInterval());
+                    Audio.SetStoryPlaying(true);
+                    TestEqual(TEXT("World one-shots during a cutscene are discarded"), Audio.Play(0x2a0000ee), 0u);
+                    TestFalse(TEXT("Silent story frames contain no portal PCM"), AudibleDuringInterval());
+                    TestTrue(TEXT("Read the native presentation layout"), Portal.Read(0x410064fa, Bytes, Error) && Bytes.Num() >= 24);
+                    const bool Stock = Bytes.Num() >= 24 && AC2::U32(Bytes.GetData()+16) == 500;
+                    const uint32 Voice = Audio.ChangeStoryTrack(0, Stock ? 0x2c000311 : 0x2c000190, false);
+                    TestTrue(TEXT("The story track has audible PCM"), Voice && AudibleDuringInterval());
+                    Audio.SetStoryPlaying(false);
+                    TestTrue(TEXT("The same portal loop resumes"), !Audio.Finished(Loop) && AudibleDuringInterval());
+                    Audio.Stop(Loop);
+                }
             }
         }
     }

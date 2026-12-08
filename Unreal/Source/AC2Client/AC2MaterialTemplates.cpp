@@ -44,8 +44,9 @@ bool PrepareAC2Materials(FString &Error)
     const FString VersionPath=FPaths::Combine(FPaths::ProjectContentDir(),TEXT("AC2/Materials/template-version.txt"));
     FFileHelper::LoadFileToString(SavedVersion,*VersionPath);
     SavedVersion.TrimStartAndEndInline();
-    const bool CurrentVersion=SavedVersion==TEXT("46");
-    const bool ReflectionOnlyUpdate=false;
+    const bool CurrentVersion=SavedVersion==TEXT("48");
+    const bool AddTiledTerrain=SavedVersion==TEXT("47");
+    const bool ReflectionOnlyUpdate=SavedVersion==TEXT("46");
     const bool PreviousVersion=false;
     const bool AddedAnisotropic=false;
     const bool WaterOnlyUpdate=false;
@@ -84,7 +85,7 @@ bool PrepareAC2Materials(FString &Error)
     // existing page, so preserve transparent pixels instead of a black rectangle.
     const FString CapturePath=TEXT("/Game/AC2/Materials/M_AC2Capture");
     auto* CaptureMaterial=LoadObject<UMaterial>(nullptr,*(CapturePath+TEXT(".M_AC2Capture")));
-    if((!ReflectionOnlyUpdate && !PreviousVersion && !CurrentVersion && !WaterOnlyUpdate && !AddedAnisotropic) || !CaptureMaterial)
+    if((!AddTiledTerrain && !ReflectionOnlyUpdate && !PreviousVersion && !CurrentVersion && !WaterOnlyUpdate && !AddedAnisotropic) || !CaptureMaterial)
     {
         auto* Package=CreatePackage(*CapturePath);
         auto* Material=CaptureMaterial?CaptureMaterial:NewObject<UMaterial>(Package,TEXT("M_AC2Capture"),RF_Public|RF_Standalone);
@@ -115,10 +116,11 @@ bool PrepareAC2Materials(FString &Error)
         if(!UPackage::SavePackage(Package,Material,*FPackageName::LongPackageNameToFilename(CapturePath,FPackageName::GetAssetPackageExtension()),Args))
         {Error=TEXT("Cannot save native UI scene compositor");return false;}
     }
-    for (int32 Template = 0; Template < 43; ++Template)
+    for (int32 Template = 0; Template < 44; ++Template)
     {
         const bool FrameBuffer=Template==32 || Template==33;
-        const bool Terrain=Template==42;
+        const bool TiledTerrain=Template==43;
+        const bool Terrain=Template==42 || TiledTerrain;
         const bool Anisotropic=Template>=34 && !Terrain;
         constexpr int32 AnisotropicKinds[]={0,8,12,14};
         const int32 Kind=Terrain?0:Anisotropic?AnisotropicKinds[(Template-34)%4]:FrameBuffer?8:Template%16;
@@ -144,11 +146,13 @@ bool PrepareAC2Materials(FString &Error)
                              : Kind == 12 ? TEXT("M_AC2UIOpaque")
                              : Kind == 13 ? TEXT("M_AC2UICutout")
                              : Kind == 14 ? TEXT("M_AC2UIAlpha") : TEXT("M_AC2UIAdd");
+        if(TiledTerrain)Name=TEXT("M_AC2TerrainTiled");
         if(FrameBuffer)Name=TEXT("M_AC2FrameBuffer");
         if(Anisotropic)Name+=TEXT("Anisotropic");
         if(Alternate)Name+=TwoSided?TEXT("TwoSided"):TEXT("OneSided");
         const FString Path = TEXT("/Game/AC2/Materials/") + Name;
         auto *Existing = LoadObject<UMaterial>(nullptr, *(Path + TEXT(".") + Name));
+        if(Existing && AddTiledTerrain && !TiledTerrain)continue;
         if(Existing && ReflectionOnlyUpdate && Kind!=5)continue;
         if(Existing && (Kind<2 || Kind>6) && (PreviousVersion || ((WaterOnlyUpdate || AddedAnisotropic) && !Anisotropic)))continue;
         bool Updated = false;
@@ -489,8 +493,45 @@ bool PrepareAC2Materials(FString &Error)
                 Input(Albedo,TEXT("Native"),Native.Color);Input(Albedo,TEXT("Fallback"),Multiply);
                 for(auto& In:Native.Stages->Inputs)if(In.InputName==TEXT("Enabled"))Input(Albedo,TEXT("Enabled"),In.Input.Expression);
                 Albedo->Code=TEXT("return Enabled>0.5?Native:Fallback;");Expressions.AddExpression(Albedo);
+                UMaterialExpression* GroundColor = Albedo;
+                if (TiledTerrain)
+                {
+                    auto* Blend = NewObject<UMaterialExpressionCustom>(Material);
+                    Blend->OutputType = CMOT_Float3;
+                    Blend->IncludeFilePaths.Add(TEXT("/AC2/Private/AC2Terrain.ush"));
+                    auto* GroundPosition = NewObject<UMaterialExpressionWorldPosition>(Material);
+                    Expressions.AddExpression(GroundPosition);
+                    for (int32 Slot=0; Slot<4; ++Slot)
+                    {
+                        const FString Suffix = FString::FromInt(Slot);
+                        auto* Params = Param(TEXT("AC2GroundParams")+Suffix,FLinearColor::White);
+                        auto* LayerUV = NewObject<UMaterialExpressionCustom>(Material);
+                        LayerUV->OutputType = CMOT_Float2;
+                        Input(LayerUV,TEXT("Position"),GroundPosition);
+                        FCustomInput Scale; Scale.InputName=TEXT("Scale"); Scale.Input.Connect(4,Params); LayerUV->Inputs.Add(Scale);
+                        LayerUV->Code=TEXT("return Position.xy * (0.01 * Scale);");
+                        Expressions.AddExpression(LayerUV);
+                        auto* Layer = NewObject<UMaterialExpressionTextureSampleParameter2D>(Material);
+                        Layer->ParameterName = *(TEXT("AC2GroundLayer")+Suffix);
+                        Layer->Texture = Texture->Texture;
+                        Layer->Coordinates.Connect(0,LayerUV);
+                        Expressions.AddExpression(Layer);
+                        Input(Blend,*(TEXT("Layer")+Suffix),Layer);
+                        Input(Blend,*(TEXT("Tint")+Suffix),Params);
+                    }
+                    const TCHAR* Channels[]={TEXT("CellUV"),TEXT("South"),TEXT("North")};
+                    for (int32 I=0; I<3; ++I)
+                    {
+                        auto* CellChannel = NewObject<UMaterialExpressionTextureCoordinate>(Material);
+                        CellChannel->CoordinateIndex=I; Expressions.AddExpression(CellChannel);
+                        Input(Blend,Channels[I],CellChannel);
+                    }
+                    Blend->Code=TEXT("return AC2TerrainBlend(Layer0,Tint0,Layer1,Tint1,Layer2,Tint2,Layer3,Tint3,CellUV,South,North);");
+                    Expressions.AddExpression(Blend);
+                    GroundColor=Blend;
+                }
                 auto* Surface=NewObject<UMaterialExpressionCustom>(Material);Surface->OutputType=CMOT_Float3;
-                Input(Surface,TEXT("Color"),Albedo);
+                Input(Surface,TEXT("Color"),GroundColor);
                 FCustomInput In;In.InputName=TEXT("Flags");In.Input.Connect(5,Flags);Surface->Inputs.Add(In);
                 for(auto& V:Native.Stages->Inputs)if(V.InputName==TEXT("Enabled"))Input(Surface,TEXT("Enabled"),V.Input.Expression);
                 Surface->Code=TEXT("return Enabled>0.5 && Flags.x==0?float3(0,0,0):Color;");Expressions.AddExpression(Surface);
@@ -525,10 +566,22 @@ bool PrepareAC2Materials(FString &Error)
             auto* WaterUV=NewObject<UMaterialExpressionTextureCoordinate>(Material);Expressions.AddExpression(WaterUV);
             auto* BumpUV=NewObject<UMaterialExpressionCustom>(Material);BumpUV->OutputType=CMOT_Float2;
             Input(BumpUV,TEXT("UV"),WaterUV);Input(BumpUV,TEXT("Time"),Time);
-            BumpUV->Code=TEXT("return (UV+Time*.01)*.5;");Expressions.AddExpression(BumpUV);
+            // UpdateNearWater restarts 0..1 UVs on each 40 m quad before
+            // applying its animated half-scale texture transform.
+            BumpUV->Code=TEXT("return (frac(UV)+Time*.01)*.5;");Expressions.AddExpression(BumpUV);
             auto* Bump=NewObject<UMaterialExpressionTextureSampleParameter2D>(Material);
             Bump->ParameterName=TEXT("AC2WaterBumpMap");Bump->Texture=Texture->Texture;
-            Bump->Coordinates.Connect(0,BumpUV);Expressions.AddExpression(Bump);
+            Bump->Coordinates.Connect(0,BumpUV);
+            // Filter the signed vectors over the reduced bump pass footprint.
+            // Use continuous input gradients so restarting a tile does not blur its edge.
+            auto Gradient=[&](const TCHAR* Code){
+                auto* G=NewObject<UMaterialExpressionCustom>(Material);G->OutputType=CMOT_Float2;
+                Input(G,TEXT("UV"),WaterUV);G->Code=Code;Expressions.AddExpression(G);return G;
+            };
+            Bump->MipValueMode=TMVM_Derivative;
+            Bump->CoordinatesDX.Connect(0,Gradient(TEXT("return ddx(UV);")));
+            Bump->CoordinatesDY.Connect(0,Gradient(TEXT("return ddy(UV);")));
+            Expressions.AddExpression(Bump);
             auto* Screen=NewObject<UMaterialExpressionScreenPosition>(Material);Expressions.AddExpression(Screen);
             auto* ReflectionUV=NewObject<UMaterialExpressionCustom>(Material);ReflectionUV->OutputType=CMOT_Float2;
             Input(ReflectionUV,TEXT("Screen"),Screen);Input(ReflectionUV,TEXT("Bump"),Bump);
@@ -749,7 +802,7 @@ return FoamEnabled*saturate(2*saturate(Foam0+Foam1-.5)*FoamMask)*saturate(max(0,
         UE_LOG(LogTemp, Display, TEXT("AC2 material template saved: %s"), *File);
     }
     if (!FFileHelper::SaveStringToFile(
-            TEXT("46"), *FPaths::Combine(FPaths::ProjectContentDir(), TEXT("AC2/Materials/template-version.txt"))))
+            TEXT("48"), *FPaths::Combine(FPaths::ProjectContentDir(), TEXT("AC2/Materials/template-version.txt"))))
     {
         Error = TEXT("Cannot save AC2 material template version");
         return false;

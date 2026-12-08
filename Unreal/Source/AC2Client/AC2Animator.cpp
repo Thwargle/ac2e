@@ -291,12 +291,12 @@ TArray<uint32> FAC2Animator::ActiveClips(const FAC2AnimatorInput &Input) const
         if(C.Node->Clip)Ids.AddUnique(C.Node->Id);
     return Ids;
 }
-TArray<float> FAC2Animator::StoryTriggers(const FAC2AnimatorInput& Input) const
+const FAC2Animation* FAC2Animator::DominantClip(const FAC2AnimatorInput& Input) const
 {
     TArray<FWeighted> Clips;Gather(Root.Get(),Input,1,Clips);
     const FWeighted* Best=nullptr;
     for(const auto& C:Clips)if(C.Node->Clip && (!Best || C.Weight>Best->Weight))Best=&C;
-    return Best?Best->Node->Clip->StoryTriggers:TArray<float>();
+    return Best?Best->Node->Clip.Get():nullptr;
 }
 FAC2HoldLoop FAC2Animator::HoldLoop(const FAC2AnimatorInput& Input) const
 {

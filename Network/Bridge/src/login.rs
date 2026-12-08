@@ -96,6 +96,29 @@ mod tests {
     }
 
     #[test]
+    fn large_dat_plan_accepts_complete_id_lists_and_rejects_incomplete_ones() {
+        use ac2_net::protocol::{DatEvent, Opcode};
+        // A 32,108-byte BeginDDD, like the December Icefire login exchange.
+        let count = 8019;
+        let mut words = vec![Opcode::BEGIN_DDD, 50000, 1, 0, 1, 140, count];
+        words.extend((0..count).map(|n| 0x47000000 + n));
+        words.push(0);
+        let pack = |w: &[u32]| w.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        let bytes = pack(&words);
+        assert_eq!(bytes.len(), 32108);
+        for build in [Build::Admin7148, Build::Legions7160] {
+            let ServerEvent::Dat(DatEvent::BeginDdd { missing, .. }) = decode(&bytes, build).unwrap()
+                else { panic!("expected a DAT update plan") };
+            assert_eq!(missing[0].download.len(), count as usize);
+            assert_eq!(missing[0].download.last(), Some(&(0x47000000 + count - 1)));
+            assert!(decode(&bytes[..bytes.len()-4], build).is_err());
+            let mut invalid = words[..7].to_vec();
+            invalid[6] = u32::MAX;
+            assert!(decode(&pack(&invalid), build).is_err());
+        }
+    }
+
+    #[test]
     fn both_recovered_character_lists_decode_without_ignoring_extra_data() {
         for legions in [false,true] {
             let mut bytes = 0x10055u32.to_le_bytes().to_vec();

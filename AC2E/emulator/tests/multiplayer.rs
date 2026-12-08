@@ -318,11 +318,11 @@ fn two_peers_see_movement_look_departure_and_saved_reentry() {
     let private_reply = a.events(1).remove(0);
     assert_eq!(
         private_reply,
-        script::chat("Birch tells you: A private reply", 0x20).unwrap()
+        pyrealium::interaction::speech(2, "Birch", "A private reply").unwrap()
     );
     assert_eq!(
         b.events(1)[0],
-        script::chat("You tell Aster: A private reply", 0x20).unwrap()
+        script::tell_receipt("Aster", "A private reply")
     );
     let mut placement = Placement::HUMAN_START;
     placement.coordinates[0] += 4.0;

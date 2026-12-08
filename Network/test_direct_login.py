@@ -48,10 +48,17 @@ def main():
                           auth='gls_direct', password=password, version=version)
                 packet, _ = listener.recvfrom(4096)
                 check_logon(packet, account, password, version)
+                # This listener never sends a roster. Even a valid transport login
+                # must leave character management unavailable until the server lists it.
+                for command in ('enter', 'delete', 'create'):
+                    peer.send(command)
+                    error = peer.wait('error')
+                    assert 'Wait for the server character list' in error['message'], error
                 assert password not in json.dumps(peer.events), 'Bridge exposed a password'
             finally:
                 peer.close()
             checks.append('Native direct GLS logon '+version)
+        checks.append('Create, enter, and delete wait for the server roster')
         if '--ui' in sys.argv:
             password = uuid.uuid4().hex[:7]+'!'
             log_path = directory / 'ui.log'

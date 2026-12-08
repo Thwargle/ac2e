@@ -35,6 +35,34 @@ bool FAC2NativeEquipmentTest::RunTest(const FString&)
         Visual->SetNumberField(TEXT("did"),0x1f0002ae);Create->SetObjectField(TEXT("visual"),Visual);Net.Handle(Create);
         TestEqual(TEXT("Bag item is retained"),Mode->Characters.Active()->Items.Num(),1);
         TestFalse(TEXT("Bag item has no world mesh"),Net.Objects[ItemId]->Actor.IsValid());
+        FAC2AssetLibrary Art;
+        if (TestTrue(TEXT("Open the installed DAT for the robe icon"),Art.Open(Mode->DatDirectory,Error)))
+        {
+            bool FoundRobe=false;
+            for (auto Pair : {TPair<uint32,uint32>(0x1f000856,0x41005fb5),TPair<uint32,uint32>(0x1f0014f4,0x4100495b)})
+            {
+                const auto Base=Art.IconLayers(Pair.Key);
+                if (!Base.ContainsByPredicate([&](const auto& L){return L.Layer==2000 && L.Image==Pair.Value;})) continue;
+                FoundRobe=true;
+                auto Update=Event(TEXT("visual"),ItemId);
+                auto Changed=MakeShared<FJsonObject>();
+                Changed->SetNumberField(TEXT("did"),Pair.Key);
+                auto Tint=MakeShared<FJsonObject>();
+                Tint->SetNumberField(TEXT("layer"),2000);Tint->SetNumberField(TEXT("image"),0);
+                Tint->SetNumberField(TEXT("color"),0xff927153u);
+                Changed->SetArrayField(TEXT("icons"),{MakeShared<FJsonValueObject>(Tint)});
+                Update->SetObjectField(TEXT("visual"),Changed);Net.Handle(Update);
+                const auto Layers=Net.ItemIconLayers(ItemId,Art);
+                TestTrue(TEXT("The live robe tint preserves its DAT foreground image"),
+                    Layers.ContainsByPredicate([&](const auto& L){return L.Layer==2000 && L.Image==Pair.Value && L.Color==0xff927153u;}));
+                TestEqual(TEXT("Owned item follows the appearance update"),Mode->Characters.Active()->Items[0].Visual,Pair.Key);
+                Create->SetNumberField(TEXT("icon"),Pair.Value);
+                Net.Handle(Create);
+                TestEqual(TEXT("Flat icon comes from the specific item"),Net.ItemIcon(ItemId),Pair.Value);
+                break;
+            }
+            TestTrue(TEXT("Installed profile supplies Tumerok Robe artwork"),FoundRobe);
+        }
         auto Parent=Event(TEXT("parent"),ItemId);Parent->SetStringField(TEXT("parent"),PlayerId);
         Parent->SetNumberField(TEXT("parent_instance"),0);Parent->SetNumberField(TEXT("position_stamp"),1);
         Parent->SetNumberField(TEXT("holding"),4);Net.Handle(Parent);
@@ -42,23 +70,27 @@ bool FAC2NativeEquipmentTest::RunTest(const FString&)
         TestEqual(TEXT("Native holding point survives"),Net.Objects[ItemId]->Holding,4u);
         auto Equip=Event(TEXT("inventory_result"),ItemId);Equip->SetNumberField(TEXT("equipped"),64);Equip->SetNumberField(TEXT("status"),0);Net.Handle(Equip);
         TestEqual(TEXT("Successful equip updates inventory"),Mode->Characters.Active()->Items[0].Equipped,64u);
-        auto Leave=Event(TEXT("world_leave"),ItemId);Leave->SetNumberField(TEXT("position_stamp"),2);Net.Handle(Leave);
+        auto HeldPosition=Event(TEXT("position"),ItemId);
+        HeldPosition->SetNumberField(TEXT("position_stamp"),2);Net.Handle(HeldPosition);
+        TestTrue(TEXT("A held transform never moves the equipped item out of inventory"),
+            Net.OwnsInventoryItem(ItemId) && Net.WornSlots.FindRef(ItemId)==64 && Net.Objects[ItemId]->Parent==PlayerId);
+        auto Leave=Event(TEXT("world_leave"),ItemId);Leave->SetNumberField(TEXT("position_stamp"),3);Net.Handle(Leave);
         TestTrue(TEXT("LeaveWorld preserves inventory ownership"),Net.OwnsInventoryItem(ItemId));
         TestEqual(TEXT("LeaveWorld preserves item metadata"),Mode->Characters.Active()->Items.Num(),1);
         TestFalse(TEXT("LeaveWorld removes the world mesh"),Net.Objects[ItemId]->Actor.IsValid());
         Net.Handle(Parent);TestTrue(TEXT("Stale Parent cannot restore a sheathed weapon"),Net.Objects[ItemId]->Parent.IsEmpty());
         Equip->SetNumberField(TEXT("equipped"),0);Equip->SetNumberField(TEXT("slot"),0);Net.Handle(Equip);
         TestEqual(TEXT("Unequipped item returns to the bag"),Mode->Characters.Active()->Items[0].Equipped,0u);
-        Parent->SetNumberField(TEXT("position_stamp"),3);Net.Handle(Parent);
+        Parent->SetNumberField(TEXT("position_stamp"),4);Net.Handle(Parent);
         TestTrue(TEXT("Reequip restores the model without another CreateObject"),Net.Objects[ItemId]->Actor.IsValid());
         auto Detach=Event(TEXT("deparent"),ItemId);Detach->SetStringField(TEXT("parent"),PlayerId);
-        Detach->SetNumberField(TEXT("parent_instance"),0);Detach->SetNumberField(TEXT("position_stamp"),4);Net.Handle(Detach);
+        Detach->SetNumberField(TEXT("parent_instance"),0);Detach->SetNumberField(TEXT("position_stamp"),5);Net.Handle(Detach);
         TestTrue(TEXT("DeParent detaches the child"),Net.Objects[ItemId]->Parent.IsEmpty());
         TestFalse(TEXT("Detached item waits for its world placement"),Net.Objects[ItemId]->Actor.IsValid());
-        auto Contain=Event(TEXT("contain"),ItemId);Contain->SetNumberField(TEXT("position_stamp"),4);Net.Handle(Contain);
+        auto Contain=Event(TEXT("contain"),ItemId);Contain->SetNumberField(TEXT("position_stamp"),5);Net.Handle(Contain);
         TestTrue(TEXT("Contain after DeParent preserves the bag"),Net.OwnsInventoryItem(ItemId));
         TestEqual(TEXT("Contain keeps inventory metadata"),Mode->Characters.Active()->Items.Num(),1);
-        Parent->SetNumberField(TEXT("position_stamp"),5);Net.Handle(Parent);
+        Parent->SetNumberField(TEXT("position_stamp"),6);Net.Handle(Parent);
         TestTrue(TEXT("Reequip after Contain rebuilds the cached mesh"),Net.Objects[ItemId]->Actor.IsValid());
         Net.Handle(Event(TEXT("inventory_remove"),ItemId));
         TestTrue(TEXT("Actual inventory removal clears the bag"),Mode->Characters.Active()->Items.IsEmpty());
@@ -77,10 +109,13 @@ bool FAC2NativeEquipmentTest::RunTest(const FString&)
             Net.UseItem(0);TestTrue(TEXT("Below-level equip stopped before sending"),Read().IsEmpty() && Mode->Notice.Contains(TEXT("level 6")));
             Character->Level=6;
             Net.UseItem(0,16);TestTrue(TEXT("Cannot drag a helm onto feet"),Read().IsEmpty());
-            Net.UseItem(0);TestTrue(TEXT("Eligible named slot sent to server"),Read().Contains(TEXT("\"location\":1")));
+            Net.UseItem(0,1);TestTrue(TEXT("Paper-doll drop specifies equipment location"),Read().Contains(TEXT("\"location\":1")));
+            Net.UseItem(0);
+            const auto Use=Read();
+            TestTrue(TEXT("Double-click uses the item with no target"),Use.Contains(TEXT("\"use\"")) && Use.Contains(TEXT("\"target\":\"0\"")) && Use.Contains(ItemId));
             TestEqual(TEXT("Request waits for authoritative equip result"),Character->Items[0].Equipped,0u);
             Character->Items[0].Equipped=1;Def.Race=16;Net.UseItem(0);
-            TestTrue(TEXT("Incompatible previously equipped item can be removed"),Read().Contains(TEXT("unequip")));
+            TestTrue(TEXT("Incompatible previously equipped item can be removed"),Read().Contains(TEXT("\"use\"")));
             Character->Items.Reset();
             auto Death=Event(TEXT("death"),PlayerId);Death->SetNumberField(TEXT("dead"),1);
             Net.Handle(Death);Net.Handle(Death);Net.Tick(.016f);

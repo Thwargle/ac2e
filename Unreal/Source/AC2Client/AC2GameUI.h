@@ -273,6 +273,8 @@ class SAC2GameUI : public SCompoundWidget
     FIntRect OptionChoiceAnchor,OptionChoicePopup;
     TArray<FIntRect> OptionChoiceItems;
     TWeakPtr<SWidget> OptionChoicePreviousFocus;
+    static constexpr int32 TextureDetailRow = 35;
+    FString TextureDetailLabel(int32 Detail);
     FString ShortcutHeightLabel(int32 Rows);
     void RefreshShortcutHeightOption(bool Force=false);
     void BuildOptionChoiceMenu();

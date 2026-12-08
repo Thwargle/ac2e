@@ -53,7 +53,7 @@ class FAC2NativeUI
     // Row-based roots use their DAT row_height/border_size and retain the bottom edge.
     TMap<uint32, int32> RootBottomRows;
     FString Localized(const TCHAR* Key, const TMap<uint32,FString>& Arguments = {});
-    FString Localized(uint32 Key);
+    FString Localized(uint32 Key, uint32 Table = 0x25000012);
     uint32 Hovered = 0, Pressed = 0, ContentWindow = 0;
     TMap<uint32,FIntPoint> WindowMinimums;
     void Press(uint32 Id);

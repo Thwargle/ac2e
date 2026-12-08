@@ -65,7 +65,7 @@ bool FAC2HeldRunningTest::RunTest(const FString&) {
             // Exercise engine scheduling: manually calling the attachment after
             // the pawn would hide the original one-frame lag.
             ++GFrameCounter;World->Tick(LEVELTICK_All,1.f/60);
-            FTransform Socket;TestTrue(TEXT("Running socket"),Player->HoldingTransform(4,Socket));
+            FTransform Socket;TestTrue(TEXT("Running socket"),Player->HeldItemTransform(4,FVector::OneVector,Socket));
             MaxGripError=FMath::Max(MaxGripError,FVector::Distance(Weapon->GetActorLocation(),Socket.GetLocation()));
         }
         TestTrue(FString::Printf(TEXT("Player really ran: %s, begun %d, held %d, ticks %d"),*Player->GetActorLocation().ToString(),int(Player->HasActorBegunPlay()),int(Player->IsHeld()),int(Player->PrimaryActorTick.IsTickFunctionRegistered())),Player->GetActorLocation().X>500);
@@ -108,10 +108,18 @@ bool FAC2HeldItemTest::RunTest(const FString&) {
                     }
                     TestFalse(TEXT("Other holding points stay visible"),Model.ReleasedHeldItem(3));
                     TestTrue(TEXT("Native animated holding point exists"),Model.AnimatedHoldingLocation(Javelin?4:3,Socket));
-                    Socket=Socket*Actor->Body->GetComponentTransform();
-                    const FTransform HeldFrame=AC2HeldItemTransform(Socket,FVector(1.2));
+                    FTransform HeldFrame;
+                    const auto& ToWorld=Actor->Body->GetComponentTransform();
+                    TestTrue(TEXT("Weapon placement resolves"),Model.HeldItemTransform(Javelin?4:3,ToWorld,FVector(1.2),HeldFrame));
+                    if(Javelin){
+                        FTransform Palm;
+                        TestTrue(TEXT("Primary hand mount exists"),Model.AnimatedHoldingLocation(1,Palm));
+                        const FVector Grip=Socket.InverseTransformPosition(Palm.GetLocation());
+                        TestTrue(TEXT("Point on the scaled spear shaft meets the animated palm"),
+                            HeldFrame.TransformPosition(Grip).Equals(ToWorld.TransformPosition(Palm.GetLocation()),.05));
+                    }
+                    Socket=Socket*ToWorld;
                     TestTrue(TEXT("Weapon keeps independent size"),HeldFrame.GetScale3D().Equals(FVector(1.2),.0001));
-                    TestTrue(TEXT("Grip follows scaled character"),HeldFrame.GetLocation().Equals(Socket.GetLocation(),.0001));
                     Weapon->SetActorTransform(HeldFrame);
                     if(Frame==0)First=Socket;else Moved|=!First.GetLocation().Equals(Socket.GetLocation(),1);
                 }
@@ -123,6 +131,25 @@ bool FAC2HeldItemTest::RunTest(const FString&) {
                     for(int32 I=0;I<24;++I){Time+=1.f/30;Model.Animate(Time,0);}
                     TestTrue(TEXT("Second throw releases"),Model.ReleasedHeldItem(4));
                     Model.StopBehavior();TestFalse(TEXT("Cancelled throw restores the held item"),Model.ReleasedHeldItem(4));
+                }
+                if(Javelin)
+                {
+                    // Missile normal attacks use multiple clips. Check release against the
+                    // selected DAT hook, including variants outside the original two IDs.
+                    for(uint32 Attack:{0x4100007au,0x410000e5u,0x4100008bu,0x410000f4u})
+                    {
+                        if(!TestTrue(TEXT("Native alternate throw resolves"),Model.PlayBehavior(Attack,Mode)))continue;
+                        const auto Hooks=Model.StoryHookDelays(Attack);
+                        if(TestTrue(TEXT("Throw has a release hook"),!Hooks.IsEmpty() && Hooks[0]>.02f))
+                        {
+                            Model.SeekBehavior(Attack,Hooks[0]-.01f);
+                            TestFalse(TEXT("Windup keeps the spear in hand"),Model.ReleasedHeldItem(4,0x8000));
+                            Model.SeekBehavior(Attack,Hooks[0]+.01f);
+                            TestTrue(TEXT("Throw variant releases at its authored hook"),Model.ReleasedHeldItem(4,0x8000));
+                            TestFalse(TEXT("A bow at the same holding point stays visible"),Model.ReleasedHeldItem(4,4));
+                        }
+                        Model.StopBehavior();
+                    }
                 }
                 Weapon->Destroy();
             }
@@ -173,8 +200,8 @@ bool FAC2HeldRenderTest::RunTest(const FString&) {
                 if(Pose>=4){State->Model->StopBehavior();State->Model->SetAnimationState(AC2Motion::Ground,Pose==4?0x41000010:AC2Motion::Peace);}
                 FVector Velocity(0,550,0);
                 for(int32 I=0;I<(Pose==0?15:Pose==1?10:Pose==2?11:22);++I){State->Time+=1.f/30;State->Model->Animate(State->Time,Pose>=4?550:0,Pose>=4?&Velocity:nullptr);}
-                FTransform Socket;State->Model->AnimatedHoldingLocation(4,Socket);
-                State->Weapon->SetActorTransform(AC2HeldItemTransform(Socket*State->Actor->Body->GetComponentTransform(),FVector::OneVector));
+                FTransform Socket;State->Model->HeldItemTransform(4,State->Actor->Body->GetComponentTransform(),FVector::OneVector,Socket);
+                State->Weapon->SetActorTransform(Socket);
                 State->Weapon->SetActorHiddenInGame(State->Model->ReleasedHeldItem(4));
                 World->SendAllEndOfFrameUpdates();return true;
             }));

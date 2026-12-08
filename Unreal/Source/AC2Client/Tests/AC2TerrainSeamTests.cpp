@@ -1,5 +1,6 @@
 #include "AC2Terrain.h"
 #include "AC2Assets.h"
+#include "AC2TextureDetail.h"
 #include "AC2WorldGrid.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -115,8 +116,6 @@ bool FAC2CloudTravelTest::RunTest(const FString&)
     const auto* Land = Neighborhood.Find(Block);
     if (!TestNotNull(TEXT("Landblock for fixed-view render"), Land)) return false;
     const auto Data = BuildAC2TerrainMesh(Defs,*Land,&Neighborhood);
-    auto* Material = Assets.TerrainMaterial(Defs,*Land,Data);
-    if (!TestNotNull(TEXT("Native terrain material"), Material)) return false;
 
     auto* World = UWorld::CreateWorld(EWorldType::Game,false);
     GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
@@ -125,8 +124,26 @@ bool FAC2CloudTravelTest::RunTest(const FString&)
     auto* Mesh = NewObject<UProceduralMeshComponent>(Ground);
     Ground->SetRootComponent(Mesh);
     Mesh->RegisterComponent();
-    Mesh->CreateMeshSection(0,Data.Vertices,Data.Indices,Data.Normals,Data.UVs,{}, {},false);
-    Mesh->SetMaterial(0,Material);
+    Mesh->CreateMeshSection(0,Data.Vertices,Data.Indices,Data.Normals,Data.UVs,{}, {},true);
+    if (!TestTrue(TEXT("Prepare and bind native terrain layers"),
+        Assets.PrepareBlock(Dir,Defs,*Land,Data,Error,true) && Assets.UploadTiledTerrain(*Mesh,Data))) {
+        World->DestroyWorld(false); GEngine->DestroyWorldContext(World); return false;
+    }
+    int32 NativeIndices = 0;
+    for (int32 I=1; I<Mesh->GetNumSections(); ++I) NativeIndices += Mesh->GetProcMeshSection(I)->ProcIndexBuffer.Num();
+    TestEqual(TEXT("Tiled sections preserve every native triangle"),NativeIndices,Data.Indices.Num());
+    AddInfo(FString::Printf(TEXT("Rendered %d native terrain batches"),Mesh->GetNumSections()-1));
+    Mesh->SetMeshSectionVisible(0,false);
+    TestTrue(TEXT("Hidden original mesh still supplies player collision"),Mesh->ContainsPhysicsTriMeshData(false));
+    TestTrue(TEXT("Visible surfaces have an authored world-space texture and repeat width"),
+        [&]{
+            UTexture* Layer=nullptr;
+            FLinearColor Params;
+            return Mesh->GetMaterial(1)->GetTextureParameterValue(FMaterialParameterInfo(TEXT("AC2GroundLayer0")),Layer)
+                && Cast<UTexture2D>(Layer) && Layer->GetOuter()==GetTransientPackage() && CastChecked<UTexture2D>(Layer)->AddressX==TA_Wrap
+                && Mesh->GetMaterial(1)->GetVectorParameterValue(FMaterialParameterInfo(TEXT("AC2GroundParams0")),Params)
+                && Params.A>0.f;
+        }());
     Ground->SetActorLocation(AC2::BlockOrigin(Block));
     auto* Sun = World->SpawnActor<ADirectionalLight>();
     Sun->GetLightComponent()->SetMobility(EComponentMobility::Movable);
@@ -150,6 +167,7 @@ bool FAC2CloudTravelTest::RunTest(const FString&)
     Image->UpdateResourceImmediate(true);
     Capture->TextureTarget = Image;
     const auto First = MakeShared<TArray<FColor>>();
+    const auto Close = MakeShared<TArray<FColor>>();
     const FString Output = FPaths::ProjectSavedDir()/TEXT("Screenshots/TerrainCloudTravel");
     IFileManager::Get().MakeDirectory(*Output,true);
 #if WITH_EDITOR
@@ -161,20 +179,25 @@ bool FAC2CloudTravelTest::RunTest(const FString&)
     ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(.5f));
     // Lighting, textures, and camera are fixed. Rewinding the material clock
     // must restore the original spatial pattern on the same ground pixels.
-    for (int32 Pass = 0; Pass < 3; ++Pass)
+    for (int32 Pass = 0; Pass < 6; ++Pass)
     {
         ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([World,Capture,Pass]() {
+            if (Pass >= 3) {
+                Capture->OrthoWidth = 1000;
+                UAC2TextureDetail::SetPreferences(Pass==4?0:4,true,true);
+                World->SendAllEndOfFrameUpdates();
+            }
             World->TimeSeconds = Pass == 1 ? 30 : 0;
             Capture->CaptureScene(); return true;
         }));
         ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(.2f));
-        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this,Pass,Image,First,Output]() {
+        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this,Pass,Image,First,Close,Output]() {
             TArray<FColor> Pixels;
             if (!TestTrue(TEXT("Read fixed terrain view"), Image->GameThread_GetRenderTargetResource()->ReadPixels(Pixels)
                 && Pixels.Num() == 256*256)) return true;
             for (auto& P : Pixels) P.A = 255;
             if (Pass == 0) *First = Pixels;
-            else if (Pixels.Num() == First->Num())
+            else if (Pass <= 2 && Pixels.Num() == First->Num())
             {
                 int32 Brighter = 0, Darker = 0;
                 for (int32 I = 0; I < Pixels.Num(); ++I)
@@ -187,6 +210,19 @@ bool FAC2CloudTravelTest::RunTest(const FString&)
                 if (Pass == 1) TestTrue(TEXT("Clouds move into and out of different areas"), Brighter > 256 && Darker > 256);
                 else TestTrue(TEXT("The original shadow pattern returns when time is restored"), Brighter+Darker < 128);
             }
+            if (Pass==3) *Close=Pixels;
+            if (Pass==4 && Close->Num()==Pixels.Num()) {
+                auto EdgeContrast=[](const TArray<FColor>& View) {
+                    int64 Sum=0;
+                    for (int32 I=1; I<View.Num(); ++I)
+                        if (I%256) Sum+=FMath::Abs(int32(View[I].G)-View[I-1].G);
+                    return double(Sum)/(255*256);
+                };
+                const double High=EdgeContrast(*Close), Low=EdgeContrast(Pixels);
+                AddInfo(FString::Printf(TEXT("Mean neighboring-pixel contrast: Very High %.3f, Very Low %.3f"),High,Low));
+                TestTrue(TEXT("Very High resolves more ground detail at the same distance"),High>Low*1.2 && High>0.1);
+            }
+            if (Pass==5) TestTrue(TEXT("Restoring Very High restores the same near-ground pixels"),Pixels==*Close);
             TArray64<uint8> PNG;
             FImageUtils::PNGCompressImageArray(256,256,Pixels,PNG);
             TestTrue(TEXT("Save test view"),FFileHelper::SaveArrayToFile(PNG,*(Output/FString::Printf(TEXT("phase-%d.png"),Pass))));

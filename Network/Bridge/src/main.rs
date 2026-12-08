@@ -311,7 +311,6 @@ struct Session {
     dat_directory: String,
     localization: localization::Localization,
     craft_catalog:craft_catalog::Catalog,
-    local_tell_echo: bool,
 }
 impl Session {
     fn script_profile(&mut self) -> Result<ScriptProfile, String> {
@@ -374,14 +373,14 @@ impl Session {
             dat_directory: v["dat_directory"].as_str().unwrap_or("").to_owned(),
             craft_catalog:craft_catalog::Catalog::load(v["dat_directory"].as_str().unwrap_or("")),
             localization: localization::Localization::load(v["dat_directory"].as_str().unwrap_or("")),
-            local_tell_echo: v["auth"].as_str()==Some("gls_direct"),
         })
     }
     fn command(&mut self, v: &Value) -> Result<(), String> {
-        if self.selection_return.waiting() {
+        let command = text(v, "command")?;
+        if self.selection_return.waiting() || (!self.characters_received && matches!(command, "enter" | "delete" | "create")) {
             return Err("Wait for the server character list before selecting a character".into());
         }
-        match text(v, "command")? {
+        match command {
             "delete" if !self.ready && self.player == 0 => {
                 send(&mut self.client, ClientEvent::DeleteCharacter {
                     account: self.account.clone(), character: id(v, "id")?,
@@ -487,7 +486,7 @@ impl Session {
             }
             "chat" if self.ready => {
                 let message = text(v, "text")?;
-                if matches!(v["channel"].as_str(), Some("general" | "fellowship" | "allegiance")) {
+                if matches!(v["channel"].as_str(), Some("general" | "auction" | "broadcast" | "kingdom" | "fellowship" | "allegiance")) {
                     let packet = self.room_chat.request_channel(v["channel"].as_str().unwrap(), message)?;
                     self.client.net_mut().send_chat(&packet).ok_or("Could not send chat")?;
                     return Ok(());
@@ -517,13 +516,7 @@ impl Session {
                     _ => return Err("Unsupported server chat channel".into()),
                 };
                 send(&mut self.client, request.to_event())?;
-                // Native CCommunicationSystem echoes a submitted tell locally.
-                // AC2E already echoes it from the server; do not duplicate that.
-                // Emit only after the transport accepts the request (not delivery).
-                if self.local_tell_echo && v["channel"].as_str()==Some("tell") {
-                    emit(json!({"event":"chat","kind":0x20,"format":"tell_sent",
-                        "speaker":{"literal":text(v,"recipient")?},"text":{"literal":message}}));
-                }
+                // The server sends the sender confirmation as DisplayStringInfo (0x82050011).
             }
             "target" if self.ready => {
                 for event in self.selection.requests(id(v,"id")?) {
@@ -746,9 +739,9 @@ impl Session {
                     // Forward that clock, not the process's local elapsed time.
                     emit(json!({"event":"clock","server_time":self.client.net().timer().cur_time()}));
                 }
-                NetEvent::LoggedOn => {
+                NetEvent::LoggedOn if !self.characters_received && self.dat_login.progress().is_none() => {
                     emit(
-                        json!({"event":"status","phase":"selection","message":"Loading server characters..."}),
+                        json!({"event":"status","phase":"loading_characters","message":"Loading server characters..."}),
                     );
                 }
                 NetEvent::Disconnected(_) => {
@@ -764,11 +757,23 @@ impl Session {
                     return false;
                 }
                 NetEvent::Blob(blob) => {
-                    match login::decode(&blob.data, self.build) {
+                    let opcode = blob.data.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+                    let decoded = login::decode(&blob.data, self.build);
+                    if !self.characters_received && (opcode != Opcode::DAT_DATA || decoded.is_err()) {
+                        emit(json!({"event":"login_packet","opcode":opcode,"bytes":blob.data.len(),"queue":blob.queue,
+                            "result":decoded.as_ref().err().map(|err| format!("{err:?}")).unwrap_or_else(|| "decoded".into())}));
+                    }
+                    match decoded {
                         Ok(event) => {
                             match &event {
                                 ServerEvent::Dat(dat) if blob.queue==QUEUE_DAT => {
                                     self.since=Instant::now();
+                                    if let DatEvent::BeginDdd { bytes, missing } = dat {
+                                        emit(json!({"event":"login_packet","opcode":opcode,"queue":blob.queue,"bytes":blob.data.len(),
+                                            "result":format!("update plan: {} transfer bytes, {} revisions, {} downloads, {} removals",
+                                                bytes,missing.len(),missing.iter().map(|m|m.download.len()).sum::<usize>(),
+                                                missing.iter().map(|m|m.purge.len()).sum::<usize>())}));
+                                    }
                                     match self.dat_login.receive(dat) {
                                         Ok(Some(reply)) => {
                                             if self.client.net_mut().send_dat_event(reply).is_none() {
@@ -855,12 +860,14 @@ impl Session {
                                 emit(self.localization.event(self.craft_catalog.event(value)));
                             }
                         }
-                        Err(_) => {
-                            let opcode = blob
-                                .data
-                                .get(..4)
-                                .map(|a| u32::from_le_bytes(a.try_into().unwrap()))
-                                .unwrap_or(0);
+                        Err(error) => {
+                            if (blob.queue == QUEUE_DAT && opcode == Opcode::BEGIN_DDD) || opcode == Opcode::CHARACTER_SET {
+                                emit(json!({"event":"disconnected","message":format!(
+                                    "Could not read the server's {} ({} bytes): {error}.",
+                                    if opcode == Opcode::BEGIN_DDD { "game-data update plan" } else { "character list" },
+                                    blob.data.len())}));
+                                return false;
+                            }
                             emit(
                                 json!({"event":"unsupported","opcode":opcode,"bytes":blob.data.len()}),
                             );

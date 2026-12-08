@@ -1,0 +1,19 @@
+#pragma once
+
+float3 AC2TerrainByteRGB(float3 Linear)
+{
+    return select(Linear <= 0.0031308, Linear * 12.92, 1.055 * pow(max(Linear, 0), 1.0 / 2.4) - 0.055);
+}
+
+// The corner indices are constant over each cell. Sample native repeating
+// textures before blending so near views keep their source texel density.
+float3 AC2TerrainBlend(float3 L0, float3 T0, float3 L1, float3 T1, float3 L2, float3 T2,
+                      float3 L3, float3 T3, float2 UV, float2 South, float2 North)
+{
+    float3 Colors[4] = { AC2TerrainByteRGB(L0)*T0, AC2TerrainByteRGB(L1)*T1,
+                         AC2TerrainByteRGB(L2)*T2, AC2TerrainByteRGB(L3)*T3 };
+    int4 Ids = clamp(int4(round(float4(South, North))), 0, 3);
+    float3 ByteRGB = saturate(lerp(lerp(Colors[Ids.x],Colors[Ids.y],UV.x),
+                                   lerp(Colors[Ids.z],Colors[Ids.w],UV.x),UV.y));
+    return select(ByteRGB <= 0.04045, ByteRGB / 12.92, pow((ByteRGB + 0.055) / 1.055, 2.4));
+}

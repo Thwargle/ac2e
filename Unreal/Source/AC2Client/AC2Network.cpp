@@ -3,7 +3,6 @@
 #include "AC2Look.h"
 #include "AC2Audio.h"
 #include "AC2LoginProfiles.h"
-#include "AC2HeldItem.h"
 #include "AC2Performance.h"
 #include "AC2Locomotion.h"
 #include "AC2Projectile.h"
@@ -87,16 +86,16 @@ AAC2HUD *HUD(AAC2GameMode *M)
     auto PC = M->GetWorld()->GetFirstPlayerController();
     return PC ? Cast<AAC2HUD>(PC->GetHUD()) : nullptr;
 }
-FAC2Appearance Aspects(const TSharedPtr<FJsonObject> &J)
+FAC2Appearance Aspects(const TSharedPtr<FJsonObject> &J, const TCHAR* Field=TEXT("aspects"))
 {
     FAC2Appearance Out;
     const TArray<TSharedPtr<FJsonValue>> *A;
-    if (J && J->TryGetArrayField(TEXT("aspects"), A))
+    if (J && J->TryGetArrayField(Field, A))
         for (auto &E : *A)
         {
             auto P = E->AsObject();
             if (P && Out.Num() < 128)
-                Out.Add({uint32(N(P, TEXT("table"))), uint32(N(P, TEXT("key"))), float(N(P, TEXT("value")))});
+                Out.Add({uint32(N(P, TEXT("table"))), uint32(N(P, TEXT("key"))), float(N(P, TEXT("value"))), uint32(N(P, TEXT("part_group")))});
         }
     return Out;
 }
@@ -362,7 +361,7 @@ void FAC2Network::TraceShelterRequest(const TSharedRef<FJsonObject>& J, const TC
 {
     const FString Action = S(J, TEXT("command"));
     const bool Use = Action == TEXT("use"), Give = Action == TEXT("give_item"), Take = Action == TEXT("take_item");
-    const bool Bulk = Action == TEXT("loot");
+    const bool Bulk = Action == TEXT("loot") || Action == TEXT("transmute_loot");
     if (!Use && !Give && !Take && !Bulk) return;
 
     const FString Id = ShelterId(J, Use ? TEXT("item") : TEXT("id"));
@@ -414,7 +413,7 @@ void FAC2Network::TraceShelterReply(const TSharedPtr<FJsonObject>& J, const FStr
     const bool InventoryResult = Event == TEXT("inventory_result");
     bool Transmute = false;
     if (Event == TEXT("inventory_bulk")) J->TryGetBoolField(TEXT("transmute"), Transmute);
-    const bool Bulk = (Event == TEXT("inventory_bulk") && !Transmute) ||
+    const bool Bulk = Event == TEXT("inventory_bulk") ||
         (InventoryResult && !J->HasField(TEXT("equipped")) && !J->HasField(TEXT("slot")));
     if (!Usage && !Move && !Container && !Bulk && !InventoryResult) return;
     const int32 Code = int32(N(J, Usage ? TEXT("code") : TEXT("status")));
@@ -448,7 +447,8 @@ void FAC2Network::TraceShelterReply(const TSharedPtr<FJsonObject>& J, const FStr
         {
             if (A.Command != TEXT("use") || !J->GetBoolField(TEXT("open"))) continue;
         }
-        else if (!Bulk || A.Command != TEXT("loot") || (Owner != TEXT("-") && Owner != A.To)) continue;
+        else if (!Bulk || A.Command != (Transmute ? TEXT("transmute_loot") : TEXT("loot")) ||
+                 (Owner != TEXT("-") && Owner != A.To)) continue;
         Index = I;
         Candidates.Add(LexToString(A.Number));
     }
@@ -517,6 +517,7 @@ void FAC2Network::CloseLoot(){
 uint32 FAC2Network::ItemIcon(const FString& Id) const
 {
     if(const auto* Object=Objects.Find(Id)){
+        if ((*Object)->Icon && (*Object)->Icon != 0x4100034b) return (*Object)->Icon;
         Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,(*Object)->Entity);
         if(const auto* D=Mode->CharacterCatalog.Items.Find((*Object)->Entity))return D->Icon;
     }return 0;
@@ -555,6 +556,8 @@ void FAC2Network::ClearWorld()
     WornSlots.Reset();
     InventoryOwnership.Reset();InventoryKnown=false;
     PlayerId.Reset();
+    LastTellSender.Reset();
+    LastTellRecipient.Reset();
     TargetId.Reset();
     PlayerLookTarget.Reset();LookSelection.Reset();LookInterest={};LookReporter={};PlayerLookPose={};
     LastAttackerId.Reset();AutoTarget=true;
@@ -586,14 +589,24 @@ bool FAC2Network::IsGroundItem(const FString& Id) const
 }
 TArray<FAC2IconLayer> FAC2Network::ItemIconLayers(const FString& Id,FAC2AssetLibrary& Assets) const
 {
-    // Backpack creates keep their appearance in the inventory record and return
-    // before world-actor visual setup. Use that authoritative visual for owned
-    // items as the inventory panel does, rather than an empty world proxy.
-    if(const auto* Player=Mode->Characters.Active())
-        if(const auto* Item=Player->Items.FindByPredicate([&](const auto& I){return I.NetworkId==Id;}))
-            return Item->Visual?Assets.IconLayers(Item->Visual,Item->Aspects):TArray<FAC2IconLayer>();
-    const auto* Object=Objects.Find(Id);
-    return Object?Assets.IconLayers((*Object)->Visual,(*Object)->Aspects):TArray<FAC2IconLayer>();
+    if (const auto* Found = Objects.Find(Id))
+    {
+        const auto& Object = **Found;
+        TArray<FAC2IconLayer> Overrides;
+        const TArray<TSharedPtr<FJsonValue>>* WireLayers;
+        if (Object.CachedVisual && Object.CachedVisual->TryGetArrayField(TEXT("icons"), WireLayers))
+            for (const auto& Value : *WireLayers)
+            {
+                const auto Layer = Value->AsObject();
+                Overrides.Add({uint32(N(Layer,TEXT("layer"))), uint32(N(Layer,TEXT("image"))), uint32(N(Layer,TEXT("color")))});
+            }
+        return Assets.IconLayers(uint32(N(Object.CachedVisual,TEXT("did"),Object.Visual)),
+            Object.CachedVisual ? Aspects(Object.CachedVisual, Object.CachedVisual->HasField(TEXT("icon_aspects")) ? TEXT("icon_aspects") : TEXT("aspects")) : Object.Aspects, Overrides);
+    }
+    if (const auto* Player = Mode->Characters.Active())
+        if (const auto* Item = Player->Items.FindByPredicate([&](const auto& I){return I.NetworkId==Id;}))
+            return Assets.IconLayers(Item->Visual,Item->Aspects);
+    return {};
 }
 FAC2Appearance FAC2Network::Appearance(const FString &Id) const
 {
@@ -695,6 +708,8 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
         Obj.Actor->Destroy();
     Obj.Model.Reset();
     Obj.Solid=false;
+    Obj.GroundedBody=false;
+    Obj.NextGroundCheck=0;
     Obj.PresentationBounds=FBox(ForceInit);
     if (!Obj.Visual || (!Obj.Placed && Obj.Parent.IsEmpty()))
         return;
@@ -710,7 +725,9 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
     auto Body=NewObject<USceneComponent>(A);
     Body->SetupAttachment(Root);Body->RegisterComponent();Obj.Body=Body;
     Obj.Model = MakeUnique<FAC2AssetLibrary>();
-    if(Obj.Entity && (SelectionLook(Obj.Entity).Category&AC2Radar::Monsters))
+    const uint32 Category = Obj.Entity ? SelectionLook(Obj.Entity).Category : 0;
+    Obj.NativeGroundNPC = (Category & (AC2Radar::Monsters | AC2Radar::NPCs)) != 0;
+    if(Category & AC2Radar::Monsters)
         Obj.Model->EnableCreatureIdleAudio();
     FString Error;
     if (!Obj.Model->Open(Mode->DatDirectory, Error) ||
@@ -934,53 +951,89 @@ void FAC2Network::Chat(FString Text)
     }
     auto J = Command(TEXT("chat"));
     FString Channel = TEXT("say");
-    if(Text.Equals(TEXT("/source"),ESearchCase::IgnoreCase))
-        Text=TEXT("@license");
-    if (Text.Equals(TEXT("/cg"), ESearchCase::IgnoreCase))
+    if (Text.Equals(TEXT("/source"), ESearchCase::IgnoreCase))
+        Text = TEXT("@license");
+    if (Text.StartsWith(TEXT("/")))
     {
-        Mode->Notice = TEXT("Use /cg message to speak in General chat.");
-        return;
-    }
-    if (Text.StartsWith(TEXT("/cg "), ESearchCase::IgnoreCase))
-    {
-        Channel = TEXT("general");
-        Text.RightChopInline(4);
-        Text.TrimStartAndEndInline();
-    }
-    else if (Text.StartsWith(TEXT("/f "),ESearchCase::IgnoreCase) || Text.StartsWith(TEXT("/g "),ESearchCase::IgnoreCase) || Text.StartsWith(TEXT("/group "),ESearchCase::IgnoreCase))
-    {
-        Channel=TEXT("fellowship");Text.RightChopInline(Text.StartsWith(TEXT("/group "),ESearchCase::IgnoreCase)?7:3);
-    }
-    else if (Text.StartsWith(TEXT("/a "),ESearchCase::IgnoreCase) || Text.StartsWith(TEXT("/gu "),ESearchCase::IgnoreCase) || Text.StartsWith(TEXT("/guild "),ESearchCase::IgnoreCase))
-    {
-        Channel=TEXT("allegiance");int32 Space=0;Text.FindChar(TEXT(' '),Space);Text.RightChopInline(Space+1);
-    }
-    else if (Text.StartsWith(TEXT("/me ")))
-    {
-        Channel = TEXT("emote");
-        Text.RightChopInline(4);
-    }
-    else if (Text.StartsWith(TEXT("/say ")))
-        Text.RightChopInline(5);
-    else if (Text.StartsWith(TEXT("/s ")))
-        Text.RightChopInline(3);
-    else if (Text.StartsWith(TEXT("/tell ")) || Text.StartsWith(TEXT("/t ")))
-    {
-        Text.RightChopInline(Text.StartsWith(TEXT("/tell ")) ? 6 : 3);
-        FString Recipient;
-        if (!Text.Split(TEXT(","), &Recipient, &Text))
+        FString Verb, Body;
+        if (!Text.Split(TEXT(" "), &Verb, &Body)) Verb = Text;
+        Verb.ToLowerInline();
+        Body.TrimStartAndEndInline();
+        static const TMap<FString, FString> Channels = {
+            {TEXT("/say"), TEXT("say")}, {TEXT("/s"), TEXT("say")}, {TEXT("/c"), TEXT("say")},
+            {TEXT("/emote"), TEXT("emote")}, {TEXT("/em"), TEXT("emote")}, {TEXT("/me"), TEXT("emote")}, {TEXT("/e"), TEXT("emote")},
+            {TEXT("/f"), TEXT("fellowship")}, {TEXT("/g"), TEXT("fellowship")}, {TEXT("/group"), TEXT("fellowship")},
+            {TEXT("/a"), TEXT("allegiance")}, {TEXT("/gu"), TEXT("allegiance")}, {TEXT("/guild"), TEXT("allegiance")},
+            {TEXT("/as"), TEXT("allegiance")}, {TEXT("/o"), TEXT("allegiance")}, {TEXT("/cg"), TEXT("general")},
+            {TEXT("/ct"), TEXT("auction")}, {TEXT("/auction"), TEXT("auction")}, {TEXT("/ck"), TEXT("kingdom")},
+            {TEXT("/cr"), TEXT("broadcast")}, {TEXT("/broadcast"), TEXT("broadcast")}, {TEXT("/br"), TEXT("broadcast")},
+            {TEXT("/y"), TEXT("broadcast")}, {TEXT("/yell"), TEXT("broadcast")}, {TEXT("/shout"), TEXT("broadcast")},
+        };
+        const bool Tell = Verb == TEXT("/tell") || Verb == TEXT("/t") || Verb == TEXT("/send");
+        const bool Reply = Verb == TEXT("/reply") || Verb == TEXT("/r");
+        const bool Retell = Verb == TEXT("/retell") || Verb == TEXT("/rt");
+        if (Tell || Reply || Retell)
         {
-            Mode->Notice = TEXT("Use /tell Character Name, message");
+            FString Recipient;
+            if (Tell)
+            {
+                // Preserve compact comma-addressed tells used by earlier Unreal clients.
+                // A comma followed by text still delimits the name in this form.
+                int32 Separator = INDEX_NONE;
+                if (Body.FindChar(TEXT(','), Separator) && Separator+1 < Body.Len() &&
+                    !FChar::IsWhitespace(Body[Separator+1]))
+                    Body.InsertAt(Separator+1, TEXT(' '));
+                TArray<FString> Words;
+                if (!AC2ChatWords(Body, Words) || Words.IsEmpty())
+                {
+                    Mode->Notice = TEXT("Use /tell Character Name, message");
+                    return;
+                }
+                // CPlayer::Tell takes a multiword name through the comma, or a single name without it.
+                const int32 Comma = Words.IndexOfByPredicate([](const FString& W){return W.EndsWith(TEXT(","));});
+                const int32 Count = Comma == INDEX_NONE ? 1 : Comma + 1;
+                Recipient = FString::Join(MakeArrayView(Words).Left(Count), TEXT(" "));
+                Recipient.RemoveFromEnd(TEXT(","));
+                Body = FString::Join(MakeArrayView(Words).RightChop(Count), TEXT(" "));
+            }
+            else
+                Recipient = Reply ? LastTellSender : LastTellRecipient;
+            if (Body.IsEmpty() || (Tell && Recipient.IsEmpty()))
+            {
+                Mode->Notice = Tell ? TEXT("Use /tell Character Name, message") :
+                    FString::Printf(TEXT("Use %s message"), *Verb);
+                return;
+            }
+            if (Recipient.IsEmpty())
+            {
+                Mode->Notice = Reply ? TEXT("Someone has to /tell you before you can /reply.") :
+                    TEXT("You can't /retell until you've used /tell first.");
+                return;
+            }
+            if (Recipient.Contains(TEXT("@")))
+            {
+                Mode->Notice = TEXT("Cross-server tells require the GUN chat service.");
+                return;
+            }
+            Channel = TEXT("tell");
+            J->SetStringField(TEXT("recipient"), Recipient);
+            if (Tell) LastTellRecipient = Recipient;
+        }
+        else if (const FString* Selected = Channels.Find(Verb))
+        {
+            if (Body.IsEmpty())
+            {
+                Mode->Notice = FString::Printf(TEXT("Use %s message"), *Verb);
+                return;
+            }
+            Channel = *Selected;
+        }
+        else
+        {
+            Mode->Notice = TEXT("Chat: /say, /me, /tell Name, message, /r (reply), /rt (retell), /cg, /ct, /cr, /ck, /f, /a");
             return;
         }
-        Channel = TEXT("tell");
-        J->SetStringField(TEXT("recipient"), Recipient.TrimStartAndEnd());
-        Text.TrimStartAndEndInline();
-    }
-    else if (Text.StartsWith(TEXT("/")))
-    {
-        Mode->Notice = TEXT("Chat: /say, /me, /tell Name, message, /cg (General), /f (fellowship), /a (allegiance)");
-        return;
+        Text = MoveTemp(Body);
     }
     J->SetStringField(TEXT("text"), Text);
     J->SetStringField(TEXT("channel"), Channel);
@@ -1600,7 +1653,7 @@ void FAC2Network::UseItem(int32 Index, uint32 EquipSlot, bool PickWorldTarget)
     case 0x470022fd: ExchangeNpc = 0x470022fe; break; // Eggs -> Digger 'Dillo Mama
     case 0x470022fc: ExchangeNpc = 0x47002305; break; // Truffle -> Grutt Gourmand
     }
-    if (ExchangeNpc)
+    if (!EquipSlot && ExchangeNpc)
     {
         const auto* Target = Objects.Find(TargetId);
         if (Target && (*Target)->Entity == ExchangeNpc && !I.Equipped)
@@ -1612,42 +1665,32 @@ void FAC2Network::UseItem(int32 Index, uint32 EquipSlot, bool PickWorldTarget)
             return;
         }
     }
-    if(I.Definition==0x47002de4||I.Definition==0x47002de7||I.Definition==0x47002de8||I.Definition==0x47002dea||I.Definition==0x47002deb||I.Definition==0x47002dec){
+    if(!EquipSlot && (I.Definition==0x47002de4||I.Definition==0x47002de7||I.Definition==0x47002de8||I.Definition==0x47002dea||I.Definition==0x47002deb||I.Definition==0x47002dec)){
         if(I.Equipped){Mode->Notice=TEXT("Move the gathering tool to your backpack before using it.");return;}
         if(TargetId.IsEmpty()||TargetId==TEXT("0")){Mode->Notice=TEXT("Select a deposit or your defeated creature, then use the gathering tool.");return;}
         auto J=Command(TEXT("use"));J->SetStringField(TEXT("item"),I.NetworkId);J->SetStringField(TEXT("target"),TargetId);Send(J);return;
     }
-    if (I.Equipped)
+    if (!I.Equipped && (EquipSlot || D->Preferred))
     {
-        auto J = Command(TEXT("unequip"));
-        J->SetStringField(TEXT("id"), I.NetworkId);
-        J->SetNumberField(TEXT("location"), I.Equipped);
-        int32 Slot = 0;
-        while (P->Items.ContainsByPredicate(
-            [&](const FAC2InventoryItem &V) { return !V.Equipped && V.Cell == Slot; }))
-            ++Slot;
-        J->SetNumberField(TEXT("slot"), Slot);
-        Send(J);
-    }
-    else if (D->Preferred || EquipSlot)
-    {
-        const uint32 Slot = EquipSlot ? EquipSlot : D->Preferred;
-        const FString Error = D->EquipError(Slot, P->Race, P->Level);
+        const FString Error = D->EquipError(EquipSlot ? EquipSlot : D->Preferred, P->Race, P->Level);
         if (!Error.IsEmpty()) { Mode->Notice=Error; return; }
+    }
+    // Only a paper-doll drop specifies a location. A double-click uses the
+    // item in either direction and the server chooses the slot and any swap.
+    if (EquipSlot && !I.Equipped)
+    {
         auto J = Command(TEXT("equip"));
         J->SetStringField(TEXT("id"), I.NetworkId);
-        J->SetNumberField(TEXT("location"), Slot);
+        J->SetNumberField(TEXT("location"), EquipSlot);
         J->SetNumberField(TEXT("slot"), I.Cell);
         Send(J);
+        return;
     }
-    else
-    {
-        auto J = Command(TEXT("use"));
-        if(Targets>1){Mode->Notice=TEXT("This item requires multiple targets.");return;}
-        J->SetStringField(TEXT("item"), I.NetworkId);
-        J->SetStringField(TEXT("target"), Targets==1 ? TargetId : TEXT("0"));
-        Send(J);
-    }
+    if(!I.Equipped && Targets>1){Mode->Notice=TEXT("This item requires multiple targets.");return;}
+    auto J = Command(TEXT("use"));
+    J->SetStringField(TEXT("item"), I.NetworkId);
+    J->SetStringField(TEXT("target"), !I.Equipped && Targets==1 ? TargetId : TEXT("0"));
+    Send(J);
 }
 void FAC2Network::MoveItem(int32 Index, int32 Slot)
 {
@@ -1967,6 +2010,12 @@ void FAC2Network::FriendAction(const FString& Action,const FString& Name,uint32 
 void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
 {
     FString Event = S(J, TEXT("event")), Id = S(J, TEXT("id"));
+    if (Event == TEXT("login_packet"))
+    {
+        UE_LOG(LogTemp, Display, TEXT("AC2 login packet: opcode=0x%08X queue=%d bytes=%d %s"),
+            uint32(N(J,TEXT("opcode"))), int32(N(J,TEXT("queue"))), int32(N(J,TEXT("bytes"))), *S(J,TEXT("result")));
+        return;
+    }
     TraceShelterReply(J, Event);
     if(FParse::Param(FCommandLine::Get(),TEXT("AC2ServerUISmoke")) && (Event==TEXT("error") || Event==TEXT("chat") || Event==TEXT("status")))
         UE_LOG(LogTemp,Display,TEXT("AC2 UI probe receive: %s %s"),*Event,*(Event==TEXT("chat")?TEXT("<received>"):S(J,TEXT("message"))));
@@ -2579,6 +2628,12 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if (Event == TEXT("error") || Event == TEXT("character_error"))
     {
         const FString Localized=StringInfo(O(J,TEXT("text")));
+        FString SkillDiagnostic;
+        if(J->TryGetStringField(TEXT("skill_diagnostic"),SkillDiagnostic))
+            UE_LOG(LogTemp,Warning,TEXT("AC2 native skill reply: %s cell=%08X"),*SkillDiagnostic,Cell);
+        FString BulkDiagnostic;
+        if(J->TryGetStringField(TEXT("bulk_diagnostic"),BulkDiagnostic))
+            UE_LOG(LogTemp,Warning,TEXT("AC2 bulk inventory reply: %s open_container=%s cell=%08X"),*BulkDiagnostic,*LootContainer,Cell);
         if(J->HasField(TEXT("item"))){
             const FString Item=S(J,TEXT("item"));
             PendingPickupSounds.Remove(Item);
@@ -2715,8 +2770,15 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             }
             if(Speaker.IsEmpty())Speaker=TEXT("Someone");
         }
-        if(Form==TEXT("tell_sent"))Text=FString::Printf(TEXT("You tell %s, \"%s\""),*Speaker,*Text);
-        else if(Form==TEXT("tell"))Text=FString::Printf(TEXT("%s tells you, \"%s\""),*Speaker,*Text);
+        if (Form == TEXT("tell"))
+        {
+            // Reply uses the wire name, never a localized NPC name or the rendered chat line.
+            const FString Name = S(O(J, TEXT("speaker")), TEXT("literal"));
+            const auto* Source = Objects.Find(S(J, TEXT("speaker_id")));
+            if (!Name.IsEmpty() && !(Source && ((*Source)->Content || (*Source)->NativeGroundNPC)))
+                LastTellSender = Name;
+            Text = FString::Printf(TEXT("%s tells you, \"%s\""), *Speaker, *Text);
+        }
         else if(Form==TEXT("speech"))Text=S(J,TEXT("speaker_id"))==PlayerId
             ?FString::Printf(TEXT("You say, \"%s\""),*Text)
             :FString::Printf(TEXT("%s says, \"%s\""),*Speaker,*Text);
@@ -2816,6 +2878,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     }
     if (Event == TEXT("inventory") || Event == TEXT("bag") || Event == TEXT("equipment"))
     {
+        if (Event == TEXT("equipment") && !Id.IsEmpty() && Id != PlayerId) return;
         const TArray<TSharedPtr<FJsonValue>> *OwnedBag,*OwnedEquipment;
         if(Event==TEXT("inventory") && J->TryGetArrayField(TEXT("items"),OwnedBag) && J->TryGetArrayField(TEXT("equipment"),OwnedEquipment)){
             InventoryOwnership.Reset();
@@ -2835,7 +2898,11 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         {
             BagSlots.Reset();
             for (int32 I = 0; I < List->Num(); ++I)
-                BagSlots.Add((*List)[I]->AsString(), I);
+            {
+                const FString Item = (*List)[I]->AsString();
+                BagSlots.Add(Item, I);
+                WornSlots.Remove(Item);
+            }
         }
         if (J->TryGetArrayField(Event == TEXT("equipment") ? TEXT("slots") : TEXT("equipment"), List))
         {
@@ -2843,7 +2910,9 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             for (auto &E : *List)
             {
                 auto A = E->AsObject();
-                WornSlots.Add(S(A, TEXT("id")), uint32(N(A, TEXT("slot"))));
+                const FString Item = S(A,TEXT("id"));
+                WornSlots.Add(Item, uint32(N(A, TEXT("slot"))));
+                RemoveBagSlot(Item);
             }
         }
         InventoryOwnership.Reset();
@@ -2943,7 +3012,12 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         // Contents/equipment notices own bag ordinals. Bulk completion gives
         // successful and rejected IDs, not insertion slots; don't invent them.
         const int32 Status=int32(N(J,TEXT("status"))), Detail=int32(N(J,TEXT("detail")));
-        if(Status)
+        if(Transmute && (Status==1105 || (Status==0 && Detail==1105)))
+        {
+            const FString Reason=Locale ? AC2ReadUIString(*Locale,0x250004a9,0x3ba435c6) : FString();
+            Mode->Notice=Reason.IsEmpty()?TEXT("Quest items cannot be converted to gold."):Reason;
+        }
+        else if(Status)
             Mode->Notice=FString::Printf(TEXT("Server rejected inventory change (%d)"),Status);
         else if(Detail && Remaining && !Remaining->IsEmpty())
             Mode->Notice=FString::Printf(TEXT("Some items remain in the container (%d)."),Detail);
@@ -2974,8 +3048,10 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             }
             else
             {
+                const int32 Destination = int32(N(J,TEXT("slot"),-1));
+                if (Destination < 0) return;
                 WornSlots.Remove(Id);
-                InsertBagSlot(Id,int32(N(J,TEXT("slot"),-1)));
+                InsertBagSlot(Id,Destination);
             }
             InventoryOwnership.Add(Id);SyncInventoryItems();
             return;
@@ -3159,6 +3235,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if (Event == TEXT("remove") || Event==TEXT("world_leave") || Event==TEXT("contain"))
     {
         if(Event==TEXT("remove"))PendingMissiles.Remove(Id);
+        else if(!Objects.Contains(Id))return; // Physics can precede the owned item's create.
         if (auto E = Objects.Find(Id))
         {
             if(J->HasField(TEXT("instance")) && (*E)->Instance!=int32(N(J,TEXT("instance"))))return;
@@ -3236,6 +3313,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         Obj.Name=StringInfo(Name);
         Obj.CorpseName=uint32(N(Name,TEXT("key")))==0x509a8ff6;
         Obj.Entity = N(J, TEXT("entity"));
+        Obj.Icon = uint32(N(J,TEXT("icon")));
         if (IsPlayer && Obj.Entity)
             if (const auto* Avatar=Mode->CharacterCatalog.Avatars.FindByPredicate([&](const auto& A){return A.Physics==Obj.Entity;}))
                 if (auto* Profile=Mode->Characters.Active()){Profile->Race=Avatar->Race;Profile->Sex=Avatar->Sex;}
@@ -3298,6 +3376,9 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     {
         // A world placement is authoritative even if the bag removal arrives
         // later. Reuse the cached inventory visual and detach held items.
+        // Held objects may receive a transform between EquipItem_Done and
+        // Parent. Their attachment and inventory notices own that transition.
+        if (!IsPlayer && Event==TEXT("position") && WornSlots.Contains(Id)) return;
         if(!IsPlayer && Event==TEXT("position")){Obj.Parent.Reset();Obj.Holding=0;}
         if(!IsPlayer && Obj.Parent.IsEmpty() && InventoryOwnership.Contains(Id))
         {
@@ -3370,6 +3451,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         ApplyVisual(Obj, Vis, IsPlayer);
     else if(!IsPlayer && Pose && (RestoreWorldVisual || !Obj.Actor.IsValid()) && Obj.CachedVisual)
         ApplyVisual(Obj,Obj.CachedVisual,false);
+    if(Event==TEXT("visual") && InventoryOwnership.Contains(Id)) SyncInventoryItems();
     if(Event==TEXT("object") || Event==TEXT("visual"))InvalidateExamination(Id);
     if(Event==TEXT("object"))if(auto Pending=PendingMissiles.Find(Id)){
         auto Launch=Pending->Value;PendingMissiles.Remove(Id);Handle(Launch);
@@ -3545,7 +3627,7 @@ void FAC2Network::Tick(float Delta)
             A->SetActorHiddenInGame(!Visible);
             A->SetActorEnableCollision(Visible && Obj.Solid && !Obj.DoorOpen);
             const bool GroundFollower=Obj.FollowsGround();
-            if(Visible && GroundFollower && Obj.Body.IsValid() && Time>=Obj.NextGroundCheck)
+            if(Visible && GroundFollower && Obj.Body.IsValid() && (Time>=Obj.NextGroundCheck || !Next.Equals(Old,1.)))
             {
                 Obj.NextGroundCheck=Time+.25;
                 double Water=0;
@@ -3563,12 +3645,22 @@ void FAC2Network::Tick(float Delta)
                 };
                 // Prefer the nearby floor before extending above a low roof or
                 // bridge. Only the visual body is adjusted, never network pose.
-                if(!Swimming && (Probe(30,35) || Probe(100,200)))
+                const double ScaleZ=A->GetActorScale3D().Z;
+                bool HasSupport=!Swimming && (Probe(30,35) || Probe(100,200));
+                double Surface=HasSupport ? Floor.ImpactPoint.Z : Next.Z;
+                // A downward trace starting below the room mesh can miss it or
+                // hit the room below. Resolve a buried NPC against its own cell.
+                double RoomFloor;
+                if(Obj.NativeGroundNPC && (Obj.Cell & 0xffff)>=0x100 &&
+                    (!HasSupport || Surface<Next.Z+1) &&
+                    Mode->InteriorFloorAt(Obj.Cell,Next,FMath::Clamp(Obj.BodyHeight*ScaleZ,100.,250.),RoomFloor) &&
+                    RoomFloor>Surface && RoomFloor>Next.Z)
                 {
-                    // Only correct the presentation offset, never the network pose.
-                    const double ScaleZ=A->GetActorScale3D().Z;
-                    Obj.Body->SetRelativeLocation(FVector(0,0,(Floor.ImpactPoint.Z-Next.Z+2)/ScaleZ-Obj.FootZ));
+                    Surface=RoomFloor;
+                    HasSupport=true;
                 }
+                if(HasSupport)
+                    Obj.Body->SetRelativeLocation(FVector(0,0,(Surface-Next.Z+2)/ScaleZ-Obj.FootZ));
             }
             if (Visible && Obj.Model)
             {
@@ -3638,19 +3730,22 @@ void FAC2Network::Tick(float Delta)
         auto& Obj=*Entry.Value;
         if(Obj.Parent.IsEmpty() || !Obj.Actor.IsValid()) continue;
         FTransform Socket; bool Attached=false;
-        bool Handling=Obj.Parent==PlayerId && P && (P->HandlingItem() || P->ReleasedHeldItem(Obj.Holding));
+        const FVector ItemScale=Obj.Scale*Obj.EntityScale;
+        const auto* Item=Mode->CharacterCatalog.Items.Find(Obj.Entity);
+        const TOptional<uint32> Implement=Item ? Item->Implement : TOptional<uint32>();
+        bool Handling=Obj.Parent==PlayerId && P && (P->HandlingItem() || P->ReleasedHeldItem(Obj.Holding,Implement));
         bool DrawStreak=false;
         if(Obj.Parent==PlayerId && P)
         {
-            Attached=P->HoldingTransform(Obj.Holding,Socket);
+            Attached=P->HeldItemTransform(Obj.Holding,ItemScale,Socket);
             DrawStreak=P->HoldingStreakActive(Obj.Holding);
         }
         else if(auto Parent=Objects.Find(Obj.Parent))
-            if((*Parent)->Actor.IsValid() && !(*Parent)->Actor->IsHidden() && (*Parent)->Model && (*Parent)->Model->AnimatedHoldingLocation(Obj.Holding,Socket))
+            if((*Parent)->Actor.IsValid() && !(*Parent)->Actor->IsHidden() && (*Parent)->Model && (*Parent)->Model)
             {
-                Socket=Socket*((*Parent)->Body.IsValid()?(*Parent)->Body->GetComponentTransform():(*Parent)->Actor->GetActorTransform());
-                Attached=true;
-                Handling=(*Parent)->Model->HandlingItem() || (*Parent)->Model->ReleasedHeldItem(Obj.Holding);
+                const auto& ToWorld=(*Parent)->Body.IsValid()?(*Parent)->Body->GetComponentTransform():(*Parent)->Actor->GetActorTransform();
+                Attached=(*Parent)->Model->HeldItemTransform(Obj.Holding,ToWorld,ItemScale,Socket);
+                Handling=(*Parent)->Model->HandlingItem() || (*Parent)->Model->ReleasedHeldItem(Obj.Holding,Implement);
                 DrawStreak=(*Parent)->Model->HoldingStreakActive(Obj.Holding);
             }
         Obj.Actor->SetActorHiddenInGame(!Attached || Handling);
@@ -3658,7 +3753,7 @@ void FAC2Network::Tick(float Delta)
         if(Attached)
         {
             if(Obj.Parent==PlayerId)SmokeHeld=true;
-            Obj.Actor->SetActorTransform(AC2HeldItemTransform(Socket,Obj.Scale*Obj.EntityScale));
+            Obj.Actor->SetActorTransform(Socket);
             if(Obj.Model)Obj.Model->Animate(Time,0);
         }
     }

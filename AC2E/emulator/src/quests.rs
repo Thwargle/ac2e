@@ -61,6 +61,7 @@ pub struct Book {
     potion: u8, // 0 absent, 1 accepted, 2 crafted, 3 rewarded
     journey: u8, // 0 absent, 1 accepted, 2 bound, 3 travelled, 4 rewarded
     pub(crate) quick_exit: u8, // 0 unread, 1 warning read, 2 skull confirmed
+    pub(crate) advance_xp_paid: bool, // Older journals paid the second reward at the shard.
     shelter: u8, // ordered Shelter phases; see shelter::guidance
 }
 

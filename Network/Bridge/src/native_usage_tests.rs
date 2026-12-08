@@ -413,6 +413,12 @@ fn recorded_human_intro_matches_pickup_gift_glyph_and_exit() {
         assert_eq!(q["phase"], expected, "{key}");
         assert_eq!(q["status"], status, "{key}");
     };
+    for (key, credits) in [("scout_skill_credit", 1), ("advance_skill_credit", 2)] {
+        let update = event(key, "skills");
+        assert_eq!(update["credits"], credits);
+        assert_eq!(update["replace"], false);
+        assert_eq!(update["items"], json!([]));
+    }
     let underway = 0x10000000;
     let digger = object("digger", 0x470023b3);
     let scout = object("scout", 0x47002e03);

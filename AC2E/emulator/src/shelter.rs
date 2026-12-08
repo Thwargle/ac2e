@@ -1,6 +1,6 @@
 //! Recovered Shelter tutorial introduction. Text and NPC identities are native;
 //! the three introduction transitions are a reconstructed, versioned server rule.
-//! Later inventory exchanges are atomic s1 journal records. Locations and balance
+//! Later inventory exchanges use atomic, versioned journal records. Locations and balance
 //! are explicit AC2E reconstruction where original server scripts are unavailable.
 use crate::{quests::{Book, Command}, script, world::WorldError};
 
@@ -79,9 +79,11 @@ pub fn quick_exit(book: &Book, progression: &crate::progression::Progression)
     -> std::io::Result<(Book, crate::progression::Progression)> {
     if book.quick_exit < 2 { return Err(std::io::Error::other(QUICK_EXIT_REQUIREMENT)); }
     if book.shelter_phase() == 7 { return Ok((book.clone(), progression.clone())); }
-    let xp = if book.shelter_phase() < 4 { 105 } else { 65 };
+    let xp = if book.shelter_phase() < 4 { 105 } else if book.advance_xp_paid { 0 } else { 65 };
     let next = book.apply(&Command::LeaveThroughQuickExit).map_err(std::io::Error::other)?;
-    let rewarded = progression.apply(&crate::progression::Command::AwardXp(xp)).map_err(std::io::Error::other)?;
+    let rewarded = if xp == 0 { progression.clone() } else {
+        progression.apply(&crate::progression::Command::AwardXp(xp)).map_err(std::io::Error::other)?
+    };
     Ok((next, rewarded))
 }
 
@@ -93,7 +95,9 @@ pub fn shard_exit(book: &Book, progression: &crate::progression::Progression)
         return Err(std::io::Error::other("Speak to the Advance Shelter Scout before using the Menhir Shard."));
     }
     let next = book.apply(&Command::ShelterComplete).map_err(std::io::Error::other)?;
-    let rewarded = progression.apply(&crate::progression::Command::AwardXp(65)).map_err(std::io::Error::other)?;
+    let rewarded = if book.advance_xp_paid { progression.clone() } else {
+        progression.apply(&crate::progression::Command::AwardXp(65)).map_err(std::io::Error::other)?
+    };
     Ok((next, rewarded))
 }
 
@@ -155,7 +159,7 @@ pub fn plan(book:&Book,inventory:&crate::inventory::Inventory,command:Command,fi
     ->std::io::Result<(Vec<crate::inventory::Command>,Vec<crate::progression::Command>,Book)> {
     use crate::inventory::Command as I;
     if !exchange(command) {return Err(std::io::Error::other("Unknown Shelter exchange"));}
-    let next=book.apply(&command).map_err(std::io::Error::other)?;
+    let mut next=book.apply(&command).map_err(std::io::Error::other)?;
     let mut bag=inventory.clone();let mut items=Vec::new();let mut rewards=Vec::new();
     if matches!(command,Command::ShelterTool|Command::ShelterGlyph) {
         let id=owned(&bag,if command==Command::ShelterTool {TOOL}else{GLYPH})
@@ -170,7 +174,13 @@ pub fn plan(book:&Book,inventory:&crate::inventory::Inventory,command:Command,fi
         }
         rewards.push(crate::progression::Command::AwardXp(40));
     }
-    if command==Command::ShelterComplete {rewards.push(crate::progression::Command::AwardXp(65));}
+    // January 22, 2017 capture: total XP rises from 40 to 105 at the Advance Scout.
+    if command == Command::ShelterAdvance {
+        next.advance_xp_paid = true;
+        rewards.push(crate::progression::Command::AwardXp(65));
+    } else if command == Command::ShelterComplete && !book.advance_xp_paid {
+        rewards.push(crate::progression::Command::AwardXp(65));
+    }
     Ok((items,rewards,next))
 }
 pub fn text(table: u32, key: u32) -> Result<Vec<u8>, WorldError> {

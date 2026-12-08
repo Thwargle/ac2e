@@ -71,6 +71,20 @@ def main():
                     listed=until(p,mark,'container_state',lambda e:e['id']==iid(role) and e['open'])
                     item=until(p,mark,'object',lambda e:e.get('container')==iid(role) and e.get('entity')==definition)
                     assert item['id'] in listed['items']
+                    if role == 'sentinel':
+                        mark = len(p.events)
+                        p.send('transmute_loot', id=iid(role))
+                        receipt = until(p, mark, 'inventory_bulk', lambda e:e['id'] == iid(role) and e['owner'] == p.id)
+                        assert receipt['transmute'] and receipt['detail'] == 1105, receipt
+                        assert item['id'] in receipt['remaining'] and item['id'] not in receipt['items'], receipt
+                        assert receipt['status'] == (0 if receipt['items'] else 1105), receipt
+                        assert (receipt['gold'] > 0) == bool(receipt['items']), receipt
+                        # Reopen for the authoritative ordinal after any ordinary loot was sold.
+                        p.send('close_container', id=iid(role))
+                        until(p, mark, 'container_state', lambda e:e['id'] == iid(role) and not e['open'])
+                        mark = use(role)
+                        listed = until(p, mark, 'container_state', lambda e:e['id'] == iid(role) and e['open'])
+                        assert listed['items'] == receipt['remaining'], (listed, receipt)
                     p.send('take_item',id=item['id'],container=iid(role),**{'from':listed['items'].index(item['id'])})
                     owned=until(p,mark,'object',lambda e:e.get('container')==p.id and e.get('entity')==definition)
                     acquired=until(p,mark,'inventory_acquired',lambda e:e['id']==owned['id'] and e['owner']==p.id)
@@ -111,6 +125,7 @@ def main():
                 at('scout')
                 until(p,give('scout',slot+1),'chat',lambda e:'selected backpack slot' in str(e))
                 mark=give('scout',slot);phase(mark,4)
+                until(p,mark,'skills',lambda e:e.get('credits')==1 and not e['replace'] and e['items']==[])
                 handed=until(p,mark,'inventory_acquired',lambda e:e['id']==tool and e['owner']==iid('scout'))
                 assert handed['from']==p.id and handed['status']==0
                 acknowledgement=until(p,mark,'chat',lambda e:e.get('text',{}).get('key')==0x11ded2d4)
@@ -144,7 +159,8 @@ def main():
                 p.send('ready')
                 at('shard');mark=use('shard')
                 until(p,mark,'chat',lambda e:'Advance Shelter Scout' in str(e))
-                at('advance');phase(use('advance'),6)
+                at('advance'); mark=use('advance'); phase(mark,6)
+                until(p,mark,'skills',lambda e:e.get('credits')==2 and not e['replace'] and e['items']==[])
                 at('shard')
                 time.sleep(5)  # The test warps between anchors, skipping the walk across the vault.
                 if area['name'] == 'Human':
@@ -181,6 +197,11 @@ def main():
                 mark=len(p.events);p.send('enter',id=p.id);until(p,mark,'player');p.send('ready');phase(mark,7)
                 restored=until(p,mark,'object',lambda e:e['id']==p.id)
                 assert restored['placement']['cell']==area['overworld']['cell']
+                errors = [e for e in p.events if e['event'] == 'error']
+                assert not errors, (area['name'], errors)
+                credits = [e['credits'] for e in p.events
+                           if e['event'] == 'skills' and not e['replace'] and not e['items']]
+                assert credits == [1, 2], (area['name'], credits)
                 results.append(dict(race=area['name'],complete=True,overworld=f"{area['overworld']['cell']:08x}",relogin=True))
                 p.close()
                 if area['name'] == 'Human':

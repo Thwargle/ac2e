@@ -287,7 +287,7 @@ void SAC2CharacterUI::BuildCredits()
     if (!Images.IsEmpty())
     {
         const int32 Index=int32(Elapsed/6)%Images.Num();
-        if(auto *Texture=Assets->Texture(Images[Index]))
+        if(auto *Texture=Assets->Texture(Images[Index],true))
         {
             FAC2NativeNode N;N.Id=T(TEXT("PictureField"));N.Z=300;
             FIntPoint Origin(Pictures.FindRef(T(*FString::Printf(TEXT("x_%d"),Index%4))),Pictures.FindRef(T(*FString::Printf(TEXT("y_%d"),Index%4))));

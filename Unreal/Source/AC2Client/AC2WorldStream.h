@@ -31,6 +31,7 @@ class FAC2WorldStream
     const FAC2BlockWater* WaterDataAt(const FVector& Position) const;
     bool InteriorAt(const FVector &Position, uint32 &Block) const;
     bool InteriorCellAt(const FVector& Feet,uint32& Cell) const;
+    bool InteriorFloorAt(uint32 Cell, const FVector& Feet, double MaxDistance, double& Height) const;
     void SetDrawRadius(int32 Radius);
     void SetDistantWaterActive(bool Active);
     bool CellPosition(uint32 Id, FVector &Position) const;

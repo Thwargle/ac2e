@@ -63,6 +63,8 @@ class AAC2GameMode : public AGameModeBase
     }
     bool CellVisible(uint32 Cell) const { return Stream && Stream->CellVisible(Cell); }
     uint32 SoundTerrain(const FVector& Position) const {return Stream?Stream->SoundTerrain(Position):0;}
+    bool InteriorFloorAt(uint32 Cell,const FVector& Position,double MaxDistance,double& Height) const
+    {return Stream && Stream->InteriorFloorAt(Cell,Position,MaxDistance,Height);}
     bool WaterAt(const FVector& Position,double& Height) const {return Stream && Stream->WaterAt(Position,Height);}
     bool EnvironmentStats(uint32 Block, FAC2AssetStats& Stats) const { return Stream && Stream->BlockStats(Block,Stats); }
     FAC2PreviewLighting ParticleLightingAt(const FVector& Position) const;

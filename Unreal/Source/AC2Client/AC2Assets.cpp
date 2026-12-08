@@ -15,10 +15,12 @@
 #include "AC2MaterialAlpha.h"
 #include "AC2NativeMaterial.h"
 #include "AC2TextureMips.h"
+#include "AC2TextureDetail.h"
 #include "AC2CellLighting.h"
 #include "AC2Audio.h"
 #include "AC2FXScalar.h"
 #include "AC2AttachmentStreak.h"
+#include "AC2HeldItem.h"
 #include "AC2GameMode.h"
 #include "AC2Scenery.h"
 #include "Async/ParallelFor.h"
@@ -49,6 +51,7 @@ struct FAC2DecodedImage
     uint32 Id = 0, SurfaceId = 0;
     bool HighResolution = false;
     int32 W = 0, H = 0;
+    int32 FirstMip[5]{};
     TArray<FColor> Pixels;
     // RenderTexture::m_SourceLevels, indexed relative to the selected top surface.
     // Where a level is present both masked and ordinary samplers use its original alpha.
@@ -150,6 +153,14 @@ struct FAC2FXNode
     bool Water = false, RemoveRotation = false;
     bool DayTime=true,NightTime=true,PlayerOnly=false;
 };
+// AppearanceInfo::AugmentExistingKeys sets the incoming scalar for each table/key.
+static void ApplyAppearanceKey(FAC2Appearance& Keys, const FAC2AppearanceKey& Incoming)
+{
+    auto* Key = Keys.FindByPredicate([&](const auto& K){ return K.Table == Incoming.Table && K.Key == Incoming.Key; });
+    if (Key) Key->Value = Incoming.Value;
+    else Keys.Add(Incoming);
+}
+
 struct FAC2DecodedPart
 {
     uint32 Setup = 0, Key = 0, Parent = 0, Fields = 0;
@@ -174,6 +185,15 @@ struct FAC2PartAtom
     float Priority = 0;
     FAC2DecodedPart Part;
 };
+// IconLayerDesc::ApplyAdditive lets an appearance change just the tint or just the image.
+static void ApplyIconLayer(TArray<FAC2IconLayer>& Layers, const FAC2IconLayer& Incoming)
+{
+    auto* Existing = Layers.FindByPredicate([&](const auto& Layer){ return Layer.Layer == Incoming.Layer; });
+    if (!Existing) { Layers.Add(Incoming); return; }
+    if (Incoming.Image) Existing->Image = Incoming.Image;
+    if (Incoming.Color) Existing->Color = Incoming.Color;
+}
+
 struct FAC2Atoms
 {
     TArray<FVector2f> Opacities; // priority, authored opacity (including -999)
@@ -351,6 +371,54 @@ struct FAC2AssetLibrary::FImpl
     bool ShowExterior = true;
     bool CellVisible(uint32 Cell) const
     { return ActiveCell == MAX_uint32 || (Cell ? VisibleCells.Contains(Cell) : ShowExterior); }
+    struct FCorner
+    {
+        TSharedPtr<FAC2DecodedImage> Image;
+        float Tile = 10;
+        FLinearColor Tint = FLinearColor::White;
+    };
+    TArray<FCorner> StreamedCorners;
+    UMaterialInterface* TiledGround = nullptr;
+    TArray<FCorner> TerrainCorners(const FAC2LandscapeDefs& Defs, const FAC2LandBlock& Land, const FAC2TerrainMesh& Mesh)
+    {
+        TArray<FCorner> Corners;
+        Corners.SetNum(289);
+        const uint32 BX = Land.Id >> 24, BY = (Land.Id >> 16) & 255;
+        for (int32 X = 0; X < 17; ++X)
+            for (int32 Y = 0; Y < 17; ++Y)
+            {
+                const int32 I = X * 17 + Y;
+                const uint32 Terrain = Land.CellInfo[I] & Defs.TerrainMask;
+                const uint32 *Surface = TerrainSurfaces.Find(Terrain);
+                const auto *Bands = Surfaces.Find(Surface ? *Surface : DefaultSurface);
+                if (!Bands)
+                    continue;
+                const float Pitch = Mesh.Normals[I].X * Mesh.Normals[I].X + Mesh.Normals[I].Y * Mesh.Normals[I].Y;
+                const FAC2DecodedBand *Band = Bands->FindByPredicate(
+                    [&](const FAC2DecodedBand &B) { return B.Min * B.Min <= Pitch && Pitch <= B.Max * B.Max; });
+                if (!Band || Band->Base.IsEmpty())
+                    continue;
+                const float Draw =
+                    float(Random(BX * 16 + X, BY * 16 + Y, 0x003c47f7)) * 2.3283064e-10f * Band->Total;
+                float Sum = 0;
+                const FAC2DecodedWeighted *Choice = &Band->Base.Last();
+                for (const auto &W : Band->Base)
+                {
+                    Sum += W.Weight;
+                    if (Draw <= Sum)
+                    {
+                        Choice = &W;
+                        break;
+                    }
+                }
+                bool Masked = false;
+                FLinearColor Tint = FLinearColor::White;
+                Corners[I].Image = MaterialImage(Choice->Id, Tint, Masked);
+                Corners[I].Tile = FMath::Max(0.1f, Choice->Tile);
+                Corners[I].Tint = Tint * Band->Tint;
+            }
+        return Corners;
+    }
     FAC2DecodedImage TerrainAtlas;
     int32 NextDraw = 0;
     bool Preparing = false, SkyMode = false;
@@ -432,6 +500,8 @@ struct FAC2AssetLibrary::FImpl
         bool Hold=false;
         uint64 Instance=0;
         FAC2HoldLoop Loop;
+        TOptional<float> SpearReleaseTime;
+        bool TumerokMissile=false;
     };
     TArray<FActionTrack> Actions;
     void BlendFromCurrent(float Seconds)
@@ -986,10 +1056,12 @@ struct FAC2AssetLibrary::FImpl
         };
         TMap<FIntPoint, FSurfaceLevel> Levels;
         FIntPoint Largest(0, 0);
+        TArray<FIntPoint> SourceSizes;
         int64 RetainedBytes = 0;
         constexpr int64 ImageBudget = 512LL * 1024 * 1024;
         for (uint32 Surface : SurfacesToTry)
         {
+            auto& SourceSize = SourceSizes.Add_GetRef(FIntPoint::ZeroValue);
             // Compare every valid candidate, including portal fallback if a highres
             // record is missing, corrupt or smaller than the base surface.
             for (int32 Pass = 0; Pass < 2; ++Pass)
@@ -1011,6 +1083,8 @@ struct FAC2AssetLibrary::FImpl
                     continue;
                 }
                 const FIntPoint Size(W, H);
+                if (int64(W) * H > int64(SourceSize.X) * SourceSize.Y)
+                    SourceSize = Size;
                 const bool HighResolution = Pass == 0;
                 const auto* Existing = Levels.Find(Size);
                 if (!Existing || (HighResolution && !Existing->HighResolution))
@@ -1048,6 +1122,24 @@ struct FAC2AssetLibrary::FImpl
                 UseSurface(Next, *Source);
             else
                 Downsample(*Best);
+        }
+        // RenderTexture::DropUnwantedLevels (Legions 0x00586A00) counts
+        // authored entries, including an unavailable highres entry. Generated
+        // tail mips do not add choices to a single-level render texture.
+        for (int32 Detail = 0; Detail <= 4; ++Detail)
+        {
+            const int32 Skip = FMath::Min(FMath::Max(4 - Detail, HasHighRes ? 0 : 1), SourceSizes.Num() - 1);
+            FIntPoint Selected(0, 0);
+            for (int32 I = Skip; I < SourceSizes.Num(); ++I)
+                if (int64(SourceSizes[I].X) * SourceSizes[I].Y > int64(Selected.X) * Selected.Y)
+                    Selected = SourceSizes[I];
+            FIntPoint Size(Best->W, Best->H);
+            while (Selected.X && Size.X >= Selected.X && Size.Y >= Selected.Y && Size != Selected &&
+                   (Size.X > 1 || Size.Y > 1))
+            {
+                Size = FIntPoint(FMath::Max(1, Size.X / 2), FMath::Max(1, Size.Y / 2));
+                ++Best->FirstMip[Detail];
+            }
         }
         if (SkyMode && Id == 0x400003e7)
         {
@@ -1159,10 +1251,10 @@ struct FAC2AssetLibrary::FImpl
             Height = FMath::Max(1, Height / 2);
         }
     }
-    UTexture2D *Texture(FAC2DecodedImage &Image, bool Clamp = false, uint32 AU=0, uint32 AV=0, bool PreserveMask=false)
+    UTexture2D *Texture(FAC2DecodedImage &Image, bool Clamp = false, uint32 AU=0, uint32 AV=0, bool PreserveMask=false, bool InterfaceArt=false)
     {
         if(!AU)AU=Clamp?3:1; if(!AV)AV=Clamp?3:1;
-        const uint32 SamplerKey=(AU&15)|((AV&15)<<4)|(uint32(PreserveMask)<<8);
+        const uint32 SamplerKey=(AU&15)|((AV&15)<<4)|(uint32(PreserveMask)<<8)|(uint32(InterfaceArt)<<9);
         if(auto* Found=Image.Samplers.Find(SamplerKey))return *Found;
         check(IsInGameThread());
         // Weak entries don't keep distant blocks' GPU resources alive.
@@ -1210,6 +1302,8 @@ struct FAC2AssetLibrary::FImpl
             W = FMath::Max(1, W / 2);
             H = FMath::Max(1, H / 2);
         }
+        if (!InterfaceArt)
+            UAC2TextureDetail::Attach(*T, Image.FirstMip);
         T->UpdateResource();
         Objects.Add(T);
         Image.Samplers.Add(SamplerKey,T);
@@ -1993,10 +2087,7 @@ struct FAC2AssetLibrary::FImpl
         for (const auto &A : Chosen->Atoms.Opacities)
             Out.Opacity.Apply(A.X, A.Y, Key.Value);
         for(const auto& Icon:Chosen->Atoms.Icons)
-        {
-            Out.Icons.RemoveAll([&](const auto& Old){return Old.Layer==Icon.Layer;});
-            Out.Icons.Add(Icon);
-        }
+            ApplyIconLayer(Out.Icons, Icon);
         for (const auto &FX : Chosen->Atoms.Effects)
             Out.Effects.Add(FX.Key, FX.Value);
         for (const auto &A : Chosen->Atoms.Materials)
@@ -2238,8 +2329,9 @@ struct FAC2AssetLibrary::FImpl
             if (!Visual(V.Parent, Parent, Depth + 1))
                 return false;
             V.LocalizedSign |= Parent.LocalizedSign;
-            for(const auto& Icon:Parent.Icons)
-                if(!V.Icons.ContainsByPredicate([&](const auto& Child){return Child.Layer==Icon.Layer;}))V.Icons.Add(Icon);
+            auto InheritedIcons = MoveTemp(Parent.Icons);
+            for (const auto& Icon : V.Icons) ApplyIconLayer(InheritedIcons, Icon);
+            V.Icons = MoveTemp(InheritedIcons);
             if(!(Bits&4))V.MotionDesc=Parent.MotionDesc;
             if(!(Bits&8))V.BehaviorTable=Parent.BehaviorTable;
             if (!(Bits & 32))
@@ -2248,8 +2340,9 @@ struct FAC2AssetLibrary::FImpl
                 V.ParticleScale = Parent.ParticleScale;
             if (!V.FX.FXTable)
                 V.FX.FXTable = Parent.FX.FXTable;
-            for (const auto &Key : Parent.FX.Appearance)
-                V.FX.Appearance.Insert(Key, 0);
+            auto GlobalAppearance = MoveTemp(Parent.FX.Appearance);
+            for (const auto& Key : V.FX.Appearance) ApplyAppearanceKey(GlobalAppearance, Key);
+            V.FX.Appearance = MoveTemp(GlobalAppearance);
             for (uint32 Key : Parent.FX.Startup)
             {
                 V.FX.Startup.AddUnique(Key);
@@ -2275,8 +2368,9 @@ struct FAC2AssetLibrary::FImpl
                     Child->Setup = P.Setup;
                 if (!(Child->Fields & 16))
                     Child->AnimMap = P.AnimMap;
-                if (!(Child->Fields & 32))
-                    Child->Appearance = P.Appearance;
+                auto PartAppearance = P.Appearance;
+                for (const auto& Key : Child->Appearance) ApplyAppearanceKey(PartAppearance, Key);
+                Child->Appearance = MoveTemp(PartAppearance);
                 if (!(Child->Fields & 64))
                     Child->FXTable = P.FXTable;
                 if (!(Child->Fields & 128))
@@ -3054,7 +3148,8 @@ struct FAC2AssetLibrary::FImpl
             TArray<uint8> Data;
             if(V.MotionDesc && Read(V.MotionDesc,Data))Movement.Decode(V.MotionDesc,Data);
             if(V.BehaviorTable && Read(V.BehaviorTable,Data))Behaviors.Decode(V.BehaviorTable,Data);
-            V.FX.Appearance.Append(CharacterAppearance);
+            for (const auto& Key : CharacterAppearance)
+                if (!Key.PartGroup) ApplyAppearanceKey(V.FX.Appearance, Key);
             FAC2Atoms Atoms;
             for (const auto &Key : V.FX.Appearance)
                 CollectAtoms(Key, Atoms);
@@ -3066,6 +3161,12 @@ struct FAC2AssetLibrary::FImpl
                 else
                     V.Parts.Add(A.Part);
             }
+            // BuildAtomCollection uses the global appearance followed by the matching part.
+            // Resolve the part after hair and other global mesh-group replacements.
+            for (const auto& Key : CharacterAppearance)
+                if (Key.PartGroup)
+                    if (auto* Part = V.Parts.FindByPredicate([&](const auto& P){ return P.Key == Key.PartGroup; }))
+                        ApplyAppearanceKey(Part->Appearance, Key);
             // FillFXTable supplies overrides; only ApplyStartupFX makes emitters
             // persistent. Spell/hit/death overrides must wait for their trigger.
             auto Startup=[&](const FAC2DecodedPart& Part){
@@ -3181,7 +3282,7 @@ bool FAC2AssetLibrary::ValidateGrassMaterials(int32 &Count)
     }
     return Count > 0;
 }
-bool FAC2AssetLibrary::AnimatedHoldingLocation(uint32 Location, FTransform &Out) const
+bool FAC2AssetLibrary::AnimatedHoldingLocation(uint32 Location, FTransform &Out, FVector* GripOrigin) const
 {
     for(const auto& G:Impl->Animated)
         if(const auto* Socket=G.Setup.Sockets.Find(Location))
@@ -3190,10 +3291,23 @@ bool FAC2AssetLibrary::AnimatedHoldingLocation(uint32 Location, FTransform &Out)
                 // Keep the full part matrix until the socket is in model space.
                 // Decomposing a scaled parent first loses the translation of
                 // rotated attachments on non-uniformly scaled body parts.
-                Out=FTransform(Socket->Frame.ToMatrixWithScale()*G.Bones[Socket->Bone]*G.PartFrame);
+                const FMatrix Bone=G.Bones[Socket->Bone]*G.PartFrame;
+                Out=FTransform(Socket->Frame.ToMatrixWithScale()*Bone);
+                if(GripOrigin){
+                    const uint32 Name=G.Setup.Names[Socket->Bone];
+                    *GripOrigin=(Name==0x81000002 || Name==0x81000003) ? Bone.GetOrigin() : Out.GetLocation();
+                }
                 return true;
             }
     return false;
+}
+bool FAC2AssetLibrary::HeldItemTransform(uint32 Location,const FTransform& BodyToWorld,const FVector& ItemScale,FTransform& Out) const
+{
+    FTransform Socket;
+    FVector GripOrigin;
+    if(!AnimatedHoldingLocation(Location,Socket,&GripOrigin))return false;
+    Out=AC2HeldItemTransform(Socket,GripOrigin,BodyToWorld,ItemScale);
+    return true;
 }
 bool FAC2AssetLibrary::HoldingLocation(uint32 Object, uint32 Location, FTransform &Out)
 {
@@ -3406,6 +3520,8 @@ bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool 
     if(!Key){Element=AC2Motion::Ground;BehaviorMode=AC2Motion::Peace;Key=Impl->Behaviors.Key(Element,BehaviorMode,Behavior);}
     if(!Key)return false;
     float Duration=0;int32 DriverBones=0;
+    TOptional<float> SpearReleaseTime;
+    bool TumerokMissile=false;
     const bool NativeHold=Impl->IsHoldBehavior(Behavior) && Behavior!=AC2Motion::Death;
     FAC2HoldLoop Loop;
     for(auto& G:Impl->Animated)
@@ -3415,6 +3531,11 @@ bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool 
             if(Period>.001f)
             {
                 Duration=Period;DriverBones=G.Setup.Parents.Num();
+                SpearReleaseTime.Reset();
+                if(BehaviorMode==0x41000010)
+                    if(const auto* Clip=Graph->DominantClip(Input); Clip && Clip->MissileReleasePhase)
+                        SpearReleaseTime=Period * *Clip->MissileReleasePhase;
+                TumerokMissile=G.Map==0x0300001c || G.Map==0x03000034;
                 if(NativeHold)Loop=Graph->HoldLoop(Input);
             }}
     if(Duration<=.001f)return false;
@@ -3427,7 +3548,7 @@ bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool 
     // Also unique across model rebuilds (equipment/appearance changes).
     static std::atomic<uint64> NextActionInstance{0};
     uint64 Instance=0;while(!Instance)Instance=NextActionInstance.fetch_add(1,std::memory_order_relaxed)+1;
-    Impl->Actions.Add({Behavior,Key,Layer,BehaviorMode,Element,0,0,Duration,FMath::Clamp(Rate,.05f,10.f),Ramp,Hold||Loop.Active(),Instance,Loop});
+    Impl->Actions.Add({Behavior,Key,Layer,BehaviorMode,Element,0,0,Duration,FMath::Clamp(Rate,.05f,10.f),Ramp,Hold||Loop.Active(),Instance,Loop,SpearReleaseTime,TumerokMissile});
     Impl->Actions.StableSort([&](const auto& A,const auto& B){
         // ComboInfo stores a layer INDEX, not the enum in BehaviorTable::mLayers.
         // AnimCompositor::Animate gives the highest index first claim on each bone.
@@ -3499,24 +3620,15 @@ bool FAC2AssetLibrary::HandlingItem() const
 {
     return BehaviorDuration(AC2Motion::Pickup)>0 || BehaviorDuration(AC2Motion::Putdown)>0;
 }
-bool FAC2AssetLibrary::ReleasedHeldItem(uint32 Holding) const
+bool FAC2AssetLibrary::ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implement) const
 {
     if(Holding!=4)return false;
-    // Legions StoryManager::CreateAndParentMissiles (00502DE0) fades the
-    // equipped thrown weapon while its missile clone is in use; CleanupStory
-    // (00502BA0) restores it. Our network missile is a separate actor. Keep the
-    // held visual until release, then hide it through recovery. Restrict this
-    // bridge to the verified Tumerok clips, not bows sharing holding point 4.
-    for(const auto& Action:Impl->Actions)if(Action.Mode==0x41000010)
-        for(auto& G:Impl->Animated)if(G.Parent<0)if(auto Graph=Impl->Graph(G,Action.Key))
-        {
-            auto Input=G.Motion;Input.Mode=Action.Mode;Input.Element=Action.Element;
-            for(uint32 Clip:Graph->ActiveClips(Input))
-            {
-                const float Release=Clip==0x05000705?.472692996f:Clip==0x05000707?.629001975f:2.f;
-                if(Action.Time/Action.Duration>=Release)return true;
-            }
-        }
+    // The projectile has its own world actor. Hide the held spear from the
+    // native FireMissile hook until this particular action ends or is replaced.
+    for(const auto& Action:Impl->Actions)
+        if(Action.SpearReleaseTime && Action.Time>=*Action.SpearReleaseTime &&
+            (Implement.IsSet() ? (*Implement & 0x8000)!=0 : Action.TumerokMissile))
+            return true;
     return false;
 }
 float FAC2AssetLibrary::LocomotionScale() const
@@ -3531,7 +3643,9 @@ TArray<float> FAC2AssetLibrary::StoryHookDelays(uint32 Behavior) const
     if(A)for(auto& G:Impl->Animated)if(G.Parent<0)if(auto Graph=Impl->Graph(G,A->Key))
     {
         auto Input=G.Motion;Input.Mode=A->Mode;Input.Element=A->Element;
-        auto Times=Graph->StoryTriggers(Input);
+        const auto* Clip=Graph->DominantClip(Input);
+        if(!Clip)continue;
+        auto Times=Clip->StoryTriggers;
         for(float& T:Times)T=FMath::Max(0.f,(T*A->Duration-A->Time)/A->Rate);
         return Times;
     }
@@ -3597,19 +3711,18 @@ bool FAC2AssetLibrary::AttachmentSeamGap(uint32 MeshType, int32& MatchedVertices
     }
     return MatchedVertices>0;
 }
-TArray<FAC2IconLayer> FAC2AssetLibrary::IconLayers(uint32 Id,const FAC2Appearance& Appearance)
+TArray<FAC2IconLayer> FAC2AssetLibrary::IconLayers(uint32 Id,const FAC2Appearance& Appearance,TConstArrayView<FAC2IconLayer> InstanceLayers)
 {
     FAC2DecodedVisual V;
-    if(!Impl->Visual(Id,V))return {};
+    if (Id && !Impl->Visual(Id,V)) V = {};
+    for (const auto& Layer : InstanceLayers) ApplyIconLayer(V.Icons, Layer);
     FAC2Atoms Atoms;
-    for(const auto& Key:V.FX.Appearance)Impl->CollectAtoms(Key,Atoms);
-    for(const auto& Key:Appearance)Impl->CollectAtoms(Key,Atoms);
+    for (const auto& Key : Appearance)
+        if (!Key.PartGroup) ApplyAppearanceKey(V.FX.Appearance, Key);
+    for (const auto& Key : V.FX.Appearance) Impl->CollectAtoms(Key, Atoms);
     for(const auto& Icon:Atoms.Icons)
-    {
-        V.Icons.RemoveAll([&](const auto& Old){return Old.Layer==Icon.Layer;});
-        V.Icons.Add(Icon);
-    }
-    // A null image clears an inherited layer; it is not a missing texture.
+        ApplyIconLayer(V.Icons, Icon);
+    // A tint without a corresponding image contributes no drawable layer.
     V.Icons.RemoveAll([](const auto& Icon){return !Icon.Image;});
     V.Icons.Sort([](const auto& A,const auto& B){return A.Layer<B.Layer;});
     return V.Icons;
@@ -4302,13 +4415,16 @@ int32 FAC2AssetLibrary::EffectParticleCount() const
     for(const auto& E:Impl->VisualEffects)if(E.Model)Count+=E.Model->EffectParticleCount();return Count;
 }
 bool FAC2AssetLibrary::PrepareBlock(const FString &Directory, const FAC2LandscapeDefs &Defs,
-                                    const FAC2LandBlock &Land, const FAC2TerrainMesh &Mesh, FString &Error)
+                                    const FAC2LandBlock &Land, const FAC2TerrainMesh &Mesh, FString &Error, bool TiledTerrain)
 {
     Impl->Preparing = true;
     FAC2DatArchive Cell;
     if (!Cell.Open(FPaths::Combine(Directory, TEXT("cell_1.dat")), 2, Error))
         return false;
-    TerrainMaterial(Defs, Land, Mesh);
+    if (TiledTerrain && Impl->TiledGround)
+        Impl->StreamedCorners = Impl->TerrainCorners(Defs, Land, Mesh);
+    else
+        TerrainMaterial(Defs, Land, Mesh);
     Impl->BlockWater = Impl->WaterSource.At(Defs, Land);
     if (Impl->BlockWater.Present)
     {
@@ -4318,7 +4434,7 @@ bool FAC2AssetLibrary::PrepareBlock(const FString &Directory, const FAC2Landscap
     }
     AddScenery(Cell, Defs, Land, nullptr, nullptr, FVector::ZeroVector);
     if (Impl->CloudShadowTexture) Impl->Image(Impl->CloudShadowTexture);
-    FImpl::BuildMips(Impl->TerrainAtlas);
+    if (Impl->StreamedCorners.IsEmpty()) FImpl::BuildMips(Impl->TerrainAtlas);
     for (auto &Pair : Impl->Images)
         if (Pair.Value)
             FImpl::BuildMips(*Pair.Value);
@@ -4337,6 +4453,83 @@ UMaterialInterface *FAC2AssetLibrary::UploadTerrain()
     // its edges. Keep the clamp sampler on the texture actually bound to the MID.
     return Impl->GroundMaterial(Impl->TerrainAtlas);
 }
+bool FAC2AssetLibrary::UploadTiledTerrain(UProceduralMeshComponent& Terrain, const FAC2TerrainMesh& Mesh)
+{
+    check(IsInGameThread());
+    if (Impl->StreamedCorners.IsEmpty()) return false;
+
+    // Each cell blends at most four surfaces. Cells that use the same palette
+    // can share a draw even when their corners reference it in different orders.
+    TArray<FImpl::FCorner> Sources;
+    TArray<int32> SourceAt;
+    for (const auto& Corner : Impl->StreamedCorners)
+    {
+        int32 Index = Sources.IndexOfByPredicate([&](const auto& S) {
+            return S.Image == Corner.Image && S.Tile == Corner.Tile && S.Tint == Corner.Tint;
+        });
+        if (Index == INDEX_NONE) Index = Sources.Add(Corner);
+        SourceAt.Add(Index);
+    }
+    struct FBatch
+    {
+        TArray<int32> Palette, Indices;
+        TArray<FVector> Vertices, Normals;
+        TArray<FVector2D> CellUV, South, North;
+    };
+    TArray<FBatch> Batches;
+    for (int32 I = 0; I < Mesh.Indices.Num(); I += 6)
+    {
+        const int32 A = Mesh.Indices[I]; // both native diagonals begin at the SW corner
+        const int32 Corners[] = {A, A+17, A+1, A+18};
+        TArray<int32,TInlineAllocator<4>> Needed;
+        for (int32 Corner : Corners) Needed.AddUnique(SourceAt[Corner]);
+        FBatch* Batch = Batches.FindByPredicate([&](const FBatch& B) {
+            int32 Count = B.Palette.Num();
+            for (int32 ID : Needed) if (!B.Palette.Contains(ID)) ++Count;
+            return Count <= 4;
+        });
+        if (!Batch) Batch = &Batches.AddDefaulted_GetRef();
+        int32 Slots[4];
+        for (int32 J=0; J<4; ++J) Slots[J] = Batch->Palette.AddUnique(SourceAt[Corners[J]]);
+        const int32 Start = Batch->Vertices.Num();
+        for (int32 J=0; J<4; ++J)
+        {
+            Batch->Vertices.Add(Mesh.Vertices[Corners[J]]);
+            Batch->Normals.Add(Mesh.Normals[Corners[J]]);
+            Batch->CellUV.Add(FVector2D(J & 1, J >> 1));
+            Batch->South.Add(FVector2D(Slots[0], Slots[1]));
+            Batch->North.Add(FVector2D(Slots[2], Slots[3]));
+        }
+        for (int32 J=0; J<6; ++J)
+        {
+            const int32 Offset = Mesh.Indices[I+J] - A;
+            Batch->Indices.Add(Start + Offset/17 + (Offset%17)*2);
+        }
+    }
+    int32 Section = 1;
+    for (const auto& Batch : Batches)
+    {
+        auto* Material = UMaterialInstanceDynamic::Create(Impl->TiledGround, GetTransientPackage());
+        Impl->Objects.Add(Material);
+        for (int32 Slot=0; Slot<Batch.Palette.Num(); ++Slot)
+        {
+            const auto& S = Sources[Batch.Palette[Slot]];
+            FLinearColor Params = S.Image ? S.Tint : FLinearColor(.3f,.3f,.3f);
+            Params.A = 1.f/S.Tile;
+            Material->SetVectorParameterValue(*FString::Printf(TEXT("AC2GroundParams%d"),Slot), Params);
+            if (S.Image)
+                Material->SetTextureParameterValue(*FString::Printf(TEXT("AC2GroundLayer%d"),Slot), Impl->Texture(*S.Image));
+        }
+        Impl->ConfigureTerrainCloud(Material);
+        Terrain.CreateMeshSection(Section,Batch.Vertices,Batch.Indices,Batch.Normals,Batch.CellUV,
+                                  Batch.South,Batch.North,{}, {},{},false);
+        Terrain.SetMaterial(Section++, Material);
+        RegisterAC2WorldMaterial(Material,&Terrain,false);
+    }
+    Impl->Stats.TerrainMaterials += Batches.Num();
+    return true;
+}
+
 bool FAC2AssetLibrary::UploadScenery(AActor *Owner, USceneComponent *Root, int32 MeshBudget)
 {
     if(!Impl->RoomLightsUploaded) {
@@ -4424,6 +4617,7 @@ void FAC2AssetLibrary::ReleaseCPUData()
     Impl->Visuals.Empty();
     Impl->Images.Empty();
     Impl->Materials.Empty();
+    Impl->StreamedCorners.Empty();
     Impl->TerrainAtlas.Pixels.Empty();
     Impl->TerrainAtlas.Mips.Empty();
     Impl->Scenery.Reset();
@@ -4563,10 +4757,10 @@ UMaterialInterface *FAC2AssetLibrary::ParticleMaterial(uint32 Id)
     Impl->TrackMaterial(Id, M);
     return M;
 }
-UTexture2D *FAC2AssetLibrary::Texture(uint32 Id)
+UTexture2D *FAC2AssetLibrary::Texture(uint32 Id, bool InterfaceArt)
 {
     auto I = Impl->Image(Id);
-    return I ? Impl->Texture(*I) : nullptr;
+    return I ? Impl->Texture(*I,false,0,0,false,InterfaceArt) : nullptr;
 }
 FAC2BlockWater FAC2AssetLibrary::Water() const
 {
@@ -4587,6 +4781,28 @@ bool FAC2AssetLibrary::InteriorPositions(uint32 Id, TArray<FVector> &P) const
     P = *V;
     return !P.IsEmpty();
 }
+static bool NearestRoomFloor(const TArray<FVector>& Triangles, const FVector& P, double& Best, double& Height)
+{
+    bool Found=false;
+    for(int32 I=0;I+2<Triangles.Num();I+=3)
+    {
+        const FVector A=Triangles[I],B=Triangles[I+1],C=Triangles[I+2];
+        const double Den=(B.Y-C.Y)*(A.X-C.X)+(C.X-B.X)*(A.Y-C.Y);
+        if(FMath::Abs(Den)<.01)continue;
+        const double U=((B.Y-C.Y)*(P.X-C.X)+(C.X-B.X)*(P.Y-C.Y))/Den;
+        const double V=((C.Y-A.Y)*(P.X-C.X)+(A.X-C.X)*(P.Y-C.Y))/Den;
+        if(U<-.001||V<-.001||U+V>1.001)continue;
+        const double Z=U*A.Z+V*B.Z+(1-U-V)*C.Z;
+        const double Distance=FMath::Abs(P.Z-Z);
+        if(Distance<Best){Best=Distance;Height=Z;Found=true;}
+    }
+    return Found;
+}
+bool FAC2AssetLibrary::InteriorFloorAt(uint32 Cell, const FVector& Feet, double MaxDistance, double& Height) const
+{
+    const auto* Triangles=Impl->InteriorFloorTriangles.Find(Cell);
+    return Triangles && NearestRoomFloor(*Triangles,Feet,MaxDistance,Height);
+}
 bool FAC2AssetLibrary::InteriorCellAt(const FVector& P,uint32& Cell) const
 {
     double Best=180;
@@ -4600,17 +4816,11 @@ bool FAC2AssetLibrary::InteriorCellAt(const FVector& P,uint32& Cell) const
         // Retain the narrow phase's barycentric edge tolerance even in large
         // rooms. Missing broad-phase data must fall back to the exact query.
         if(Bounds && !Bounds->ExpandBy(FVector(10,10,180)+Bounds->GetSize()*.002).IsInsideOrOn(P))continue;
-        if (Impl->CellVisible(Entry.Key))
-        for(int32 I=0;I+2<Entry.Value.Num();I+=3)
+        double Height;
+        if (Impl->CellVisible(Entry.Key) && NearestRoomFloor(Entry.Value,P,Best,Height))
         {
-            const FVector A=Entry.Value[I],B=Entry.Value[I+1],C=Entry.Value[I+2];
-            const double Den=(B.Y-C.Y)*(A.X-C.X)+(C.X-B.X)*(A.Y-C.Y);
-            if(FMath::Abs(Den)<.01)continue;
-            const double U=((B.Y-C.Y)*(P.X-C.X)+(C.X-B.X)*(P.Y-C.Y))/Den;
-            const double V=((C.Y-A.Y)*(P.X-C.X)+(A.X-C.X)*(P.Y-C.Y))/Den;
-            if(U<-.001||V<-.001||U+V>1.001)continue;
-            const double Distance=FMath::Abs(P.Z-(U*A.Z+V*B.Z+(1-U-V)*C.Z));
-            if(Distance<Best){Best=Distance;Cell=Entry.Key;Found=true;}
+            Cell=Entry.Key;
+            Found=true;
         }
     }
     return Found;
@@ -4658,6 +4868,8 @@ bool FAC2AssetLibrary::Open(const FString &Directory, FString &Error)
     Impl->DamageDecals.Reset();
     FString OptionalError;
     Impl->HasHighRes = Impl->HighRes.Open(FPaths::Combine(Directory, TEXT("highres.dat")), 1, OptionalError);
+    Impl->TiledGround = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/AC2/Materials/M_AC2TerrainTiled.M_AC2TerrainTiled"));
+    if (Impl->TiledGround) Impl->Objects.Add(Impl->TiledGround);
     Impl->TextureNamespace = Impl->Directory;
     Impl->Stats.HighResAvailable = Impl->HasHighRes;
     if (!Impl->HasHighRes)
@@ -4687,48 +4899,8 @@ TArray<FColor> FAC2AssetLibrary::TerrainPixels(const FAC2LandscapeDefs &Defs, co
     const FAC2TerrainMesh &Mesh, int32 Resolution)
 {
     check(Resolution > 0 && Resolution <= 2048);
-    struct FCorner
-    {
-        TSharedPtr<FAC2DecodedImage> Image;
-        float Tile = 10;
-        FLinearColor Tint = FLinearColor::White;
-    };
-    TArray<FCorner> Corners;
-    Corners.SetNum(289);
+    const auto Corners = Impl->TerrainCorners(Defs, Land, Mesh);
     const uint32 BX = Land.Id >> 24, BY = (Land.Id >> 16) & 255;
-    for (int32 X = 0; X < 17; ++X)
-        for (int32 Y = 0; Y < 17; ++Y)
-        {
-            const int32 I = X * 17 + Y;
-            const uint32 Terrain = Land.CellInfo[I] & Defs.TerrainMask;
-            const uint32 *Surface = Impl->TerrainSurfaces.Find(Terrain);
-            const auto *Bands = Impl->Surfaces.Find(Surface ? *Surface : Impl->DefaultSurface);
-            if (!Bands)
-                continue;
-            const float Pitch = Mesh.Normals[I].X * Mesh.Normals[I].X + Mesh.Normals[I].Y * Mesh.Normals[I].Y;
-            const FAC2DecodedBand *Band = Bands->FindByPredicate(
-                [&](const FAC2DecodedBand &B) { return B.Min * B.Min <= Pitch && Pitch <= B.Max * B.Max; });
-            if (!Band || Band->Base.IsEmpty())
-                continue;
-            const float Draw =
-                float(Random(BX * 16 + X, BY * 16 + Y, 0x003c47f7)) * 2.3283064e-10f * Band->Total;
-            float Sum = 0;
-            const FAC2DecodedWeighted *Choice = &Band->Base.Last();
-            for (const auto &W : Band->Base)
-            {
-                Sum += W.Weight;
-                if (Draw <= Sum)
-                {
-                    Choice = &W;
-                    break;
-                }
-            }
-            bool Masked = false;
-            FLinearColor Tint = FLinearColor::White;
-            Corners[I].Image = Impl->MaterialImage(Choice->Id, Tint, Masked);
-            Corners[I].Tile = FMath::Max(0.1f, Choice->Tile);
-            Corners[I].Tint = Tint * Band->Tint;
-        }
     TArray<FColor> Pixels;
     Pixels.SetNumUninitialized(Resolution * Resolution);
     ParallelFor(
@@ -4762,6 +4934,7 @@ UMaterialInterface *FAC2AssetLibrary::TerrainMaterial(const FAC2LandscapeDefs &D
 {
     FAC2DecodedImage Atlas;
     Atlas.W = Atlas.H = 2048;
+    for (int32 Detail = 0; Detail <= 4; ++Detail) Atlas.FirstMip[Detail] = 4 - Detail;
     Atlas.Pixels = TerrainPixels(Defs, Land, Mesh, Atlas.W);
     if (Impl->Preparing)
     {

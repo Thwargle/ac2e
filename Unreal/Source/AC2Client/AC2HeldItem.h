@@ -1,9 +1,12 @@
 #pragma once
 #include "CoreMinimal.h"
 
-// Legions CPhysicsObj::UpdateChild (004D83D0): parent scale moves the
-// holding point, but the child keeps its own scale. Height/build must not
-// stretch a javelin or drum after placing it at the animated socket.
-inline FTransform AC2HeldItemTransform(const FTransform &WorldSocket, const FVector &ItemScale) {
-  return FTransform(WorldSocket.GetRotation(), WorldSocket.GetLocation(), ItemScale);
+// Scale the animated hand with the avatar. The distance between the weapon's
+// model origin and the point on its shaft held by that hand scales with the item.
+inline FTransform AC2HeldItemTransform(const FTransform& Socket,const FVector& GripOrigin,
+    const FTransform& BodyToWorld,const FVector& ItemScale) {
+    const FQuat Rotation=BodyToWorld.GetRotation()*Socket.GetRotation();
+    const FVector GripInItem=Socket.InverseTransformPosition(GripOrigin);
+    const FVector WorldOrigin=BodyToWorld.TransformPosition(GripOrigin)-Rotation.RotateVector(GripInItem*ItemScale);
+    return FTransform(Rotation,WorldOrigin,ItemScale);
 }

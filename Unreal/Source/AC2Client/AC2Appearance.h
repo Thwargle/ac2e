@@ -6,6 +6,7 @@ struct FAC2AppearanceKey
 {
     uint32 Table = 0, Key = 0;
     float Value = 0;
+    uint32 PartGroup = 0; // Zero denotes a global key. Server overrides can name an individual group.
 };
 using FAC2Appearance = TArray<FAC2AppearanceKey>;
 

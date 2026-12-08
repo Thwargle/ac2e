@@ -108,10 +108,10 @@ FString FAC2NativeUI::Localized(const TCHAR* Key,const TMap<uint32,FString>& Arg
     if(!Arguments.IsEmpty())return AC2FormatUIString(Local,0x25000012,T(Key),Arguments);
     return Localized(T(Key));
 }
-FString FAC2NativeUI::Localized(uint32 Key)
+FString FAC2NativeUI::Localized(uint32 Key, uint32 Table)
 {
-    const uint64 CacheKey=(uint64(0x25000012)<<32)|Key;
-    if(!Strings.Contains(CacheKey))Strings.Add(CacheKey,AC2ReadUIString(Local,0x25000012,Key));
+    const uint64 CacheKey=(uint64(Table)<<32)|Key;
+    if(!Strings.Contains(CacheKey))Strings.Add(CacheKey,AC2ReadUIString(Local,Table,Key));
     return Strings[CacheKey];
 }
 const TCHAR* FAC2NativeUI::PanelRoot(const TCHAR* Field) const
@@ -614,7 +614,7 @@ void FAC2NativeUI::LoadImage(uint32 Id, FAC2AssetLibrary &Assets)
     if (!Id || AttemptedImages.Contains(Id))
         return;
     AttemptedImages.Add(Id);
-    if (auto *Texture = Assets.Texture(Id))
+    if (auto *Texture = Assets.Texture(Id,true))
     {
         FSlateBrush B;
         B.SetResourceObject(Texture);

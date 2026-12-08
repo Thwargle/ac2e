@@ -380,7 +380,8 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
     }
     if(FParse::Param(FCommandLine::Get(),TEXT("AC2WaterDistanceSmoke")))
     {
-        const bool ReportedBank=InitialBlock==0x8fbc || InitialBlock==0x8fbb;
+        const bool ShelterExitBank=InitialBlock==0x8eb7;
+        const bool ReportedBank=ShelterExitBank || InitialBlock==0x8fbc || InitialBlock==0x8fbb;
         const uint32 NextBlock=ReportedBank?InitialBlock-0x100:0x85b0;
         const uint32 ExpectedCenter=SmokeStage>=6?NextBlock:InitialBlock;
         if(!Far || Far->Center()!=ExpectedCenter)return;
@@ -412,7 +413,8 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
         {UE_LOG(LogTemp,Error,TEXT("AC2 water: DAT ripple animation did not advance at stage %d"),SmokeStage);Finish(false);return;}
         Sky->TimeScale=0;
         // Reported coastline: 38.1N, 3.7E. Look over the near/far terrain boundary.
-        const FVector Shore=InitialBlock==0x8fbb?FVector(2298220,3004750,0):ReportedBank?FVector(2299950,3012590,0):AC2::BlockOrigin(0x84b0)+FVector(3480,1240,0);
+        // 44.3N, 11.6E at the pond outside the Tumerok shelter.
+        const FVector Shore=ShelterExitBank?FVector(2276640,2943720,0):InitialBlock==0x8fbb?FVector(2298220,3004750,0):ReportedBank?FVector(2299950,3012590,0):AC2::BlockOrigin(0x84b0)+FVector(3480,1240,0);
         FVector Direction(60000,-10000,7100);
         if(ReportedBank){
             // Find the water beside the reported tree, rather than aiming into
@@ -426,11 +428,11 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
                     if(Distance<Best){Best=Distance;Direction=FVector(X*2000,Y*2000,Surface);}
                 }
             }
-            if(Best==DBL_MAX){Finish(false);return;}
+            if(Best==DBL_MAX){UE_LOG(LogTemp,Error,TEXT("No submerged ground near the shoreline camera in %04X"),InitialBlock);Finish(false);return;}
         }
         double Ground=0;
         if(!Stream->GroundAt(Shore+FVector(0,0,1000000),Ground)){Finish(false);return;}
-        const FVector Eye=ReportedBank?Shore+FVector(Direction.X,Direction.Y,0).GetSafeNormal()*500+FVector(0,0,InitialBlock==0x8fbb?7380:8100):Shore+FVector(0,0,Ground+500);
+        const FVector Eye=ShelterExitBank?Shore+FVector(0,0,Ground+220):ReportedBank?Shore+FVector(Direction.X,Direction.Y,0).GetSafeNormal()*500+FVector(0,0,InitialBlock==0x8fbb?7380:8100):Shore+FVector(0,0,Ground+500);
         FString Label=TEXT("water-distance");
         FParse::Value(FCommandLine::Get(),TEXT("AC2WaterCapture="),Label);
         switch(SmokeStage)

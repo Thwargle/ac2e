@@ -22,7 +22,7 @@ class AAC2Explorer : public ACharacter
     bool ApplyAvatar(uint32 Physics, float Height, float Build, const FAC2Appearance &Appearance = {});
     bool PlayBehavior(uint32 Behavior,uint32 Mode=0,float Rate=1,bool Hold=false);
     bool HandlingItem() const {return Model && Model->HandlingItem();}
-    bool ReleasedHeldItem(uint32 Holding) const {return Model && Model->ReleasedHeldItem(Holding);}
+    bool ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implement = {}) const {return Model && Model->ReleasedHeldItem(Holding,Implement);}
     bool HoldingStreakActive(uint32 Holding) const {return Model && Model->HoldingStreakActive(Holding);}
     bool PlayEffect(uint32 Effect,float Strength=1,USceneComponent* Target=nullptr) {return Model && Model->PlayEffect(Effect,Strength,Target);}
     bool PlayEffectScript(uint32 Script) {return Model && Model->PlayEffectScript(Script);}
@@ -52,6 +52,8 @@ class AAC2Explorer : public ACharacter
     bool AuditAttachments(FString& Error) const { return Model && Model->AuditAttachments(Error); }
     bool HoldingTransform(uint32 Location,FTransform& Out) const
     { if(!Model || !Model->AnimatedHoldingLocation(Location,Out)) return false; Out=Out*Body->GetComponentTransform();return true; }
+    bool HeldItemTransform(uint32 Location,const FVector& ItemScale,FTransform& Out) const
+    { return Model && Model->HeldItemTransform(Location,Body->GetComponentTransform(),ItemScale,Out); }
     void ToggleView();
     void ZoomCamera(float Delta);
     void SetCameraDistance(float Distance);

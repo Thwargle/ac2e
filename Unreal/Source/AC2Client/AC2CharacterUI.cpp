@@ -89,7 +89,7 @@ const FSlateBrush *SAC2CharacterUI::Art(uint32 Id)
     if (auto *B = Brushes.Find(Id))
         return B->Get();
     if (Assets)
-        if (auto *Texture = Assets->Texture(Id))
+        if (auto *Texture = Assets->Texture(Id,true))
         {
             auto Brush = MakeShared<FSlateBrush>();
             Brush->SetResourceObject(Texture);
@@ -228,6 +228,7 @@ void SAC2CharacterUI::Close()
     {
         PC->ResetIgnoreMoveInput();
         PC->RestoreCursor();
+        FSlateApplication::Get().SetAllUserFocusToGameViewport();
     }
 }
 void SAC2CharacterUI::Tick(const FGeometry& Geometry, double CurrentTime, float Delta)

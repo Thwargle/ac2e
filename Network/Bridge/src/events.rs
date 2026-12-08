@@ -39,17 +39,20 @@ pub(crate) fn string(s: &StringInfo) -> Value {
     json!({"literal":s.literal,"table":s.table_id,"key":s.string_id,"variables":variables})
 }
 fn visual(v: &VisualDesc) -> Value {
-    let aspects: Vec<Value> = v.global_mods.iter()
-        .chain(v.part_groups.iter().map(|(_, g)|g))
-        .flat_map(|g| {
-            g.appearance.iter().flat_map(|(table, values)| {
-                values
-                    .iter()
-                    .map(move |(key, value)| json!({"table":table,"key":key,"value":value}))
-            })
-        })
-        .collect();
-    json!({"did":v.parent.or(v.did).unwrap_or(0),"scale":v.scale.unwrap_or([1.;3]),"aspects":aspects})
+    let aspects_of = |group: &PartGroupDesc| -> Vec<Value> {
+        group.appearance.iter().flat_map(|(table, values)| values.iter().map(move |(key,value)|
+            json!({"table":table,"key":key,"value":value}))).collect()
+    };
+    let icon_aspects: Vec<_> = v.global_mods.iter().flat_map(&aspects_of).collect();
+    let mut aspects = icon_aspects.clone();
+    for (group_id, group) in &v.part_groups {
+        for mut aspect in aspects_of(group) {
+            aspect["part_group"] = json!(group_id);
+            aspects.push(aspect);
+        }
+    }
+    let icons: Vec<_> = v.icon.iter().map(|i| json!({"layer":i.layer,"image":i.image,"color":i.color})).collect();
+    json!({"did":v.parent.or(v.did).unwrap_or(0),"scale":v.scale.unwrap_or([1.;3]),"aspects":aspects,"icon_aspects":icon_aspects,"icons":icons})
 }
 fn character(c: &CharacterIdentity) -> Value {
     json!({"id":c.id.to_string(),"name":c.name,"disabled":c.seconds_greyed_out!=0,"visual":visual(&c.visual)})
@@ -62,6 +65,7 @@ fn usage_error(code: u32, item: u64, target: u64) -> Value {
     let text = match code {
         54|91 => Some((0xca37af06, "Item use interrupted.")),
         57 => Some((0xc88e374b, "You fail to move to the item.")),
+        10049 => Some((0x9c6d3351, "Only a Hero of Dereth can use that item.")),
         _ => None,
     };
     if let Some((key, fallback))=text {
@@ -307,6 +311,25 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     _ => json!({"event":"error","message":"Invalid regional conflict status"}),
                 }];
             }
+            if function == 0x82050013 {
+                // WM_Communication -> gmCEntity::3 -> CCommunicationSystem::3 on both DATs.
+                if let Ok(values) = unpack_values(&arguments) {
+                    if let [body, name, PackValue::LongInt(speaker)] = values.as_slice() {
+                        if let (Some(NativeObject::StringInfo(body)), Some(NativeObject::StringInfo(name))) =
+                            (body.as_native(), name.as_native())
+                        {
+                            let line = StringInfo {
+                                table_id: 0x25000002, string_id: 0x9222ab42, variables: vec![
+                                    (0x9d066c50, StringVariable::Nested(Box::new(name.clone()))),
+                                    (0x2b367d48, StringVariable::Nested(Box::new(body.clone()))),
+                                ], ..Default::default()
+                            };
+                            return vec![json!({"event":"chat","kind":0x40,"speaker_id":speaker.to_string(),"text":string(&line)})];
+                        }
+                    }
+                }
+                return vec![json!({"event":"error","message":"Invalid native emote text."})];
+            }
             if let Some(event)=crate::status_effects::update(function,&arguments) {return vec![event];}
             if let Some(event)=crate::shop::decode(function,&arguments) {return vec![event];}
             if let Some(event)=crate::journal::decode(function,&arguments) {return vec![event];}
@@ -394,7 +417,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                 if let Ok(values) = decoded {
                     if values.len() == 14 {
                         let bag = ContainerContents::from_values(&values[9..12]);
-                        let equipment = Equipment::from_values(&values[6..9]);
+                        let equipment = Equipment::from_values(&values[6..9]).and_then(|e| e.locations());
                         if bag.is_err() || equipment.is_err() {
                             return vec![json!({"event":"error","message":"Cannot decode authoritative inventory slots"})];
                         }
@@ -404,7 +427,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                                 _ => 0,
                             };
                             let mut events=vec![
-                                json!({"event":"inventory","items":bag.items.iter().map(u64::to_string).collect::<Vec<_>>(),"equipment":equipment.locations().unwrap_or_default().iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>(),"gold":gold}),
+                                json!({"event":"inventory","items":bag.items.iter().map(u64::to_string).collect::<Vec<_>>(),"equipment":equipment.iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>(),"gold":gold}),
                             ];
                             // CPlayer::65 passes the last two LOAD arguments to the
                             // conflict handler as the region and server override.
@@ -448,7 +471,11 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     json!({"event":"bag","id":object.map(|o|o.id.to_string()),"items":c.items.iter().map(u64::to_string).collect::<Vec<_>>()})
                 }
                 Some(Ok(ScriptMessage::Equipment(e))) => {
-                    json!({"event":"equipment","slots":e.locations().unwrap_or_default().iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>()})
+                    match e.locations() {
+                        Ok(locations) => json!({"event":"equipment","id":object.map(|o|o.id.to_string()),
+                            "slots":locations.iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>()}),
+                        Err(_) => json!({"event":"error","message":"Cannot decode equipment locations"}),
+                    }
                 }
                 Some(Ok(ScriptMessage::MoveItemDone(_))) => unreachable!("MoveItemDone handled above"),
                 Some(Ok(ScriptMessage::ReorganizeContentsDone(d))) => {
@@ -465,6 +492,9 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     let actual = d.to_reference().entries.first().and_then(|e|match e {
                         PackedEntry::Heap {object,..} => object.slots.get(15).copied(), _ => None,
                     }).unwrap_or(d.location());
+                    if !actual.is_power_of_two() {
+                        return vec![json!({"event":"error","message":"Invalid equipped location in server reply"})];
+                    }
                     json!({"event":"inventory_result","status":0,"id":d.item().to_string(),"equipped":actual})
                 }
                 Some(Ok(ScriptMessage::UnequipItemDone(d))) => {
@@ -570,6 +600,21 @@ mod tests {
         assert_eq!(event(0x8212001f, PackValue::LongFloat(0.0))[0]["event"], "error");
     }
     #[test]
+    fn native_visual_keeps_instance_icons_and_global_icon_modifiers() {
+        let mut v=VisualDesc::default();
+        let group=|key| PartGroupDesc { appearance:vec![(7,vec![(key,1.0)])], ..Default::default() };
+        v.global_mods=Some(group(10));
+        v.part_groups.push((4,group(20)));
+        v.icon.push(IconLayer{layer:2000,image:0,color:0xff927153});
+        let j=visual(&v);
+        assert_eq!(j["icons"][0],json!({"layer":2000,"image":0,"color":0xff927153u32}));
+        assert_eq!(j["icon_aspects"].as_array().unwrap().len(),1);
+        assert_eq!(j["icon_aspects"][0]["key"],10);
+        assert_eq!(j["aspects"].as_array().unwrap().len(),2);
+        assert!(j["aspects"][0].get("part_group").is_none());
+        assert_eq!(j["aspects"][1]["part_group"],4);
+    }
+    #[test]
     fn native_equipment_completion_is_not_a_slot_number_error() {
         use super::*;
         let mut d=InvEquipDesc::equip(42,1,64,1,3);
@@ -650,7 +695,7 @@ mod tests {
 
     #[test]
     fn interrupted_use_preserves_native_error_and_localization_for_both_replies() {
-        for error in [54,91,57,17] {
+        for error in [54,91,57,10049,17] {
             let mut desc=UsageDesc::new(1,2,3);desc.error=error;
             for message in [ScriptMessage::UsageDone(desc),ScriptMessage::UsageError{error,target:3,item:2}] {
                 let out=convert(ServerEvent::Interp{function:message.function(),arguments:pack_values(&message.arguments()),object:None});
@@ -658,6 +703,11 @@ mod tests {
                 assert_eq!(out[0]["item"],"2");assert_eq!(out[0]["target"],"3");
                 if error==17 {assert!(out[0].get("text").is_none());}
                 else if error==57 {assert_eq!(out[0]["text"]["key"],0xc88e374bu32);}
+                else if error==10049 {
+                    assert_eq!(out[0]["text"]["table"],0x25000014u32);
+                    assert_eq!(out[0]["text"]["key"],0x9c6d3351u32);
+                    assert_eq!(out[0]["message"],"Only a Hero of Dereth can use that item.");
+                }
                 else {
                     assert_eq!(out[0]["text"]["table"],0x25000014u32);
                     assert_eq!(out[0]["text"]["key"],0xca37af06u32);

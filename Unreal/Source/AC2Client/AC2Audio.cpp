@@ -17,6 +17,11 @@ namespace { TMap<TWeakObjectPtr<UWorld>,FAC2Audio*> Players; }
 struct FAC2Audio::FImpl
 {
     FAC2AudioProcess Mixer;
+    TUniquePtr<FAC2AudioProcess> StoryMixer;
+    FString Directory, Bank;
+    float ChannelVolumes[4] = {1, 1, 1, 1};
+    double StoryStartedAt = 0, WorldPausedSeconds = 0;
+    void Render(FAC2AudioProcess& ActiveMixer);
     TWeakObjectPtr<UWorld> World;
     TMap<uint64,TWeakObjectPtr<USceneComponent>> Emitters;
     struct FScenery { FAC2ScenerySound Source; uint32 Context=0; };
@@ -43,6 +48,8 @@ bool FAC2Audio::Open(UWorld* World,const FString& Directory)
     if(GM.IsEmpty())GM=FPlatformMisc::GetEnvironmentVariable(TEXT("SystemRoot"))/TEXT("System32/drivers/gm.dls");
 #endif
     if(!Impl->Mixer.Open(Directory, GM)){UE_LOG(LogTemp,Warning,TEXT("AC2 audio player could not start or read the DATs"));return false;}
+    Impl->Directory = Directory;
+    Impl->Bank = GM;
     Impl->Output.Reset(NewObject<USoundWaveProcedural>());
     Impl->Output->SetSampleRate(44100);Impl->Output->NumChannels=2;
     Impl->Output->Duration=INDEFINITELY_LOOPING_DURATION;
@@ -64,7 +71,7 @@ bool FAC2Audio::Open(UWorld* World,const FString& Directory)
 }
 uint32 FAC2Audio::Play(uint32 Sound,USceneComponent* Emitter,float Volume,uint32 Channel)
 {
-    if(!Impl->Mixer.Ready() || (Sound>>24!=0x2a && Sound>>24!=0x2c))return 0;
+    if(Impl->StoryMixer || !Impl->Mixer.Ready() || (Sound>>24!=0x2a && Sound>>24!=0x2c))return 0;
     uint64 Id=0;
     if(Emitter){Id=Emitter->GetUniqueID();Impl->Emitters.Add(Id,Emitter);}
     const uint32 Context=Impl->Mixer.Play(Sound,Id,Volume,Channel);
@@ -76,15 +83,72 @@ bool FAC2Audio::Finished(uint32 Context) const {return !Impl->Mixer.Ready() || I
 void FAC2Audio::Music(uint32 Sound)
 {
     if(Sound==MusicId)return;
-    Stop(Impl->MusicContext,2);MusicId=Sound;Impl->MusicContext=Sound?Play(Sound):0;
+    Stop(Impl->MusicContext,2);
+    MusicId = Sound;
+    Impl->MusicContext = Sound ? PlayWorldLoop(Sound) : 0;
 }
-void FAC2Audio::SetVolume(uint32 Channel,float Volume){if(Impl->Mixer.Ready())Impl->Mixer.Volume(Channel,Volume);}
+uint32 FAC2Audio::PlayWorldLoop(uint32 Sound)
+{
+    // A portal or a regional track can start and stop while a story owns output.
+    // Keep its handle on the paused mixer so only loops still active can resume.
+    if (!Impl->StoryMixer) return Play(Sound);
+    return Impl->Mixer.Ready() ? Impl->Mixer.Play(Sound, 0, 1, 0) : 0;
+}
+void FAC2Audio::SetStoryPlaying(bool Playing)
+{
+    if (Playing == Impl->StoryMixer.IsValid() || (Playing && !Impl->Mixer.Ready())) return;
+    const double Now = Impl->World.IsValid() ? Impl->World->GetTimeSeconds() : 0;
+    if (Impl->Output.IsValid()) Impl->Output->ResetAudio();
+    if (Playing)
+    {
+        Impl->StoryStartedAt = Now;
+        Impl->StoryMixer = MakeUnique<FAC2AudioProcess>();
+        if (Impl->StoryMixer->Open(Impl->Directory, Impl->Bank))
+        {
+            for (uint32 I = 0; I < UE_ARRAY_COUNT(Impl->ChannelVolumes); ++I)
+                Impl->StoryMixer->Volume(I, Impl->ChannelVolumes[I]);
+        }
+        else UE_LOG(LogTemp, Warning, TEXT("Could not start the cutscene audio mixer"));
+    }
+    else
+    {
+        Impl->WorldPausedSeconds += FMath::Max(0., Now - Impl->StoryStartedAt);
+        Impl->StoryMixer.Reset();
+    }
+}
+uint32 FAC2Audio::ChangeStoryTrack(uint32 Previous, uint32 Sound, bool MusicTrack)
+{
+    if (!Impl->StoryMixer || !Impl->StoryMixer->Ready()) return 0;
+    if (Previous) Impl->StoryMixer->Stop(Previous, 2);
+    return Sound ? Impl->StoryMixer->Play(Sound, 0, 1, MusicTrack ? 1 : 0) : 0;
+}
+bool FAC2Audio::StoryTrackFinished(uint32 Context) const
+{
+    return !Impl->StoryMixer || !Impl->StoryMixer->Ready() || Impl->StoryMixer->Finished(Context);
+}
+void FAC2Audio::SetVolume(uint32 Channel,float Volume)
+{
+    if (Channel >= UE_ARRAY_COUNT(Impl->ChannelVolumes)) return;
+    Impl->ChannelVolumes[Channel] = Volume;
+    if (Impl->Mixer.Ready()) Impl->Mixer.Volume(Channel,Volume);
+    if (Impl->StoryMixer && Impl->StoryMixer->Ready()) Impl->StoryMixer->Volume(Channel,Volume);
+}
 void FAC2Audio::SetSoundVolume(uint32 Context,float Volume){if(Impl->Mixer.Ready() && Context)Impl->Mixer.ContextVolume(Context,Volume);}
 void FAC2Audio::SetGroove(int32 Level){if(Impl->Mixer.Ready())Impl->Mixer.Groove(Level);}
 void FAC2Audio::Tick(double Time)
 {
     AC2Performance::FScope Measurement(TEXT("audio_tick"));
     if(!Impl->Mixer.Ready() || !Impl->World.IsValid())return;
+    if (Impl->StoryMixer)
+    {
+        if (Impl->StoryMixer->Ready())
+        {
+            constexpr float Axes[] = {0,1,0, 0,0,1, 1,0,0};
+            Impl->StoryMixer->Tick(FMath::Max(0., Time - Impl->StoryStartedAt), {}, Axes);
+            Impl->Render(*Impl->StoryMixer);
+        }
+        return;
+    }
     FVector Position;FRotator Rotation;
     auto* PC=Impl->World->GetFirstPlayerController();if(!PC)return;
     PC->GetPlayerViewPoint(Position,Rotation);
@@ -103,16 +167,20 @@ void FAC2Audio::Tick(double Time)
     }
     const FVector Right=View.GetUnitAxis(EAxis::Y),Up=View.GetUnitAxis(EAxis::Z),Forward=View.GetUnitAxis(EAxis::X);
     const float Axes[]={float(Right.X),float(Right.Y),float(Right.Z),float(Up.X),float(Up.Y),float(Up.Z),float(Forward.X),float(Forward.Y),float(Forward.Z)};
-    Impl->Mixer.Tick(Time,Sources,Axes);
-    if(Impl->Output.IsValid() && Impl->Speaker.IsValid())
+    Impl->Mixer.Tick(Time - Impl->WorldPausedSeconds,Sources,Axes);
+    Impl->Render(Impl->Mixer);
+}
+void FAC2Audio::FImpl::Render(FAC2AudioProcess& ActiveMixer)
+{
+    if(Output.IsValid() && Speaker.IsValid())
     {
         // About 100 ms absorbs normal frame jitter without growing latency.
         constexpr int32 Frames=4410,BytesPerFrame=2*sizeof(int16);
-        const int32 Missing=FMath::Clamp(Frames-Impl->Output->GetAvailableAudioByteCount()/BytesPerFrame,0,Frames);
+        const int32 Missing=FMath::Clamp(Frames-Output->GetAvailableAudioByteCount()/BytesPerFrame,0,Frames);
         if(Missing){TArray<int16> PCM;PCM.SetNumUninitialized(Missing*2);
-            const uint32 Rendered=Impl->Mixer.Render(PCM.GetData(),Missing);
-            if(Rendered)Impl->Output->QueueAudio(reinterpret_cast<const uint8*>(PCM.GetData()),Rendered*BytesPerFrame);}
-        if(!Impl->Speaker->IsPlaying())Impl->Speaker->Play();
+            const uint32 Rendered=ActiveMixer.Render(PCM.GetData(),Missing);
+            if(Rendered)Output->QueueAudio(reinterpret_cast<const uint8*>(PCM.GetData()),Rendered*BytesPerFrame);}
+        if(!Speaker->IsPlaying())Speaker->Play();
     }
 }
 void FAC2Audio::Environment(const TArray<FAC2AmbientPoint>& Points,const FVector& Player,bool Outside)

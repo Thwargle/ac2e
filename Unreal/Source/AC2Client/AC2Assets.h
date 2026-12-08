@@ -68,8 +68,9 @@ class FAC2AssetLibrary : public FGCObject
     // Open on the game thread, prepare with worker-owned handles, then upload on
     // the game thread. A library is never read and written by two threads at once.
     bool PrepareBlock(const FString &Directory, const FAC2LandscapeDefs &Defs, const FAC2LandBlock &Land,
-                      const FAC2TerrainMesh &Mesh, FString &Error);
+                      const FAC2TerrainMesh &Mesh, FString &Error, bool TiledTerrain = false);
     UMaterialInterface *UploadTerrain();
+    bool UploadTiledTerrain(class UProceduralMeshComponent& Terrain, const FAC2TerrainMesh& Mesh);
     bool UploadScenery(AActor *Owner, USceneComponent *Root, int32 MeshBudget = 4);
     void ReleaseCPUData();
     bool CollisionReady() const;
@@ -91,12 +92,13 @@ class FAC2AssetLibrary : public FGCObject
     // become collision walls. Movement remains server owned.
     int32 EnableWorldObjectCollision();
     bool HasLocomotion() const;
-    TArray<FAC2IconLayer> IconLayers(uint32 Visual, const FAC2Appearance& Appearance = {});
+    TArray<FAC2IconLayer> IconLayers(uint32 Visual, const FAC2Appearance& Appearance = {}, TConstArrayView<FAC2IconLayer> InstanceLayers = {});
     bool DrawUIScene(uint32 Id, AActor *Owner, USceneComponent *Root, FAC2UISceneInfo *Info = nullptr);
     // Call before drawing a preview, and again when its camera light changes.
     void SetPreviewLighting(const FAC2PreviewLighting& Lighting, const FTransform& SceneToWorld);
     bool HoldingLocation(uint32 Object, uint32 Location, FTransform &Out);
-    bool AnimatedHoldingLocation(uint32 Location, FTransform &Out) const;
+    bool AnimatedHoldingLocation(uint32 Location, FTransform &Out, FVector* GripOrigin=nullptr) const;
+    bool HeldItemTransform(uint32 Location,const FTransform& BodyToWorld,const FVector& ItemScale,FTransform& Out) const;
     void Animate(float Time, float Speed,
                  const FVector *LocalVelocity = nullptr);
     void EnableCreatureIdleAudio();
@@ -115,7 +117,7 @@ class FAC2AssetLibrary : public FGCObject
     // same behavior. Zero means absent; independent animation layers keep IDs.
     uint64 BehaviorInstance(uint32 Behavior) const;
     bool HandlingItem() const;
-    bool ReleasedHeldItem(uint32 Holding) const;
+    bool ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implement = {}) const;
     bool HoldingStreakActive(uint32 Holding) const;
     void SetHeldStreakActive(bool Active);
     float LocomotionScale() const;
@@ -148,7 +150,7 @@ class FAC2AssetLibrary : public FGCObject
     UMaterialInterface *ParticleMaterial(uint32 Id);
     bool ParticleMaterialUsesLighting(uint32 Id);
     UMaterialInterface *Material(uint32 Id, bool Water = false, bool Below = false);
-    class UTexture2D *Texture(uint32 Id);
+    class UTexture2D *Texture(uint32 Id, bool InterfaceArt = false);
     TArray<FColor> TerrainPalette();
     TArray<FColor> TerrainPixels(const FAC2LandscapeDefs &Defs, const FAC2LandBlock &Land,
         const FAC2TerrainMesh &Mesh, int32 Resolution);
@@ -161,6 +163,7 @@ class FAC2AssetLibrary : public FGCObject
     TArray<FAC2AmbientPoint> AmbientPoints(bool Landscape) const;
     bool InteriorAt(const FVector &Position) const;
     bool InteriorCellAt(const FVector& Feet,uint32& Cell) const;
+    bool InteriorFloorAt(uint32 Cell, const FVector& Feet, double MaxDistance, double& Height) const;
     bool InteriorPositions(uint32 CellId, TArray<FVector> &LocalPositions) const;
     void ConfigureTerrainCloud(UMaterialInstanceDynamic* Material);
     UMaterialInterface *TerrainMaterial(const FAC2LandscapeDefs &Defs, const FAC2LandBlock &Land,

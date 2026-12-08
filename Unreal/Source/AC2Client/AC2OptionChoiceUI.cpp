@@ -15,14 +15,21 @@ FString SAC2GameUI::ShortcutHeightLabel(int32 Rows)
 {
     return Native.Localized(*FString::Printf(TEXT("ID_Option_ShortcutHeight%d"),FAC2ShortcutGrid::Rows(Rows)));
 }
+FString SAC2GameUI::TextureDetailLabel(int32 Detail)
+{
+    const TCHAR* Keys[] = {TEXT("ID_Graphics_Value_VeryLow"),TEXT("ID_Graphics_Value_Low"),TEXT("ID_Graphics_Value_Medium"),
+                           TEXT("ID_Graphics_Value_High"),TEXT("ID_Graphics_Value_VeryHigh")};
+    return Native.Localized(T(Keys[FMath::Clamp(Detail,0,4)]),0x250007c6);
+}
 void SAC2GameUI::BuildOptionChoiceMenu()
 {
     if(OpenOptionChoice==INDEX_NONE)return;
     const bool LootMenu=OpenOptionChoice==1000;
     const bool FriendMenu=OpenOptionChoice==FriendModeMenu;
+    const bool TextureMenu=OpenOptionChoice==TextureDetailRow;
     const int32 Rows=FriendMenu?3:5;
     const FIntRect Anchor=FriendMenu?FriendModeAnchor:LootMenu?FellowshipLootAnchor:OptionChoiceAnchor;
-    if((!FriendMenu && (LootMenu?(!ShowSocial || !Mode->Network || !Mode->Network->Fellows.IsEmpty()):(!ShowOptions || OptionsTab!=2))) || Anchor.IsEmpty() || OptionConfirmationOpen()){
+    if((!FriendMenu && (LootMenu?(!ShowSocial || !Mode->Network || !Mode->Network->Fellows.IsEmpty()):(!ShowOptions || OptionsTab!=(TextureMenu?1:2)))) || Anchor.IsEmpty() || OptionConfirmationOpen()){
         CloseOptionChoice();return;
     }
     const auto& Layout=Native.Layouts.FindChecked(0x22000001);
@@ -58,8 +65,8 @@ void SAC2GameUI::BuildOptionChoiceMenu()
     for(int32 I=0;I<Rows;++I){
         const FIntRect Row(Bounds.Min+FIntPoint(0,I*ItemSize.Y),Bounds.Min+FIntPoint(Bounds.Width(),(I+1)*ItemSize.Y));
         OptionChoiceItems.Add(Row);
-        Native.Text.Add(ItemId,FriendMenu?FString(FriendModeLabel(I)):LootMenu?FellowshipLootLabel(I):ShortcutHeightLabel(I+1));
-        const bool Chosen=FriendMenu?Mode->Network->FriendMode==(1u<<I):LootMenu?FellowshipLootChoice==I:int32(OptionValues[33])==I+1;
+        Native.Text.Add(ItemId,FriendMenu?FString(FriendModeLabel(I)):LootMenu?FellowshipLootLabel(I):TextureMenu?TextureDetailLabel(I):ShortcutHeightLabel(I+1));
+        const bool Chosen=FriendMenu?Mode->Network->FriendMode==(1u<<I):LootMenu?FellowshipLootChoice==I:TextureMenu?int32(OptionValues[TextureDetailRow])==I:int32(OptionValues[33])==I+1;
         Native.States.Add(ItemId,Row.Contains(FIntPoint(Mouse.X,Mouse.Y)) || Chosen?Selected:Normal);
         Native.Template(0x22000001,ItemId,Row,Bounds);
     }
@@ -88,9 +95,9 @@ bool SAC2GameUI::OptionChoiceMouseDown(FKey Key)
     const bool LootMenu=ShowSocial && FellowshipLootAnchor.Contains(Point) && WindowOwns(T(TEXT("SocialField")),Mouse);
     const bool FriendMenu=ShowSocial && SocialTab==2 && FriendModeAnchor.Contains(Point) && WindowOwns(T(TEXT("SocialField")),Mouse);
     if(Key!=EKeys::LeftMouseButton || (!FriendMenu && !LootMenu && (!ShowOptions || !OptionChoiceAnchor.Contains(Point) ||
-       !AllowsPanelButton(TEXT("OptionChoice33"),Mouse))))return false;
+       !AllowsPanelButton(OptionsTab==1?TEXT("OptionChoice35"):TEXT("OptionChoice33"),Mouse))))return false;
     EndChat();CancelCameraGesture();PressedAction=NAME_None;Native.Pressed=0;
-    OpenOptionChoice=FriendMenu?FriendModeMenu:LootMenu?1000:33;PressedOptionChoice=INDEX_NONE;
+    OpenOptionChoice=FriendMenu?FriendModeMenu:LootMenu?1000:OptionsTab==1?TextureDetailRow:33;PressedOptionChoice=INDEX_NONE;
     auto& App=FSlateApplication::Get();OptionChoicePreviousFocus=App.GetKeyboardFocusedWidget();
     Rebuild();App.SetKeyboardFocus(AsShared());return true;
 }
@@ -101,6 +108,7 @@ bool SAC2GameUI::OptionChoiceMouseUp(FKey Key)
         if(OptionChoiceItems[PressedOptionChoice].Contains(FIntPoint(Mouse.X,Mouse.Y))){
             if(OpenOptionChoice==1000)FellowshipLootChoice=PressedOptionChoice;
             else if(OpenOptionChoice==FriendModeMenu)Mode->Network->FriendAction(TEXT("mode"),{},1u<<PressedOptionChoice);
+            else if(OpenOptionChoice==TextureDetailRow)OptionValues[TextureDetailRow]=PressedOptionChoice;
             else OptionValues[33]=float(PressedOptionChoice+1);
         }
         CloseOptionChoice();Rebuild();

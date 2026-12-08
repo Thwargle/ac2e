@@ -319,7 +319,7 @@ class FAC2Network
     double FoliageSmokeNext=0;
     struct FObject
     {
-        uint32 Visual = 0, Cell = 0, Entity = 0;
+        uint32 Visual = 0, Cell = 0, Entity = 0, Icon = 0;
         int32 Instance = 0, Quantity = 1;
         uint16 PositionStamp=0, TeleportStamp=0, ForceStamp=0;
         int8 Groove=0;
@@ -356,10 +356,11 @@ class FAC2Network
         // not move the targeting frame or the name above a living creature.
         FBox PresentationBounds = FBox(ForceInit);
         bool Content=false, TeachingStone=false, GroundedBody=false, Solid=false, GroundItem=false;
+        bool NativeGroundNPC=false;
         bool FollowsGround() const
         {
             // Icefire can send the summoner quality after the object itself.
-            return GroundedBody && (Content || (!Summoner.IsEmpty() && Summoner!=TEXT("0")));
+            return GroundedBody && (Content || NativeGroundNPC || (!Summoner.IsEmpty() && Summoner!=TEXT("0")));
         }
         bool Door=false,DoorOpen=false,OpenableStateKnown=false,OpenableOpen=false;
         float FootZ=0;
@@ -379,6 +380,7 @@ class FAC2Network
     };
     AAC2GameMode *Mode;
     FString CharacterSelectionSection, LastCharacterId;
+    FString LastTellSender, LastTellRecipient;
     void SetAccountScope(const FString& Host, int32 Port, const FString& Account, bool Direct);
     void SaveLastCharacter(const FString& Id);
     FProcHandle Process;

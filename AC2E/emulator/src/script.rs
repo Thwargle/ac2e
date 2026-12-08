@@ -58,6 +58,7 @@ pub enum Request {
     },
     Target(Option<u64>),
     Say(String),
+    EmoteText(String),
     Tell {
         recipient: String,
         text: String,
@@ -313,6 +314,17 @@ pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
             r.expect(0)?;
             Request::Say(r.text()?)
         }
+        ac2_net::protocol::script_function::EMOTE_TEXT => {
+            use ac2_net::protocol::ScriptRequest;
+            let Some(Ok(ScriptRequest::EmoteText(text))) = ScriptRequest::decode(function, bytes) else {
+                return Err(WorldError::InvalidValue);
+            };
+            if text.trim().is_empty() || text.chars().count() > 512 || text.chars().any(char::is_control) {
+                return Err(WorldError::InvalidValue);
+            }
+            r.pos = bytes.len();
+            Request::EmoteText(text)
+        }
         TELL => {
             r.expect(1)?;
             r.expect(0)?;
@@ -370,6 +382,36 @@ pub fn chat(text: &str, kind: u32) -> Result<Vec<u8>, WorldError> {
     arguments.extend(integer(kind));
     private_call(CHAT_STRING, &arguments)
 }
+pub enum HeardChat { Tell, Emote }
+
+/// Both WLibs' HearEmote and HearTell carry text, name and speaker IID.
+pub fn heard_chat(kind: HeardChat, speaker: u64, name: &str, text: &str) -> Result<Vec<u8>, WorldError> {
+    let (function, mut args) = match kind {
+        HeardChat::Tell => (ac2_net::protocol::script_function::HEAR_TELL, integer(0)),
+        HeardChat::Emote => (0x82050013, Vec::new()),
+    };
+    args.extend(literal(text)?);
+    args.extend(literal(name)?);
+    args.extend(identity(speaker));
+    private_call(function, &args)
+}
+
+/// The three sender receipts in ac2_tell.elog use this template with two nested literals.
+pub fn tell_receipt(recipient: &str, text: &str) -> Vec<u8> {
+    use ac2_net::protocol::{ScriptMessage, StringInfo, StringVariable};
+    let variable = |key, value: &str| (key, StringVariable::Nested(Box::new(StringInfo {
+        literal: Some(value.to_owned()), ..Default::default()
+    })));
+    ScriptMessage::DisplayStringInfo {
+        function: CHAT_STRING, kind: 0x20,
+        text: StringInfo {
+            table_id: 0x25000002, string_id: 0x47b869af,
+            variables: vec![variable(0x1c069478, recipient), variable(0x9b4e3800, text)],
+            ..Default::default()
+        },
+    }.to_broadcast()
+}
+
 /// Native StringInfo reference. The client resolves localized text from its DAT.
 pub fn localized(table: u32, key: u32) -> Result<Vec<u8>, WorldError> {
     if table >> 24 != 0x25 || key == 0 { return Err(WorldError::InvalidValue); }

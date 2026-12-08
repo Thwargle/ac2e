@@ -11,8 +11,10 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "GameFramework/PlayerInput.h"
 #include "Rendering/DrawElements.h"
 #include "Widgets/SCanvas.h"
+#include "Widgets/SViewport.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SSpinBox.h"
@@ -111,8 +113,7 @@ void SAC2GameUI::Construct(const FArguments &Args)
                     .MaxCharacters(512)
                     .RenderTransformPivot(FVector2D::ZeroVector)
                     .RenderTransform_Lambda([this]() { return FSlateRenderTransform(Scale); })
-                    .Visibility_Lambda(
-                        [this]() { return Editing && !OptionConfirmationOpen() ? EVisibility::Visible : EVisibility::Collapsed; })
+                    .Visibility(EVisibility::Collapsed)
                     .OnEnter_Lambda([this]() {
                         Submit(Entry->Value());
                         Entry->SetText(TEXT(""));
@@ -538,8 +539,11 @@ void SAC2GameUI::Rebuild()
         auto AddIcon=[&](const FAC2InventoryItem& Item,FIntRect Rect,FIntRect Clip)
         {
             const auto& D=Mode->CharacterCatalog.Items[Item.Definition];
-            auto Layers=Item.Visual?Assets->IconLayers(Item.Visual,Item.Aspects):TArray<FAC2IconLayer>();
-            if(Layers.IsEmpty())Icons.Add({Rect,Clip,D.Icon,Item.Quantity});
+            const auto Layers=Mode->Network ? Mode->Network->ItemIconLayers(Item.NetworkId,*Assets) : Assets->IconLayers(Item.Visual,Item.Aspects);
+            if(Layers.IsEmpty()) {
+                const uint32 Flat=Mode->Network ? Mode->Network->ItemIcon(Item.NetworkId) : 0;
+                Icons.Add({Rect,Clip,Flat ? Flat : D.Icon,Item.Quantity});
+            }
             else for(int32 I=0;I<Layers.Num();++I)
                 Icons.Add({Rect,Clip,Layers[I].Image,I==Layers.Num()-1?Item.Quantity:1,FLinearColor(FColor(Layers[I].Color))});
         };
@@ -1481,9 +1485,11 @@ FReply SAC2GameUI::OnKeyDown(const FGeometry &, const FKeyEvent &E)
         if(!E.IsRepeat() && (E.GetKey()==EKeys::Enter || E.GetKey()==EKeys::Escape))AnswerOptionConfirmation(E.GetKey()==EKeys::Enter);
         return FReply::Handled();
     }
-    if (Editing && (E.GetKey() == EKeys::PageUp || E.GetKey() == EKeys::PageDown))
+    if (Editing)
     {
-        Scroll = FMath::Clamp(Scroll + (E.GetKey() == EKeys::PageUp ? 6 : -6), 0, MaxScroll);
+        if (E.GetKey() == EKeys::PageUp || E.GetKey() == EKeys::PageDown)
+            Scroll = FMath::Clamp(Scroll + (E.GetKey() == EKeys::PageUp ? 6 : -6), 0, MaxScroll);
+        // The text entry handles editing commands and typed characters. Keep other keys in chat.
         return FReply::Handled();
     }
     return FReply::Unhandled();
@@ -1579,8 +1585,6 @@ void SAC2GameUI::Action(FName Name)
                 P->Items.IndexOfByPredicate([&](const auto &I) { return !I.Equipped && I.Cell == Cell; });
             if (Index != INDEX_NONE)
                 SelectItem(Index);
-            else if (Mode->Network && P->Items.IsValidIndex(SelectedItem))
-                Mode->Network->MoveItem(SelectedItem, Cell);
         }
         return;
     }
@@ -1697,12 +1701,13 @@ void SAC2GameUI::BeginChat()
 {
     auto *PC = Controller(Mode);
     auto *H = PC ? Cast<AAC2HUD>(PC->GetHUD()) : nullptr;
-    if (!PC || Editing || OptionConfirmationOpen() || (H && H->CharacterUI && H->CharacterUI->IsOpen()))
+    if (!PC || !Mode->InWorld() || Editing || OptionConfirmationOpen() || (H && H->CharacterUI && H->CharacterUI->IsOpen()))
         return;
+    CancelCameraGesture();
     PreviousCursor = PC->bShowMouseCursor;
     Editing = true;
+    Entry->SetVisibility(EVisibility::Visible);
     PC->SetCursor(true);
-    PC->ResetIgnoreMoveInput();
     PC->SetIgnoreMoveInput(true);
     PC->FlushPressedKeys();
     if (auto *P = Cast<AAC2Explorer>(PC->GetPawn()))
@@ -1718,9 +1723,10 @@ void SAC2GameUI::EndChat()
     if (!Editing)
         return;
     Editing = false;
+    Entry->SetVisibility(EVisibility::Collapsed);
     if (auto *PC = Controller(Mode))
     {
-        PC->ResetIgnoreMoveInput();
+        PC->SetIgnoreMoveInput(false);
         PC->FlushPressedKeys();
         PC->SetCursor(PreviousCursor);
         FSlateApplication::Get().SetAllUserFocusToGameViewport();
@@ -1827,35 +1833,62 @@ bool SAC2GameUI::Smoke(FString &Error)
         Error = TEXT("Native game UI resources incomplete");
         return false;
     }
+    auto& App = FSlateApplication::Get();
+    const auto Viewport = App.GetGameViewport();
+    if (!PC->PlayerInput || !PC->InputComponent || !Viewport)
+    {
+        Error = TEXT("World input unavailable for chat test");
+        return false;
+    }
+    auto GameplayReceivesW = [&]() {
+        const FKeyEvent Key(EKeys::W, FModifierKeysState(), 0, false, 0, 0);
+        App.ProcessKeyDownEvent(Key);
+        PC->PlayerInput->ProcessInputStack({PC->InputComponent}, .016f, false);
+        const bool Received = PC->IsInputKeyDown(EKeys::W);
+        App.ProcessKeyUpEvent(Key);
+        PC->PlayerInput->ProcessInputStack({PC->InputComponent}, .016f, false);
+        return Received;
+    };
     PC->SetCursor(false);
-    BeginChat();
-    if (!Editing || !PC->IsMoveInputIgnored() || !PC->IsLookInputIgnored())
+    SmokeShortcutKey(EKeys::Enter);
+    if (!HasChatFocus() || !PC->IsMoveInputIgnored() || !PC->IsLookInputIgnored() || GameplayReceivesW())
     {
         Error = TEXT("Chat did not capture world input");
         return false;
     }
-    Entry->SetText(TEXT("Hello Dereth! 123"));
-    Entry->OnKeyDown(FGeometry(), FKeyEvent(EKeys::Enter, FModifierKeysState(), 0, false, 0, 0));
-    if (Editing || PC->IsMoveInputIgnored() || PC->bShowMouseCursor ||
-        Log.Lines.Last().Type != EAC2ChatType::Local ||
+    for (const TCHAR C : FString(TEXT("Hello Dereth! 123")))
+        App.ProcessKeyCharEvent(FCharacterEvent(C, FModifierKeysState(), 0, false));
+    SmokeShortcutKey(EKeys::Tab);
+    if (!HasChatFocus() || Entry->Value() != TEXT("Hello Dereth! 123"))
+    {
+        Error = TEXT("Chat lost the typed message or keyboard focus");
+        return false;
+    }
+    SmokeShortcutKey(EKeys::Enter);
+    if (Editing || PC->IsMoveInputIgnored() || PC->IsLookInputIgnored() || PC->bShowMouseCursor ||
+        !Viewport->HasKeyboardFocus() || !GameplayReceivesW() || Log.Lines.IsEmpty() || Log.Lines.Last().Type != EAC2ChatType::Local ||
         !Log.Lines.Last().Text.EndsWith(TEXT("Hello Dereth! 123")))
     {
         Error = TEXT("Chat submit or world input restoration failed");
         return false;
     }
-    BeginChat();
-    Entry->OnKeyDown(FGeometry(), FKeyEvent(EKeys::Up, FModifierKeysState(), 0, false, 0, 0));
-    if (Entry->Value() != TEXT("Hello Dereth! 123"))
+    PC->RestoreCursor();
+    Action(TEXT("ChatEntry"));
+    SmokeShortcutKey(EKeys::Up);
+    if (!HasChatFocus() || Entry->Value() != TEXT("Hello Dereth! 123"))
     {
         Error = TEXT("Chat history failed");
         return false;
     }
-    Entry->OnKeyDown(FGeometry(), FKeyEvent(EKeys::Escape, FModifierKeysState(), 0, false, 0, 0));
-    if (Editing || PC->IsMoveInputIgnored())
+    const int32 BeforeCancel = Log.Lines.Num();
+    SmokeShortcutKey(EKeys::Escape);
+    if (Editing || PC->IsMoveInputIgnored() || !PC->bShowMouseCursor || !Viewport->HasKeyboardFocus() ||
+        !GameplayReceivesW() || Log.Lines.Num() != BeforeCancel)
     {
         Error = TEXT("Chat cancel failed");
         return false;
     }
+    UE_LOG(LogTemp, Display, TEXT("AC2 chat input verified: typed text, movement blocked during entry, viewport and movement restored after submit and cancel"));
     Submit(TEXT("/tell nobody test"));
     if (Log.Lines.Last().Type != EAC2ChatType::Error)
     {

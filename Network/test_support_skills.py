@@ -139,7 +139,7 @@ def main():
             assert not any(e.get('event') == 'chat' and 'not available' in str(e) for e in healer.events[mark:])
             # Self selection from the roster is also a valid native selection.
             mark = len(healer.events); healer.send('target', id=healer.id)
-            until(healer, mark, 'script', lambda e: e['function'] == 0x8212002c)
+            until(healer, mark, 'selection_vitals', lambda e: e['id'] == healer.id)
             time.sleep(2.1)  # Release the shared cooldown from the preceding heal.
             mark = len(healer.events)
             healer.send('skill', skill=0x67, target=healer.id)

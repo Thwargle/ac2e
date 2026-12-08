@@ -403,9 +403,24 @@ selection across highres and portal/local archives. The highres-only 4100034C
 human body surface loads at 1024x1024; portal-only 4100034D remains a valid
 512x512 fallback. Cache identity includes source directory, surface, dimensions
 and wrap mode. All texture references in the five audited blocks selected highres
-records. The original highres.dat contains 4,353 Surface records. Terrain atlases
-are 2048x2048 and use parallel sampling/mip generation; full native terrain detail,
-road and bump composition remains pending. The old F1 diagnostics overlay has since been removed; extraction diagnostics remain in the log.
+records. The Legions highres.dat contains 4,353 Surface records. The tested Icefire
+revision contains 4,394. Texture 40000000 has a 1024x1024 top level on Legions and a
+256x256 top level on Icefire. Each client session uses its own DAT set.
+
+**Graphics options.** Open Options, choose Graphics on the Core page, change Texture
+Detail or filtering, and click Apply. The Client options page exposes the same controls.
+The Legions 7160 decompile registers five choices in Render::InitRenderingPreferences.
+RenderTexture::DropUnwantedLevels (0x00586A00) skips four, three, two, one or zero
+authored levels from Very Low through Very High. Without the high-resolution archive,
+Very High also skips the first entry. At least one source level survives. Retail
+registers Medium as its preference default. AC2:Unreal starts at Very High, preserves
+the HUD artwork, and switches world textures in place when the user applies a change.
+
+Streamed near terrain samples the DAT base textures at their authored repeat widths.
+A cell can blend four corner surfaces. Cells sharing up to four sources draw together.
+The far map and inspection atlas remain baked. Retail road shapes, corner blend masks,
+and bump composition are separate outstanding differences. Extraction diagnostics are
+available in the client log.
 
 World FX no longer wait for scenery uploads to finish. Terrain-specific FX nodes,
 per-part startup FX and inherited part FX fields are retained; child overrides

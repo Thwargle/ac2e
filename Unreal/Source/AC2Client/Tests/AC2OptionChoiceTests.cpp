@@ -31,6 +31,18 @@ bool FAC2OptionChoiceTest::RunTest(const FString&)
         for(const auto Size:{FVector2D(1024,768),FVector2D(1600,900),FVector2D(2560,1440)}){
             UI->Tick(FGeometry::MakeRoot(Size,FSlateLayoutTransform()),FPlatformTime::Seconds(),.016f);
             UI->ShowOptions=true;UI->ShortcutRows=1;UI->RefreshShortcutHeightOption(true);
+            UI->OptionAction(TEXT("OptionsTab0"));
+            const auto* Graphics=UI->Native.Find(TEXT("GraphicsButton"));
+            if(!TestNotNull(TEXT("Graphics button on Core page"),Graphics))break;
+            Click(Graphics->Rect);
+            TestEqual(TEXT("Graphics opens client options"),UI->OptionsTab,1);
+            Click(UI->OptionChoiceAnchor);
+            if(!TestEqual(TEXT("Graphics popup exposes five retail choices"),UI->OptionChoiceItems.Num(),5))break;
+            TestEqual(TEXT("High detail caption from the active DAT"),UI->TextureDetailLabel(4),FString(TEXT("Very High")));
+            Click(UI->OptionChoiceItems[2]);
+            TestEqual(TEXT("Medium selected in graphics draft"),UI->OptionValues[35],2.f);
+            UI->OptionAction(TEXT("OptionsApply"));
+            TestEqual(TEXT("Apply records the new texture detail"),UI->AppliedOptions[35],2.f);
             UI->OptionAction(TEXT("OptionsTab2"));UI->ScrollOptions(MAX_int32/2);
             TestFalse(TEXT("Native dropdown has a hit target"),UI->OptionChoiceAnchor.IsEmpty());
             Click(UI->OptionChoiceAnchor);

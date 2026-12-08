@@ -36,8 +36,10 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
         Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Did);
         if(const auto* D=Mode->CharacterCatalog.Items.Find(Did);D && D->Name.Contains(TEXT("Mucor Mushroom Health Potion"))){PotionDid=Did;break;}
     }
-    // Starter boots have real wearable metadata in both client versions.
-    for(const auto& Pair:Mode->CharacterCatalog.Items)if(Pair.Value.Preferred==16 && (!BootDid || Pair.Key<BootDid))BootDid=Pair.Key;
+    // Choose footwear that the level-one Human in this fixture can actually wear.
+    for(const auto& Pair:Mode->CharacterCatalog.Items)
+        if(Pair.Value.Preferred==16 && Pair.Value.EquipError(16,1,1).IsEmpty() && (!BootDid || Pair.Key<BootDid))
+            BootDid=Pair.Key;
     TestTrue(TEXT("Active DAT supplies a health potion and wearable footwear"),PotionDid && BootDid);
     auto* PC=World->SpawnActor<AAC2PlayerController>();PC->MyHUD=World->SpawnActor<AAC2HUD>();PC->MyHUD->SetOwner(PC);
     FAC2CharacterProfile Player;Player.Id=FGuid::NewGuid().ToString();Player.Name=TEXT("Shortcut tester");
@@ -140,9 +142,9 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
             UI->ActivateShortcut(0);auto Command=Read();
             TestTrue(TEXT("Keyboard first row uses the outgoing visible potion"),Command.Contains(Potion) && Command.Contains(TEXT("\"command\":\"use\"")));
             UI->ActivateShortcut(10);Command=Read();
-            TestTrue(TEXT("Keyboard second row uses the visible boots"),Command.Contains(Boots) && Command.Contains(TEXT("\"command\":\"equip\"")));
+            TestTrue(TEXT("Keyboard second row uses the visible boots"),Command.Contains(Boots) && Command.Contains(TEXT("\"command\":\"use\"")));
             Down(Center(TEXT("ShortcutSlot10")));Up(Center(TEXT("ShortcutSlot10")));Command=Read();
-            TestTrue(TEXT("Pointer click follows the displayed incoming icon"),Command.Contains(Boots) && Command.Contains(TEXT("\"command\":\"equip\"")));
+            TestTrue(TEXT("Pointer click follows the displayed incoming icon"),Command.Contains(Boots) && Command.Contains(TEXT("\"command\":\"use\"")));
             Down(Center(TEXT("ShortcutSlot10")),EKeys::RightMouseButton);Read();
             TestEqual(TEXT("Right-click inspects the displayed binding"),Net.ExaminationId,Boots);UI->ShowStats=false;
             Drag(TEXT("Cell0"),TEXT("ShortcutSlot20"),false);
@@ -186,11 +188,12 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
         TestTrue(TEXT("Skill examination does not cast"),Read().IsEmpty());UI->ShowStats=false;
 
         UI->Shortcuts[3]=FAC2Shortcut::ForItem(Boots);UI->ActivateShortcut(3);Used=Read();
-        TestTrue(TEXT("Equipment shortcut uses normal equip path"),Used.Contains(TEXT("\"command\":\"equip\"")) && Used.Contains(Boots));
+        TestTrue(TEXT("Equipment shortcut uses the item without a target"),Used.Contains(TEXT("\"command\":\"use\"")) && Used.Contains(Boots) && Used.Contains(TEXT("\"target\":\"0\"")));
         auto Equipped=Event(TEXT("inventory_result"),Boots);Equipped->SetNumberField(TEXT("status"),0);
         Equipped->SetNumberField(TEXT("equipped"),16);Net.Handle(Equipped);Tick();
         TestEqual(TEXT("Equipping preserves binding"),UI->Shortcuts[3].Item,Boots);
-        UI->ActivateShortcut(3);TestTrue(TEXT("Equipped shortcut follows normal unequip path"),Read().Contains(TEXT("\"command\":\"unequip\"")));
+        UI->ActivateShortcut(3);Used=Read();
+        TestTrue(TEXT("Equipped shortcut uses the same item to remove it"),Used.Contains(TEXT("\"command\":\"use\"")) && Used.Contains(Boots) && Used.Contains(TEXT("\"target\":\"0\"")));
 
         // Expanded rows use the same instance identity, inspection and activation
         // paths as the first row; shrinking must never discard hidden slots.
@@ -233,6 +236,29 @@ bool FAC2ItemShortcutsTest::RunTest(const FString&)
         UI->ActivateShortcut(9);TestTrue(TEXT("Consumed shortcut cannot activate another potion"),Read().IsEmpty());
         UI->ShortcutOwner.Reset();UI->LoadShortcuts();
         TestTrue(TEXT("Removed references stay removed after reload"),UI->Shortcuts[99].IsEmpty());
+
+        // A tint-only instance override used to leave the blue tile visible with no robe.
+        const bool Legions=PotionDid==0x47001745;
+        const FString Robe=TEXT("9295429630892703746");
+        const uint32 RobeImage=Legions?0x4100495b:0x41005fb5;
+        auto Acquired=Event(TEXT("inventory_result"),Robe);Acquired->SetNumberField(TEXT("slot"),0);Net.Handle(Acquired);
+        Create(Robe,Legions?0x4700325e:0x470007c5,1);
+        auto Visual=MakeShared<FJsonObject>();Visual->SetNumberField(TEXT("did"),Legions?0x1f0014f4:0x1f000856);
+        auto Tint=MakeShared<FJsonObject>();Tint->SetNumberField(TEXT("layer"),2000);Tint->SetNumberField(TEXT("color"),0xff927153u);
+        Visual->SetArrayField(TEXT("icons"),{MakeShared<FJsonValueObject>(Tint)});
+        auto Changed=Event(TEXT("visual"),Robe);Changed->SetObjectField(TEXT("visual"),Visual);Net.Handle(Changed);Tick();
+        auto DrawsRobe=[&](FName Button){
+            const auto* Bounds=UI->Buttons.Find(Button);
+            return Bounds && UI->Native.Brush(RobeImage) && UI->Icons.ContainsByPredicate([&](const auto& I){
+                return I.Window==FAC2UILayout::Token(TEXT("InventoryField")) && I.Image==RobeImage &&
+                    I.Tint==FLinearColor(FColor(0xff927153u)) && Bounds->ContainsPoint(FVector2D(I.Rect.Min)+FVector2D(I.Rect.Size())*.5);});};
+        TestTrue(TEXT("Backpack draws the tinted robe foreground"),DrawsRobe(TEXT("Cell0")));
+        auto Worn=Event(TEXT("inventory_result"),Robe);Worn->SetNumberField(TEXT("equipped"),2);Net.Handle(Worn);Tick();
+        const int32 RobeIndex=UI->ShortcutItemIndex(Robe);
+        TestTrue(TEXT("Equipped torso draws the same robe foreground"),DrawsRobe(FName(*FString::Printf(TEXT("Item%d"),RobeIndex))));
+        TestFalse(TEXT("Equipped robe no longer draws in the backpack"),DrawsRobe(TEXT("Cell0")));
+        Worn->SetNumberField(TEXT("equipped"),0);Worn->SetNumberField(TEXT("slot"),0);Net.Handle(Worn);Tick();
+        TestTrue(TEXT("Removing the robe immediately restores its backpack icon"),DrawsRobe(TEXT("Cell0")));
 
         Net.ClearWorld();Tick();TestEqual(TEXT("Disconnect does not erase equipped shortcut"),UI->Shortcuts[3].Item,Boots);
         Net.Phase=TEXT("world");Net.PlayerId=Player.Id;Snapshot({});Tick();

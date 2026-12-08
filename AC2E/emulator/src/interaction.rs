@@ -7,7 +7,7 @@
 use crate::{movement::Placement, script, world::WorldError};
 
 pub const USE_RESULT: u32 = 0x82160021;
-pub const NPC_SPEECH: u32 = 0x82050017;
+pub const NPC_SPEECH: u32 = ac2_net::protocol::script_function::HEAR_TELL;
 pub const LAYOUTS: [(usize, u32); 1] = [(0x245, 20)];
 // Named NPCs can have titles longer than the player-name limit.
 const MAX_NPC_NAME_UNITS: usize = 128;
@@ -99,11 +99,7 @@ pub fn speech(speaker: u64, name: &str, text: &str) -> Result<Vec<u8>, WorldErro
     }
     // 82050017 -> 1aa70013 -> 1aa70002 in the pinned 7148 WLib:
     // integer mode, speech StringInfo, speaker-name StringInfo, speaker IID.
-    let mut args = script::integer(0);
-    args.extend(script::literal(text)?);
-    args.extend(script::literal(name)?);
-    args.extend(script::identity(speaker));
-    script::private_call(NPC_SPEECH, &args)
+    script::heard_chat(script::HeardChat::Tell, speaker, name, text)
 }
 
 /// Native 7148 MessageDialog (OK closes locally, no fabricated response opcode).

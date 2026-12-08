@@ -40,6 +40,7 @@ struct FAC2Animation
     TArray<FEffect> Effects;
     TArray<float> JumpTriggers;
     TArray<float> StoryTriggers;
+    TOptional<float> MissileReleasePhase;
     FAC2HoldLoop HoldLoop;
     struct FTrack
     {
@@ -113,7 +114,7 @@ class FAC2Animator
     static TSharedPtr<FAC2Animator> Load(const FRead &Read, uint32 Map, uint32 Motion);
     float Period(const FAC2AnimatorInput &Input) const;
     float JumpDelay(const FAC2AnimatorInput &Input) const;
-    TArray<float> StoryTriggers(const FAC2AnimatorInput &Input) const;
+    const FAC2Animation* DominantClip(const FAC2AnimatorInput &Input) const;
     FAC2HoldLoop HoldLoop(const FAC2AnimatorInput &Input) const;
     TArray<FTransform> Sample(float Phase, const FAC2AnimatorInput &Input,
                               const TArray<FTransform> &Rest) const;

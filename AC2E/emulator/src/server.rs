@@ -416,7 +416,7 @@ fn finish_portal(
         events.extend(quests.updates_since(&saved.quests).map_err(other)?);
         events.extend(stats.private_changes(&saved.progression));
         if saved.skills.available_credits(&stats) != saved.skills.available_credits(&saved.progression) {
-            events.push(crate::ui::skills_state(&saved.skills, &stats).map_err(other)?);
+            events.push(crate::ui::skill_counters(&saved.skills, &stats).map_err(other)?);
         }
         exit_stats = Some(stats);
     }
@@ -985,7 +985,7 @@ fn use_exploration_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,
     events.extend(quests.updates_since(&saved.quests).map_err(other)?);
     events.extend(state.private_changes(&saved.progression));
     if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression) {
-        events.push(crate::ui::skills_state(&saved.skills,&state).map_err(other)?);
+        events.push(crate::ui::skill_counters(&saved.skills,&state).map_err(other)?);
     }
     peer.validate_scene_batch(&events)?;
     store.exploration_conversation(&account,character,entity,time)?;
@@ -1012,7 +1012,7 @@ fn use_warder_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,scene
     events.extend(quests.updates_since(&saved.quests).map_err(other)?);
     events.extend(state.private_changes(&saved.progression));
     if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression) {
-        events.push(crate::ui::skills_state(&saved.skills,&state).map_err(other)?);
+        events.push(crate::ui::skill_counters(&saved.skills,&state).map_err(other)?);
     }
     peer.validate_scene_batch(&events)?;
     store.warder_conversation(&account,character,entity,time)?;
@@ -1046,7 +1046,7 @@ fn use_hunting_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,scen
     events.extend(quests.updates_since(&saved.quests).map_err(other)?);
     events.extend(state.private_changes(&saved.progression));
     if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression) {
-        events.push(crate::ui::skills_state(&saved.skills,&state).map_err(other)?);
+        events.push(crate::ui::skill_counters(&saved.skills,&state).map_err(other)?);
     }
     peer.validate_scene_batch(&events)?;
     store.hunting_conversation(&account,character,entity,time)?;
@@ -1099,7 +1099,7 @@ fn recovered_item_exchange(peer:&mut Peer,character:u64,npc:u32,offered:Option<u
     } else if collection {crate::omishan_collection::guidance(quests.recovered.0[&crate::omishan_collection::QUEST].count).to_owned()}
         else {crate::recovered_quests::delivery_reply(npc,state.xp-saved.progression.xp)};
     events.push(script::chat(&reply,1).map_err(other)?);
-    if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression){events.push(crate::ui::skills_state(&saved.skills,&state).map_err(other)?);}
+    if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression){events.push(crate::ui::skill_counters(&saved.skills,&state).map_err(other)?);}
     peer.validate_scene_batch(&events)?;
     if collection || slavetaker {store.collection_delivery(&account,character,npc,offered,time)?;}
     else {store.recovered_delivery(&account,character,npc,time)?;}
@@ -1353,7 +1353,7 @@ fn quest_action(
     if saved.skills.available_credits(&state) != saved.skills.available_credits(&saved.progression)
     {
         events
-            .push(crate::ui::skills_state(&saved.skills, &state).map_err(other)?);
+            .push(crate::ui::skill_counters(&saved.skills, &state).map_err(other)?);
     }
     peer.validate_scene_batch(&events)?;
     if let Some(command) = command {
@@ -1749,7 +1749,7 @@ fn item_service_transaction_profile(
     }
     events.extend(state.private_changes(&saved.progression));
     if saved.skills.available_credits(&state) != saved.skills.available_credits(&saved.progression) {
-        events.push(crate::ui::skills_state(&saved.skills, &state).map_err(other)?);
+        events.push(crate::ui::skill_counters(&saved.skills, &state).map_err(other)?);
     }
     events.append(&mut completion);
     if shelter.is_none() {
@@ -4730,6 +4730,16 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             }
                                         }
                                         script::Request::UseObject(request) => {
+                                            let player = &store.characters[&character];
+                                            if request.owner == character && request.target == 0 && player.progression.alive() {
+                                                let denial = player.inventory.items().find(|i| i.id == request.item)
+                                                    .and_then(|i| crate::item_services::starter_egg_rejection(i, player.progression.level().number));
+                                                if let Some(message) = denial {
+                                                    let args = ac2_net::protocol::pack_values(&message.arguments());
+                                                    peer.queue_ordered_batch(vec![script::private_call(message.function(), &args).map_err(other)?])?;
+                                                    return Ok(replies);
+                                                }
+                                            }
                                             if unreal_gameplay && request.owner == character {
                                                 let definition = store.characters[&character].inventory.items()
                                                     .find(|item| item.id == request.item).map(|item| item.definition);
@@ -5714,6 +5724,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             }
                                         }
                                         request @ (script::Request::Say(_)
+                                        | script::Request::EmoteText(_)
                                         | script::Request::Tell { .. }) => {
                                             if peer.last_chat_ms.is_some_and(|last| {
                                                 now_ms.saturating_sub(last) < 500
@@ -6099,6 +6110,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                             .map_err(other)?,
                                                     );
                                                 }
+                                                script::Request::EmoteText(text) => {
+                                                    let packet = script::heard_chat(script::HeardChat::Emote, character, name, &text).map_err(other)?;
+                                                    deliveries.extend(scene.broadcast(character, packet).map_err(other)?);
+                                                }
                                                 script::Request::Tell { recipient, text } => {
                                                     let recipient_id = store
                                                         .characters
@@ -6114,16 +6129,13 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         })
                                                         .map(|c| c.id);
                                                     if let Some(recipient_id) = recipient_id {
-                                                        let packet = script::chat(
-                                                            &format!("{name} tells you: {text}"),
-                                                            0x20,
-                                                        )
-                                                        .map_err(other)?;
+                                                        let packet = script::heard_chat(script::HeardChat::Tell, character, name, &text).map_err(other)?;
                                                         deliveries.push(crate::scene::Delivery {
                                                             recipient: recipient_id,
                                                             data: packet.into(),
                                                         });
-                                                        replies.extend(peer.send_event(&script::chat(&format!("You tell {recipient}: {text}"), 0x20).map_err(other)?, now)?);
+                                                        let receipt = script::tell_receipt(&store.characters[&recipient_id].name, &text);
+                                                        replies.extend(peer.send_event(&receipt, now)?);
                                                     } else {
                                                         replies.extend(
                                                             peer.send_event(
@@ -7024,7 +7036,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         {
                             updates.push(crate::scene::Delivery {
                                 recipient: player,
-                                data: crate::ui::skills_state(skills, &state)
+                                data: crate::ui::skill_counters(skills, &state)
                                     .map_err(other)?
                                     .into(),
                             });

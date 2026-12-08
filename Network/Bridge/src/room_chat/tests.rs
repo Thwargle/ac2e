@@ -67,6 +67,28 @@ fn general_requires_service_and_uses_server_assigned_room_for_both_dat_families(
 }
 
 #[test]
+fn public_channel_aliases_use_only_rooms_assigned_by_each_dat() {
+    for (function, package) in [(0x8205001B, 0x2023), (0x8205001E, 0x1AF4)] {
+        let mut state = RoomChatState { turbine: true, ..Default::default() };
+        for (name, label, kind) in PUBLIC_CHANNELS {
+            assert!(state.request_channel(name, "test").is_err());
+            state.receive(&assignment(function, package, &[(kind, 82)]));
+            let wire = state.request_channel(name, "test").unwrap();
+            let packet = ChatPacket::decode(&wire).unwrap();
+            let ChatRequest::SendToRoomById { room, extra, .. } = ChatRequest::from_packet(&packet).unwrap() else { panic!() };
+            assert_eq!((room, GunChatExtraInfo::decode(&extra).unwrap().weenie_flags), (82, 0));
+            let echo = ServerEvent::Chat(ChatMessage::RoomChat(RoomChat {
+                room, speaker: "Player".into(), text: "test".into(), extra,
+            }).to_packet().encode());
+            let display = state.receive(&echo).unwrap();
+            assert_eq!(display[0]["channel"], label);
+            assert_eq!(display[0]["kind"], kind);
+            state.reset();
+        }
+    }
+}
+
+#[test]
 fn malformed_table_preserves_valid_mapping_and_logout_clears_it() {
     let mut state = RoomChatState { turbine: true, ..Default::default() };
     state.receive(&assignment(0x8205001E, 0x1AF4, &[(GENERAL, 1)]));

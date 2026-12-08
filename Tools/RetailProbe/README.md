@@ -1,8 +1,8 @@
 # Retail reference probe
 
 This read-only tool executes `SetCGRDefaults`, `InqValidPhysTypeValues`, and
-`InqRaceSexInfoData` from
-the installed Legions DAT script library through the pinned AC2_Rusted VM. Its
+`InqRaceSexInfoData`, along with `InqAppliedAppearanceVDesc`, from
+the chosen DAT script library through the pinned AC2_Rusted VM. Its
 output is an independent reference for the Unreal character-generation port.
 It does not edit the DATs, server state, or reference checkout.
 
@@ -16,7 +16,9 @@ Run Unreal's `AC2.Retail.CharacterDefaults` automation test with
 `-AC2CharacterOracle=C:/dev/ac2e/Saved/retail-chargen-defaults.json` and the same
 `-AC2DatDir`. This compares every supported physique-choice list and initial
 choice for all ten race/sex profiles, including their randomized appearance and
-midpoint height/build, physics object, and held-object lists. The current Legions
+midpoint height/build, physics object, and held-object lists. It also compares
+the appearance table IDs, keys, and scalars for first, default, and last slider
+selections against the visual description returned by the native script. The current Legions
 script reports empty held-object lists for every avatar; the test preserves that
 result rather than inventing preview equipment. A missing reference is an error,
 not a skipped pass.

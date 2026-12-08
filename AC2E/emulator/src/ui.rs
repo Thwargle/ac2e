@@ -817,6 +817,15 @@ fn skill_graph(args: &mut Vec<u8>, skills: Option<&crate::skills::Book>, progres
     }
     graph(args, &skill_objects);
 }
+/// WM_Skill::11 installs new counters while retaining the client's trained-skill table.
+pub fn skill_counters(skills: &crate::skills::Book, progression: &crate::progression::Progression) -> Result<Vec<u8>, WorldError> {
+    let mut args = Vec::new();
+    let fields = [(u32::from(skills.available_credits(progression)), INT), (0, 0x82), (0, 0xcd),
+        (0, INT), (2, REF), (skills.untraining_id(), INT), (3, REF), (u32::MAX, REF)];
+    graph(&mut args, &[Object::interpreted(0x233, &fields), Object::native(1, &[0x02000000]),
+        Object::native(1, &[0x02000000])]);
+    script::private_call(0x82140011, &args)
+}
 pub fn skills_state(skills: &crate::skills::Book, progression: &crate::progression::Progression) -> Result<Vec<u8>, WorldError> {
     let mut args=Vec::new();
     skill_graph(&mut args, Some(skills), Some(progression));

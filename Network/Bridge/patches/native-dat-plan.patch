@@ -1,0 +1,21 @@
+diff --git a/crates/ac2-net/src/protocol/dat_event.rs b/crates/ac2-net/src/protocol/dat_event.rs
+--- a/crates/ac2-net/src/protocol/dat_event.rs
++++ b/crates/ac2-net/src/protocol/dat_event.rs
+@@ -80,7 +80,16 @@
+ }
+ 
+ fn ids(reader: &mut Reader<'_>) -> Result<Vec<u32>, ProtocolError> {
+-    (0..reader.count()?).map(|_| reader.u32()).collect()
++    // MissingIteration stores a flat array of 32-bit DIDs. A single retail
++    // patch can contain more than the generic gameplay list limit.
++    let count = reader.u32()? as usize;
++    if count > MAX_SET {
++        return Err(ProtocolError::Invalid("DAT record count"));
++    }
++    if count > reader.remaining() / 4 {
++        return Err(ProtocolError::Truncated);
++    }
++    (0..count).map(|_| reader.u32()).collect()
+ }
+ 
+ /// A queue-5 event from the server.

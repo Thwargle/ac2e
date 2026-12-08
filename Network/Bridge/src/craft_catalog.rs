@@ -218,6 +218,12 @@ impl Catalog {
         assert_eq!(rows[0]["flags"],0x200);
         assert_eq!(rows[1]["flags"],0x800);
         assert_eq!(rows[2]["flags"],0xc00);
+        let pkg=c.table_classes["Eff_ShardProtection"];
+        let effect=c.event(json!({"event":"status_effects","effects":[{"did":0x70000000u32 | pkg,"flags":0x51}]}));
+        let shard=&effect["effects"][0];
+        assert!(shard["name"].as_str().is_some_and(|s|!s.is_empty()), "{shard}");
+        assert!(shard["icon"].as_u64().is_some_and(|id|id!=0), "{shard}");
+        assert_eq!(shard["flags"],0x51);
         assert_eq!(rows[3],json!({"did":0x6fffffffu32,"flags":0}));
     }
     #[test]#[ignore="Requires AC2_CRAFT_DAT, stock or Icefire"]

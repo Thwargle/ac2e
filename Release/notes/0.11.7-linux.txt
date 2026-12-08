@@ -1,0 +1,5 @@
+AC2:Unreal 0.11.7 for Linux x86_64
+
+Opening chat captures the keyboard. You can type movement and shortcut keys in a message. Press Enter to send or Escape to cancel and regain control of your character.
+
+This release also updates Icefire login and character list loading, inventory and equipment display, and character creation colors for hair, skin, and clothing.

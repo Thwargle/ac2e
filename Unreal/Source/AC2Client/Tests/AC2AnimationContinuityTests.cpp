@@ -184,6 +184,49 @@ bool FAC2AnimationContinuityTest::RunTest(const FString&)
         Movement->CalcVelocity(1.f/60,0,false,1500);
         TestTrue(TEXT("First grounded physics step retains running speed despite stale air state"),FMath::IsNearlyEqual(Movement->Velocity.X,550.,.01));
     }
+    {
+        constexpr uint32 Room=0x03fd012b;
+        const FVector Spawn=AC2::BlockOrigin(Room>>16)+FVector(-31213.55,37432.68,-7335);
+        Mode->Stream->SetInteriorCell(Room);
+        const double End=FPlatformTime::Seconds()+30;
+        double Floor=0;
+        do {Mode->Stream->Tick(AC2::BlockOrigin(Room>>16));FPlatformProcess::Sleep(.001f);}
+        while(!Mode->InteriorFloorAt(Room,Spawn,250.,Floor) && FPlatformTime::Seconds()<End);
+        if(TestTrue(TEXT("Tumerok Sentinel spawn has an authored room floor"),Mode->InteriorFloorAt(Room,Spawn,250.,Floor)))
+        {
+            FAC2Network Net(Mode);
+            auto Sentinel=MakeUnique<FAC2Network::FObject>();
+            Sentinel->Placed=true;Sentinel->Cell=Room;
+            // The same localized Sentinel has different entity IDs in these DATs.
+            for(uint32 Entity:{0x470023b4u,0x4700158cu})
+            {
+                Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Entity);
+                const auto* Definition=Mode->CharacterCatalog.Items.Find(Entity);
+                if(Definition && Definition->Name==TEXT("Drudge Sentinel")){Sentinel->Entity=Entity;break;}
+            }
+            TestTrue(TEXT("Resolved Drudge Sentinel by its DAT name"),Sentinel->Entity!=0);
+            Sentinel->Goal=FVector(Spawn.X,Spawn.Y,Floor-110.);
+            double OtherFloor;
+            TestFalse(TEXT("A missing cell cannot borrow the adjacent room floor"),
+                Mode->InteriorFloorAt(0x03fdfffe,Sentinel->Goal,250.,OtherFloor));
+            TestFalse(TEXT("Floor correction respects its vertical bound"),
+                Mode->InteriorFloorAt(Room,Sentinel->Goal,50.,OtherFloor));
+            Player->SetActorLocation(Spawn+FVector(200,0,100));
+            auto Visual=MakeShared<FJsonObject>();Visual->SetNumberField(TEXT("did"),0x1f000036);
+            Net.ApplyVisual(*Sentinel,Visual,false);
+            auto* O=Sentinel.Get();Net.Objects.Add(TEXT("sentinel"),MoveTemp(Sentinel));
+            AddInfo(FString::Printf(TEXT("Shelter Sentinel %08X: DAT NPC %d, ground body %d, room floor %.1f cm"),
+                O->Entity,O->NativeGroundNPC,O->GroundedBody,Floor));
+            TestTrue(TEXT("Native Sentinel follows the floor without an AC2E namespace"),O->FollowsGround());
+            Net.Tick(.05f);
+            if(TestTrue(TEXT("Sentinel body loaded"),O->Body.IsValid()))
+            {
+                const FVector Feet=O->Body->GetComponentTransform().TransformPosition(FVector(0,0,O->FootZ));
+                TestTrue(TEXT("Buried Sentinel stands on its own room floor"),FMath::IsNearlyEqual(Feet.Z,Floor+2.,.5));
+                TestTrue(TEXT("Floor correction preserves the network pose"),O->Actor->GetActorLocation().Equals(O->Goal,.01));
+            }
+        }
+    }
     Mode->Stream.Reset();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2NetworkPresentationTest,"AC2.Network.CorpseAndMissilePresentation",

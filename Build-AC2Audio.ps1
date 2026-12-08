@@ -15,7 +15,7 @@ $referenceHead=& git -C (Join-Path $PSScriptRoot 'References/AC2_Rusted') rev-pa
 if($LASTEXITCODE -ne 0 -or $referenceHead -ne 'bcf67b4b9ac3ee9eb429d68ba6766cfce47c5a25'){throw 'AC2_Rusted reference does not match the supported audio revision.'}
 $reference=Join-Path $PSScriptRoot 'References/AC2_Rusted'
 $ambientPatch=Join-Path $PSScriptRoot 'Audio/Bridge/patches/ambient-reentry.patch'
-& git -C $reference apply --reverse --check $ambientPatch 2>$null
+& git -C $reference apply --reverse --check --quiet $ambientPatch
 if($LASTEXITCODE -ne 0){
     & git -C $reference apply --check $ambientPatch
     if($LASTEXITCODE -ne 0){throw 'Ambient audio patch conflicts with local reference changes.'}

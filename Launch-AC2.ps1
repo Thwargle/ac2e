@@ -61,6 +61,7 @@ if (!$SkipBuild) {
 }
 if (!$SkipBuild) {
     & (Join-Path $PSScriptRoot 'Build-AC2Audio.ps1')
+    if ($Mode -eq 'Play') { & (Join-Path $PSScriptRoot 'Build-AC2Network.ps1') -BridgeOnly }
     & $build AC2UnrealEditor Win64 Development "-Project=$project" -WaitMutex -NoHotReloadFromIDE
     if ($LASTEXITCODE -ne 0) { throw "AC2 editor build failed ($LASTEXITCODE)." }
 }
@@ -80,9 +81,9 @@ if ($Mode -eq 'Inspect') {
 $materialRoot = Join-Path $PSScriptRoot 'Unreal/Content/AC2/Materials'
 $missingMaterials = @('M_AC2Opaque','M_AC2Cutout','M_AC2Sky','M_AC2SkyAlpha','M_AC2SkyAdd','M_AC2Water','M_AC2Far','M_AC2Particle','M_AC2SceneryAlpha','M_AC2SceneryAdd','M_AC2ParticleAdd','M_AC2Grass','M_AC2UIOpaque','M_AC2UICutout','M_AC2UIAlpha','M_AC2UIAdd') | Where-Object { !(Test-Path -LiteralPath (Join-Path $materialRoot ($_ + '.uasset'))) }
 $materialVersion = Join-Path $materialRoot 'template-version.txt'
-$missingMaterials += @('M_AC2Terrain','M_AC2Capture','M_AC2FrameBuffer','M_AC2FrameBufferOneSided') | Where-Object { !(Test-Path -LiteralPath (Join-Path $materialRoot ($_ + '.uasset'))) }
+$missingMaterials += @('M_AC2Terrain','M_AC2TerrainTiled','M_AC2Capture','M_AC2FrameBuffer','M_AC2FrameBufferOneSided') | Where-Object { !(Test-Path -LiteralPath (Join-Path $materialRoot ($_ + '.uasset'))) }
 $needsMaterialUpdate = !(Test-Path -LiteralPath $materialVersion)
-if (!$needsMaterialUpdate) { $needsMaterialUpdate = (Get-Content -LiteralPath $materialVersion -Raw).Trim() -ne '46' }
+if (!$needsMaterialUpdate) { $needsMaterialUpdate = (Get-Content -LiteralPath $materialVersion -Raw).Trim() -ne '48' }
 $missingMaterials += @('M_AC2OpaqueAnisotropic','M_AC2OpaqueAnisotropicTwoSided','M_AC2UIOpaqueAnisotropic','M_AC2UIOpaqueAnisotropicTwoSided','M_AC2SceneryAlphaAnisotropic','M_AC2SceneryAlphaAnisotropicOneSided','M_AC2UIAlphaAnisotropic','M_AC2UIAlphaAnisotropicOneSided') | Where-Object { !(Test-Path -LiteralPath (Join-Path $materialRoot ($_ + '.uasset'))) }
 $missingMaterials += @('M_AC2OpaqueTwoSided','M_AC2CutoutOneSided','M_AC2SceneryAlphaOneSided','M_AC2SceneryAddOneSided','M_AC2UIOpaqueTwoSided','M_AC2UICutoutOneSided','M_AC2UIAlphaOneSided','M_AC2UIAddOneSided') | Where-Object { !(Test-Path -LiteralPath (Join-Path $materialRoot ($_ + '.uasset'))) }
 if ($missingMaterials -or $needsMaterialUpdate) {
@@ -103,7 +104,7 @@ $loginTicket=''
 if($Online -or $NetworkSmoke -or $LoginSmoke -or $DirectLogin -or $AccountUrl -or $PSBoundParameters.ContainsKey('Server')) {
     $Online=$true
     $bridge=Join-Path $PSScriptRoot 'Network/Bridge/target/release/ac2-network-bridge.exe'
-    if(!(Test-Path -LiteralPath $bridge)){ & (Join-Path $PSScriptRoot 'Build-AC2Network.ps1') }
+    if(!(Test-Path -LiteralPath $bridge)){ & (Join-Path $PSScriptRoot 'Build-AC2Network.ps1') -BridgeOnly }
     if($AccountUrl){
         $uri=[Uri]$AccountUrl
         if(!$uri.IsAbsoluteUri -or ($uri.Scheme -ne 'https' -and !($uri.Scheme -eq 'http' -and $uri.IsLoopback)) -or $uri.UserInfo){throw 'Account login requires HTTPS (HTTP is allowed only on loopback).'}

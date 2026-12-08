@@ -1,5 +1,6 @@
 #include "AC2GameUI.h"
 #include "AC2Audio.h"
+#include "AC2TextureDetail.h"
 #include "AC2GameMode.h"
 #include "AC2Explorer.h"
 #include "Camera/CameraComponent.h"
@@ -49,7 +50,10 @@ const FSetting Settings[]={
     {TEXT("Instant shortcut scrolling"),1,0,1,1,true},
     {TEXT("Shortcut numbers"),1,0,1,1,true},
     {TEXT("Shortcut bar height"),1,1,5,1,false},
-    {TEXT("Auto target"),1,0,1,1,true}
+    {TEXT("Auto target"),1,0,1,1,true},
+    {TEXT("Texture Detail"),4,0,4,1,false},
+    {TEXT("Trilinear Filtering"),1,0,1,1,true},
+    {TEXT("Anisotropic Filtering"),1,0,1,1,true}
 };
 // Native GameplayOptionsProfile bits (gmCharacterUI / ggmCWInterface).
 struct FGameOptionBit {int32 Row;uint32 Bit;};
@@ -63,7 +67,7 @@ bool IsServerOption(int32 Row)
 uint32 T(const TCHAR* V){return FAC2UILayout::Token(V);}
 TArray<int32> OptionRows(int32 Tab)
 {
-    if(Tab==1)return {0,1,2,3,4,5,6,7,8,9,13,14,15,16,17,18};
+    if(Tab==1)return {35,36,37,0,7,8,9,4,5,6,1,2,3,13,14,15,16,17,18};
     if(Tab==2)return {10,11,34,19,20,21,22,23,24,25,26,27,28,29,32,30,31,33};
     if(Tab==3)return {12};
     return {};
@@ -165,6 +169,8 @@ void SAC2GameUI::RestoreOptions()
     auto* PC=Mode->GetWorld()->GetFirstPlayerController();
     if(auto* P=PC?Cast<AAC2Explorer>(PC->GetPawn()):nullptr)
     {P->Camera->SetFieldOfView(AppliedOptions[0]);P->MouseSensitivity=AppliedOptions[1];P->InvertMouse=AppliedOptions[2]>.5;P->SetCameraDistance(AppliedOptions[3]);}
+    if (!TestingOptions)
+        UAC2TextureDetail::SetPreferences(FMath::RoundToInt(AppliedOptions[TextureDetailRow]), AppliedOptions[36]>.5, AppliedOptions[37]>.5);
     HealthNumbers=AppliedOptions[10]>.5;VigorNumbers=AppliedOptions[11]>.5;
     DamageNumbers=AppliedOptions[19]>.5;ThirdPartyDamage=AppliedOptions[20]>.5;
     ThirdPartyDamageRange=AppliedOptions[21];ShowObjectNames=AppliedOptions[22]>.5;
@@ -244,25 +250,31 @@ void SAC2GameUI::BuildOptions()
     {
         if (const auto* Help = Native.Find(TEXT("AssistanceButton")))
         {
-            // Add a fourth command using the DAT button and caption templates.
+            // Use the same native artwork and spacing as the three DAT commands.
             const auto* Leave = Native.Find(TEXT("LeaveButton"));
             const auto* Quit = Native.Find(TEXT("QuitButton"));
             if (Leave && Quit)
             {
-                const FIntRect Rect = Help->Rect + FIntPoint(0, Quit->Rect.Min.Y - Leave->Rect.Min.Y);
-                constexpr uint32 ButtonTemplate = 0x7e781723, CaptionTemplate = 0x2f6e2a3f;
-                const uint32 Id = T(TEXT("KeyBindingsButton"));
-                TGuardValue<uint32> Hover(Native.Hovered, Native.Hovered == Id ? ButtonTemplate : Native.Hovered);
-                TGuardValue<uint32> Press(Native.Pressed, Native.Pressed == Id ? ButtonTemplate : Native.Pressed);
-                const int32 Start = Native.Nodes.Num();
-                if (Native.Template(0x22000001, ButtonTemplate, Rect, Page) && Native.Nodes.IsValidIndex(Start))
-                {
-                    Native.Nodes[Start].Id = Id;
-                    const int32 Caption = Native.Nodes.Num();
-                    if (Native.Template(0x22000001, CaptionTemplate, Rect, Page, Id) && Native.Nodes.IsValidIndex(Caption))
-                        Native.Nodes[Caption].Text = TEXT("Key Bindings");
-                    Bind(TEXT("KeyBindingsButton"), TEXT("OptionsKeys"));
-                }
+                const FIntRect Base = Help->Rect;
+                const int32 Spacing = Quit->Rect.Min.Y - Leave->Rect.Min.Y;
+                auto AddCommand = [&](int32 Row, const TCHAR* Button, const TCHAR* CaptionText, const TCHAR* Action) {
+                    const FIntRect Rect = Base + FIntPoint(0, Row * Spacing);
+                    constexpr uint32 ButtonTemplate = 0x7e781723, CaptionTemplate = 0x2f6e2a3f;
+                    const uint32 Id = T(Button);
+                    TGuardValue<uint32> Hover(Native.Hovered, Native.Hovered == Id ? ButtonTemplate : Native.Hovered);
+                    TGuardValue<uint32> Press(Native.Pressed, Native.Pressed == Id ? ButtonTemplate : Native.Pressed);
+                    const int32 Start = Native.Nodes.Num();
+                    if (Native.Template(0x22000001, ButtonTemplate, Rect, Page) && Native.Nodes.IsValidIndex(Start))
+                    {
+                        Native.Nodes[Start].Id = Id;
+                        const int32 Caption = Native.Nodes.Num();
+                        if (Native.Template(0x22000001, CaptionTemplate, Rect, Page, Id) && Native.Nodes.IsValidIndex(Caption))
+                            Native.Nodes[Caption].Text = CaptionText;
+                        Bind(Button, Action);
+                    }
+                };
+                AddCommand(1,TEXT("KeyBindingsButton"),TEXT("Key Bindings"),TEXT("OptionsKeys"));
+                AddCommand(2,TEXT("GraphicsButton"),TEXT("Graphics"),TEXT("OptionsTab1"));
             }
         }
         Bind(TEXT("LeaveButton"),TEXT("Logout"));Bind(TEXT("QuitButton"),TEXT("Quit"));Bind(TEXT("AssistanceButton"),TEXT("Help"));
@@ -288,11 +300,16 @@ void SAC2GameUI::BuildOptions()
         if(I==31)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_ShortcutInstaScroll")));
         if(I==32)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_ShortcutNumbersText")));
         if(I==34)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_AutoTargetText")));
-        if(I==33){
-            Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_ShortcutHeight")));
+        const bool Choice = I==33 || I==TextureDetailRow;
+        if (I>=TextureDetailRow) {
+            const TCHAR* Keys[]={TEXT("ID_Graphics_TextureDetail"),TEXT("ID_Graphics_TrilinearFiltering"),TEXT("ID_Graphics_AnisotropicFiltering")};
+            Native.Text.Add(T(TEXT("OptionText")),Native.Localized(T(Keys[I-TextureDetailRow]),0x250007c6));
+        }
+        if(Choice){
+            if(I==33)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_ShortcutHeight")));
             const auto* Menu=Layout.Find(TEXT("DropDownMenu"));
-            Native.Text.Add(Attribute(Menu,TEXT("selection_display")),ShortcutHeightLabel(int32(OptionValues[I])));
-            Native.States.Add(T(TEXT("DropDownMenu")),T(OpenOptionChoice==33?TEXT("open"):TEXT("closed")));
+            Native.Text.Add(Attribute(Menu,TEXT("selection_display")),I==33?ShortcutHeightLabel(int32(OptionValues[I])):TextureDetailLabel(int32(OptionValues[I])));
+            Native.States.Add(T(TEXT("DropDownMenu")),T(OpenOptionChoice==I?TEXT("open"):TEXT("closed")));
         }
         if(I==17){const TCHAR* Names[]={TEXT("Fun"),TEXT("None"),TEXT("Low"),TEXT("Normal")};
             Native.Text.Add(T(TEXT("OptionText")),FString::Printf(TEXT("Blood effects: %s"),Names[FMath::Clamp(int32(OptionValues[I])-1,0,3)]));}
@@ -312,22 +329,23 @@ void SAC2GameUI::BuildOptions()
             // OnMouseMove already resolves the shared native ID; restrict it by row.
             if(SavedHover==T(Control) && Row.Contains(FIntPoint(Mouse.X,Mouse.Y)))Native.Hovered=T(Control);
         }
-        Native.Template(0x22000001,I==33?TEXT("OptionDropDown"):S.Check?TEXT("OptionCheckbox"):TEXT("OptionSlider"),Row,List);
+        Native.Template(0x22000001,Choice?TEXT("OptionDropDown"):S.Check?TEXT("OptionCheckbox"):TEXT("OptionSlider"),Row,List);
         Native.Hovered=SavedHover;Native.Pressed=SavedPress;
         for(int32 J=Before;J<Native.Nodes.Num();++J)
         {
             const auto& N=Native.Nodes[J];
             if(N.Clip.IsEmpty())continue;
-            if(I==33 && N.Id==T(TEXT("DropDownMenu"))){
+            if(Choice && N.Id==T(TEXT("DropDownMenu"))){
                 OptionChoiceAnchor=N.Clip;
-                const FName Key(TEXT("OptionChoice33"));Buttons.Add(Key,FSlateRect(N.Clip.Min.X,N.Clip.Min.Y,N.Clip.Max.X,N.Clip.Max.Y));ButtonActions.Add(Key,Key);
-                Hints.Add(Key,Native.Localized(TEXT("ID_Option_ShortcutHeight_Help")));
+                const FName Key(*FString::Printf(TEXT("OptionChoice%d"),I));Buttons.Add(Key,FSlateRect(N.Clip.Min.X,N.Clip.Min.Y,N.Clip.Max.X,N.Clip.Max.Y));ButtonActions.Add(Key,Key);
+                Hints.Add(Key,I==33?Native.Localized(TEXT("ID_Option_ShortcutHeight_Help")):Native.Localized(T(TEXT("ID_Graphics_TextureDetail_Help")),0x250007c6));
             }
             if(N.Id==T(TEXT("SliderBar")))OptionSliders.Add(I,FSlateRect(N.Clip.Min.X,N.Clip.Min.Y,N.Clip.Max.X,N.Clip.Max.Y));
             if(N.Id==T(TEXT("CheckboxButton"))||N.Id==T(TEXT("SliderRight"))||N.Id==T(TEXT("SliderLeft")))
             {
                 FName Action(*(FString(N.Id==T(TEXT("SliderLeft"))?TEXT("OptionMinus"):TEXT("OptionPlus"))+FString::FromInt(I)));
                 Buttons.Add(Action,FSlateRect(N.Clip.Min.X,N.Clip.Min.Y,N.Clip.Max.X,N.Clip.Max.Y));ButtonActions.Add(Action,Action);
+                if(I==36 || I==37)Hints.Add(Action,Native.Localized(T(I==36?TEXT("ID_Graphics_TrilinearFiltering_Help"):TEXT("ID_Graphics_AnisotropicFiltering_Help")),0x250007c6));
                 if(I==30)Hints.Add(Action,TEXT("Hold Shift while dragging to move or remove a locked shortcut. New shortcuts can still be added."));
                 if(I==31)Hints.Add(Action,TEXT("When off, the hotbar scrolls smoothly between pages."));
                 if(I==32)Hints.Add(Action,Native.Localized(TEXT("ID_Option_ShortcutNumbersText_Help")));

@@ -453,23 +453,33 @@ bool FAC2WorldPropTest::RunTest(const FString&)
     GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
     {
         FAC2AssetLibrary Assets;FString Error;
-        TestTrue(TEXT("DAT assets"),Assets.Open(AC2::ResolveDatDirectory(TEXT("")),Error));
-        for(uint32 Visual:{0x1f00059cu,0x1f0005a4u,0x1f0005a8u,0x1f0002a6u,0x1f0004f8u,0x1f000063u,0x1f00058eu,0x1f00058cu,0x1f00058du,0x1f0002beu})
+        const FString Directory=AC2::ResolveDatDirectory(TEXT(""));
+        TestTrue(TEXT("DAT assets"),Assets.Open(Directory,Error));
+        FAC2CharacterCatalog Catalog;
+        TestTrue(TEXT("Native item catalog"),Catalog.Open(Directory,Error));
+        Catalog.LoadNetworkItem(Directory,0x47001582);
+        const bool Legions=Catalog.Items.FindRef(0x47001582).Name==TEXT("Menhir Glyph");
+        // Identical items have different visual and entity IDs in the two DAT sets.
+        const TArray<uint32> Visuals=Legions
+            ? TArray<uint32>{0x1f00059c,0x1f0005a4,0x1f0005a8,0x1f0002a6,0x1f0004f8,0x1f000063,0x1f00058e,0x1f00058c,0x1f00058d,0x1f0002be}
+            : TArray<uint32>{0x1f000697,0x1f0006a0,0x1f0006a4,0x1f0002a6,0x1f000744,0x1f000063,0x1f0006c8,0x1f000696,0x1f0006c6,0x1f0002be};
+        for(uint32 Visual:Visuals)
         {
             const auto Icons=Assets.IconLayers(Visual);
             TestTrue(FString::Printf(TEXT("Native armor/quest/weapon icon %08X"),Visual),
                 !Icons.IsEmpty() && Icons.ContainsByPredicate([](const auto& I){return I.Image && I.Image!=0x4100034b;}));
             for(const auto& I:Icons){TestNotNull(TEXT("Native icon texture"),Assets.Texture(I.Image));AddInfo(FString::Printf(TEXT("Icon %08X layer=%u image=%08X tint=%08X"),Visual,I.Layer,I.Image,I.Color));}
         }
-        FAC2CharacterCatalog Catalog;
-        TestTrue(TEXT("Native item catalog"),Catalog.Open(AC2::ResolveDatDirectory(TEXT("")),Error));
-        Catalog.LoadNetworkItem(AC2::ResolveDatDirectory(TEXT("")),0x47001582);
-        const auto* Glyph=Catalog.Items.Find(0x47001582);
+        const uint32 GlyphId=Legions?0x47001582:0x47001aed;
+        Catalog.LoadNetworkItem(Directory,GlyphId);
+        const auto* Glyph=Catalog.Items.Find(GlyphId);
         TestTrue(TEXT("Quest item without layered artwork has an entity icon"),Glyph && Glyph->Icon && Assets.Texture(Glyph->Icon));
         if(Glyph){TestEqual(TEXT("Menhir native icon"),Glyph->Icon,0x41003418u);TestEqual(TEXT("Localized Menhir name"),Glyph->Name,FString(TEXT("Menhir Glyph")));}
-        Catalog.LoadNetworkItem(AC2::ResolveDatDirectory(TEXT("")),0x47001745);
-        const auto* Potion=Catalog.Items.Find(0x47001745);
-        TestTrue(TEXT("Potion native fallback icon"),Potion && Potion->Icon==0x41006f81 && Assets.Texture(Potion->Icon));
+        const uint32 PotionId=Legions?0x47001745:0x47000b3e;
+        Catalog.LoadNetworkItem(Directory,PotionId);
+        const auto* Potion=Catalog.Items.Find(PotionId);
+        TestTrue(TEXT("Potion native fallback icon"),Potion && Potion->Name==TEXT("Mucor Mushroom Health Potion") &&
+            Potion->Icon==(Legions?0x41006f81u:0x41007c49u) && Assets.Texture(Potion->Icon));
         auto* Actor=World->SpawnActor<AActor>();auto* Root=NewObject<USceneComponent>(Actor);
         Actor->SetRootComponent(Root);Root->RegisterComponent();
         TestTrue(TEXT("Fountain visual"),Assets.DrawModel(0x1f00002d,Actor,Root));
@@ -497,7 +507,7 @@ bool FAC2WorldPropTest::RunTest(const FString&)
         Actor->Destroy();
         FAC2AssetLibrary NPC;NPC.Open(AC2::ResolveDatDirectory(TEXT("")),Error);
         Actor=World->SpawnActor<AActor>();Root=NewObject<USceneComponent>(Actor);Actor->SetRootComponent(Root);Root->RegisterComponent();
-        TestTrue(TEXT("Shelter Lieutenant native visual"),NPC.DrawModel(0x1f000d75,Actor,Root));
+        TestTrue(TEXT("Shelter Lieutenant native visual"),NPC.DrawModel(Legions?0x1f000d75:0x1f000ef9,Actor,Root));
         const auto Feet=NPC.ModelBounds(0x81000001);
         AddInfo(FString::Printf(TEXT("Lieutenant feet=%s gravity=%d hover=%g"),*Feet.ToString(),NPC.MotionData().Values(AC2Motion::Ground).Gravity,NPC.MotionData().Values(AC2Motion::Ground).Hover));
         TestTrue(TEXT("Lieutenant has a native foot plane"),Feet.IsValid!=0);

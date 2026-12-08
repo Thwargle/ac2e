@@ -2,6 +2,9 @@
 #include "AC2WorldStream.h"
 #include "AC2WorldGrid.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "RHI.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -61,6 +64,48 @@ bool FAC2DungeonShadowTest::RunTest(const FString&)
         AddInfo(FString::Printf(TEXT("Shadow ownership remained stable at %d native light positions"),Lights.Num()));
         return true;
     }));
+    if(!GUsingNullRHI)
+    {
+        auto* View=NewObject<USceneCaptureComponent2D>(Camera);
+        Camera->AddInstanceComponent(View);
+        View->SetupAttachment(Camera->GetRootComponent());
+        View->bCaptureEveryFrame=false;
+        View->bCaptureOnMovement=false;
+        View->bAlwaysPersistRenderingState=true;
+        View->CaptureSource=ESceneCaptureSource::SCS_FinalColorLDR;
+        View->RegisterComponent();
+        auto* Target=NewObject<UTextureRenderTarget2D>(Camera);
+        Target->InitCustomFormat(2560,1440,PF_B8G8R8A8,false);
+        View->TextureTarget=Target;
+        // Exercise the native landing room and the adjacent Sentinel encounter
+        // with the same viewport size as the player report.
+        for(uint32 Room:{0x03fd011du,0x03fd012bu})
+        {
+            ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this,Stream,Room,Camera](){
+                Stream->SetInteriorCell(Room);
+                FVector Position;
+                if(TestTrue(TEXT("Camera has a walkable shelter floor"),Stream->CellPosition(Room,Position)))
+                    Camera->SetActorLocation(Position+FVector(0,0,45));
+                return true;
+            }));
+            for(float Yaw:{0.f,90.f,180.f,270.f})
+            {
+                ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([World,View,Yaw](){
+                    View->SetWorldRotation(FRotator(-5,Yaw,0));
+                    World->SendAllEndOfFrameUpdates();
+                    View->CaptureScene();
+                    return true;
+                }));
+                ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(.15f));
+            }
+            ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this,Target](){
+                TArray<FColor> Pixels;
+                if(TestTrue(TEXT("Read rendered shelter room"),Target->GameThread_GetRenderTargetResource()->ReadPixels(Pixels)))
+                    TestTrue(TEXT("Shelter capture contains lit geometry"),Pixels.ContainsByPredicate([](FColor C){return C.R>8 || C.G>8 || C.B>8;}));
+                return true;
+            }));
+        }
+    }
     ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([Stream,World](){
         Stream->Shutdown();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
     }));

@@ -39,7 +39,7 @@ bool FAC2OptionsTest::RunTest(const FString&)
             TestEqual(TEXT("Selected tab artwork updates in the same rebuild"),UI->Native.Find(TEXT("ClientTab"))->State,T(TEXT("open")));
             TestEqual(TEXT("Unselected tab artwork is closed"),UI->Native.Find(TEXT("CommandTab"))->State,T(TEXT("closed")));
             TestEqual(TEXT("Rows use the native template height"),UI->OptionRowHeight,33);
-            TestEqual(TEXT("Content determines scrolling instead of a fixed row cap"),UI->OptionsMaxScroll,16*33-UI->OptionsList.Height());
+            TestEqual(TEXT("Content determines scrolling instead of a fixed row cap"),UI->OptionsMaxScroll,19*33-UI->OptionsList.Height());
             TestFalse(TEXT("Unchanged tab cannot apply"),UI->Buttons.Contains(TEXT("ApplyButton")));
             TestFalse(TEXT("Unchanged tab cannot recall"),UI->Buttons.Contains(TEXT("RecallButton")));
             const int32 Top=UI->OptionsThumb.Min.Y;

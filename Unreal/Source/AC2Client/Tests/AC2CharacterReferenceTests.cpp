@@ -70,6 +70,34 @@ bool FAC2CharacterReferenceTest::RunTest(const FString&)
             TestEqual(Label + TEXT(" initial value matches SetCGRDefaults"), Value, float(C->GetNumberField(TEXT("value"))));
             if (!Values.IsEmpty()) TestEqual(Label + TEXT(" initial index matches script"), Index, C->GetIntegerField(TEXT("index")));
         }
+        // InqAppliedAppearanceVDesc is the description consumed by the native creator.
+        const TArray<TSharedPtr<FJsonValue>>* Samples;
+        if (Ref->TryGetArrayField(TEXT("appearance"),Samples))
+        {
+            for (const auto& SampleValue : *Samples)
+            {
+                const auto& Sample=SampleValue->AsObject();
+                const FString Selection=Sample->GetStringField(TEXT("selection"));
+                auto Chosen=Draft.Appearance;
+                if (Selection!=TEXT("default"))
+                    for (auto& Choice:Chosen) Choice.Value=Selection==TEXT("first")?0:Avatar->Choices[Choice.Key].Num()-1;
+                const auto Keys=Avatar->Resolve(Chosen);
+                int32 Expected=0;
+                for (const auto& TableValue:Sample->GetArrayField(TEXT("global")))
+                {
+                    const auto& Table=TableValue->AsArray();
+                    for (const auto& Entry:Table[1]->AsArray())
+                    {
+                        const auto& Pair=Entry->AsArray();
+                        const uint32 TableId=uint32(Table[0]->AsNumber()), Key=uint32(Pair[0]->AsNumber());
+                        TestTrue(FString::Printf(TEXT("Race %u sex %u %s table %08X key %08X"),Race,Sex,*Selection,TableId,Key),
+                            Keys.ContainsByPredicate([&](const auto& A){return !A.PartGroup && A.Table==TableId && A.Key==Key && A.Value==float(Pair[1]->AsNumber());}));
+                        ++Expected;
+                    }
+                }
+                TestEqual(TEXT("All and only the retail appearance keys are applied"),Keys.Num(),Expected);
+            }
+        }
         // A tab-scoped randomization must not reset another tab or body scale.
         auto Clothes = Draft;
         auto TabRandom = Random;

@@ -270,26 +270,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut defaults = result.phys_type_values();
             defaults.sort_by_key(|(kind, _)| *kind);
             let mut choices = Vec::new();
+            let mut first = result.clone();
+            let mut last = result.clone();
             for (kind, value) in defaults {
                 // The pinned wrapper pushes arguments in declaration order.
                 // Retail CallIFun_InqValidPhysTypeValues pushes kind, sex, race
                 // (admin 7148 and Legions 7160), so compensate at this boundary.
                 let (_, values) = chargen::valid_phys_type_values(vm, kind, sex, race)
                     .ok_or("Valid-physique-values script failed")?;
+                if let (Some(low), Some(high)) = (values.first(), values.last()) {
+                    first.set_phys_type_value(kind, *low);
+                    last.set_phys_type_value(kind, *high);
+                }
                 let index = values.iter().position(|v| v.to_bits() == value.to_bits());
                 choices.push(json!({"kind": kind, "value": value,
                     "index": index, "count": values.len(), "values": values}));
             }
             let info = race_info.iter().find(|(key, _)| *key == race | sex)
                 .map(|(_, info)| info).ok_or("Race/sex info missing")?;
-            avatars.push(json!({"race": race, "sex": sex, "choices": choices,
+            let mut appearance = Vec::new();
+            for (name, draft) in [("first", &first), ("default", &result), ("last", &last)] {
+                let (_, visual) = chargen::applied_appearance(vm, Default::default(), draft, u32::MAX)
+                    .ok_or("Cannot run InqAppliedAppearanceVDesc")?;
+                if visual.global.appearance.is_empty() { return Err("No appearance keys returned".into()); }
+                appearance.push(json!({"selection":name,"global":visual.global.appearance}));
+            }
+            avatars.push(json!({"race": race, "sex": sex, "choices": choices, "appearance": appearance,
                 "physics": info.phys_obj_did, "held_objects": info.obj_in_loc}));
         }
     }
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
-            "source": "DAT SetCGRDefaults / InqValidPhysTypeValues via pinned AC2_Rusted VM",
+            "source": "DAT SetCGRDefaults / InqValidPhysTypeValues / InqAppliedAppearanceVDesc via pinned AC2_Rusted VM",
             "avatars": avatars
         }))?
     );

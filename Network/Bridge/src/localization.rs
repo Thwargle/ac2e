@@ -74,6 +74,24 @@ fn visit(v:&mut Value,tables:&StoreStringTables,depth:usize){
     }
     #[test]
     #[ignore="Requires AC2_LOCALIZATION_DAT pointing to a stock or Icefire installation"]
+    fn selected_dat_renders_native_tell_receipt_and_emote() {
+        let renderer = Localization::load(&std::env::var("AC2_LOCALIZATION_DAT").unwrap());
+        for (key, name_var, text_var, body, expected) in [
+            (0x47b869af, 0x1c069478, 0x9b4e3800, "Hello, Ω!", "You tell Other Player, \"Hello, Ω!\""),
+            (0x9222ab42, 0x9d066c50, 0x2b367d48, "waves hello", "Other Player waves hello"),
+        ] {
+            let nested = |value: &str| StringVariable::Nested(Box::new(StringInfo {
+                literal: Some(value.to_owned()), ..Default::default()
+            }));
+            let info = StringInfo { table_id: 0x25000002, string_id: key,
+                variables: vec![(name_var,nested("Other Player")), (text_var,nested(body))], ..Default::default() };
+            let line = renderer.event(crate::events::string(&info));
+            assert_eq!(line["resolved"].as_str().map(str::trim_end), Some(expected));
+        }
+    }
+
+    #[test]
+    #[ignore="Requires AC2_LOCALIZATION_DAT pointing to a stock or Icefire installation"]
     fn selected_dat_renders_chat_and_numeric_examination_variables(){
         use ac2_db::StringTables;
         let renderer=Localization::load(&std::env::var("AC2_LOCALIZATION_DAT").unwrap());

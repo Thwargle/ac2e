@@ -633,7 +633,7 @@ impl Store {
         let (items,changes,quests)=crate::shelter::plan(&c.quests,&c.inventory,command,first)?;
         let (inventory,progression)=if items.is_empty() && changes.is_empty() {(c.inventory.clone(),c.progression.clone())}
             else {crate::player_transaction::candidate(&c.inventory,&c.progression,&items,&changes,Some(first))?};
-        self.append_record(&format!("s1\t{id}\t{}\t{first}",command.encode()))?;
+        self.append_record(&format!("s2\t{id}\t{}\t{first}",command.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=inventory;c.progression=progression;c.quests=quests;
         if command==crate::quests::Command::ShelterGlyph {self.positions.insert(id,crate::shelter::VAULT);self.positions_dirty=true;}
         Ok(())
@@ -1712,14 +1712,18 @@ fn decode_journal_collect(
             character.progression = progression;
             continue;
         }
-        if fields.len()==4 && fields[0]=="s1" {
+        if fields.len()==4 && matches!(fields[0], "s1" | "s2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Shelter owner"))?;
             let command=crate::quests::Command::decode(fields[2]).map_err(io::Error::other)?;
             let first=fields[3].parse::<u64>().map_err(|_|invalid("Shelter item identity"))?;
             let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Item identity exhausted"))?;
             if first!=expected {return Err(invalid("Shelter item sequence"));}
             let c=records.get_mut(&id).filter(|c|!c.deleted && c.progression.alive()).ok_or_else(||invalid("Shelter owner unavailable"))?;
-            let (items,changes,quests)=crate::shelter::plan(&c.quests,&c.inventory,command,first)?;
+            let (items,mut changes,mut quests)=crate::shelter::plan(&c.quests,&c.inventory,command,first)?;
+            if fields[0] == "s1" && command == crate::quests::Command::ShelterAdvance {
+                changes.clear();
+                quests.advance_xp_paid = false;
+            }
             if !items.is_empty() || !changes.is_empty() {
                 (c.inventory,c.progression)=crate::player_transaction::candidate(&c.inventory,&c.progression,&items,&changes,Some(first))?;
             }
@@ -2583,8 +2587,13 @@ mod tests {
     }
     #[test]
     fn shelter_exchanges_replay_without_duplicate_rewards_or_lost_travel() {
+        check_shelter_reward_replay(false);
+        check_shelter_reward_replay(true);
+    }
+
+    fn check_shelter_reward_replay(legacy_advance: bool) {
         use crate::{quests::Command as Q,inventory::Command as I,shelter};
-        let dir=std::env::temp_dir().join(format!("ac2-shelter-{}",std::process::id()));
+        let dir=std::env::temp_dir().join(format!("ac2-shelter-{}-{legacy_advance}",std::process::id()));
         let final_state;
         {
             let mut s=Store::open(&dir).unwrap();let c=s.create_native("local",&request("Shelter Hero")).unwrap();
@@ -2599,7 +2608,18 @@ mod tests {
             let id=s.next_item_id().unwrap();s.inventory_command("local",c.id,I::Grant(shelter::item(shelter::GLYPH,id,3).unwrap())).unwrap();
             s.shelter_exchange("local",c.id,Q::ShelterGlyph).unwrap();
             assert_eq!(s.placement(c.id),Some(shelter::VAULT));
-            s.shelter_exchange("local",c.id,Q::ShelterAdvance).unwrap();s.shelter_exchange("local",c.id,Q::ShelterComplete).unwrap();
+            if legacy_advance {
+                let first = s.next_item_id().unwrap();
+                s.append_record(&format!("s1\t{}\t{}\t{first}", c.id, Q::ShelterAdvance.encode())).unwrap();
+            } else {
+                s.shelter_exchange("local", c.id, Q::ShelterAdvance).unwrap();
+            }
+            drop(s);
+            let mut s=Store::open(&dir).unwrap();
+            assert_eq!(s.characters[&c.id].quests.shelter_phase(), 6);
+            assert_eq!(s.characters[&c.id].progression.xp, if legacy_advance { 40 } else { 105 });
+            assert!(s.shelter_exchange("local", c.id, Q::ShelterAdvance).is_err());
+            s.shelter_exchange("local",c.id,Q::ShelterComplete).unwrap();
             final_state=s.characters[&c.id].clone();
             assert_eq!(final_state.quests.shelter_phase(),7);
             assert!(s.shelter_exchange("local",c.id,Q::ShelterComplete).is_err());

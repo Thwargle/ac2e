@@ -46,6 +46,19 @@ pub fn decode(function: u32, args: &[u8]) -> Option<Value> {
         event["update"]=json!(update);
         return Some(event);
     }
+    if function == script_function::SKILL_SET_SKILLS {
+        if let Ok([PackValue::Reference(graph)]) = unpack_values(args).as_deref() {
+            if let Some(PackedEntry::Heap { object, .. }) = graph.entries.first() {
+                // WM_Skill::11 -> CAgent::2 copies the existing skill table into
+                // the incoming repository before installing its updated counters.
+                if object.pkg_id == 0x233 && object.native.is_none() && object.slots.len() == 8 {
+                    return Some(json!({"event":"skills","replace":false,"items":[],
+                        "credits":object.slots[0],"hero_credits":object.slots[3],
+                        "untraining":object.slots[5]}));
+                }
+            }
+        }
+    }
     let message=SkillMessage::decode(function,args)?;
     let values=unpack_values(args).ok();
     let graph=values.as_ref().and_then(|v|match v.first()? {PackValue::Reference(r)=>Some(r),_=>None});
@@ -54,7 +67,11 @@ pub fn decode(function: u32, args: &[u8]) -> Option<Value> {
         Ok(SkillMessage::SetSkills(s))=>json!({"event":"skills","replace":true,"items":s.iter().map(|s|skill(s,graph)).collect::<Vec<_>>()}),
         Ok(SkillMessage::UpdateSkill(s))=>json!({"event":"skills","replace":false,"items":[skill(&s,graph)]}),
         Ok(SkillMessage::RemoveSkill(id))=>json!({"event":"skill_remove","id":id}),
-        Err(e)=>json!({"event":"error","message":format!("Cannot decode native skills: {e}")}),
+        Err(e)=>{
+            let prefix: String=args.iter().take(192).map(|b|format!("{b:02x}")).collect();
+            json!({"event":"error","message":format!("Cannot decode native skills: {e}"),
+                "skill_diagnostic":format!("function={function:08x} size={} prefix={prefix}",args.len())})
+        },
     })
 }
 
@@ -138,6 +155,42 @@ mod tests {
         let m=SkillMessage::UpdateSkill(SkillRecord{flags:1,..record});
         assert_eq!(decode(m.function(),&pack_values(&m.arguments())).unwrap()["items"][0]["reset_started"],-1.);
     }
+    #[test]
+    fn repository_counter_updates_preserve_trained_skills() {
+        let mut graph = SkillRepository {
+            credits: 2, hero_credits: 3, untraining: 17, ..Default::default()
+        }.graph();
+        // The Scout reward omits the ARHash: the client already owns the skill list.
+        let PackedEntry::Heap { object, .. } = &mut graph.entries[0] else { panic!("repository") };
+        object.slots[7] = u32::MAX;
+        // A stored 64-bit value can retain a different high-word VM tag.
+        object.tags[2] = 2;
+        graph.entries.pop();
+        graph.ids.pop();
+        let args = pack_values(&[PackValue::Reference(graph)]);
+        let update = decode(script_function::SKILL_SET_SKILLS, &args).unwrap();
+        assert_eq!(update, json!({"event":"skills","replace":false,"items":[],
+            "credits":2,"hero_credits":3,"untraining":17}));
+        assert_eq!(decode(script_function::SKILL_SET_SKILLS, &args[..args.len()-1]).unwrap()["event"], "error");
+    }
+
+    #[test]
+    fn recorded_level_reward_updates_the_existing_repository() {
+        // WM_Skill::11 arguments from ac2_lv_up.elog.
+        let args = [
+            0x05, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x82, 0x3d, 0x06, 0x00, 0x83, 0x3d, 0x06, 0x00,
+            0x84, 0x3d, 0x06, 0x00, 0x00, 0x01, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x02,
+            0x08, 0x00, 0x00, 0x00, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x58, 0x02, 0x00, 0x00, 0x83, 0x3d, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84, 0x3d, 0x06, 0x00,
+            0xff, 0xff, 0xff, 0xff, 0x02, 0x82, 0xcd, 0x02, 0x01, 0x02, 0x01, 0x01, 0x00, 0x01, 0x00, 0x44,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x02,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(decode(script_function::SKILL_SET_SKILLS,&args).unwrap(),
+            json!({"event":"skills","replace":false,"items":[],"credits":49,"hero_credits":600,"untraining":0}));
+    }
+
     #[test]
     fn native_skill_changes_keep_credits_training_and_full_width_xp() {
         let r=SkillRepository {credits:3,hero_credits:2,untraining:17,

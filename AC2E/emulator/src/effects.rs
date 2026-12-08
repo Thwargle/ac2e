@@ -53,7 +53,7 @@ impl Strip {
             self.next_id = self.next_id.checked_add(1).ok_or(WorldError::LimitExceeded)?;
             let start = world_time - now.saturating_sub(lifetime.start) as f64 / 1000.0;
             let duration = (lifetime.until - lifetime.start) as f32 / 1000.0;
-            let args = pack_values(&[PackValue::Int(self.next_id), PackValue::Reference(record(key.2, start, duration))]);
+            let args = pack_values(&[PackValue::Reference(record(key.2, start, duration)), PackValue::Int(self.next_id)]);
             events.push(script::private_call(ADD, &args)?);
             self.sent.insert(key, (self.next_id, lifetime));
         }
@@ -105,7 +105,7 @@ mod tests {
         let grants = strip.update(active.clone(), 1750, 452.75).unwrap();
         assert_eq!(grants.len(), 1);
         let values = call(&grants[0], ADD);
-        let [PackValue::Int(1), PackValue::Reference(graph)] = values.as_slice() else { panic!("invalid grant") };
+        let [PackValue::Reference(graph), PackValue::Int(1)] = values.as_slice() else { panic!("invalid grant") };
         let PackedEntry::Heap { object, .. } = &graph.entries[0] else { panic!("missing record") };
         assert_eq!((object.pkg_id, object.slots.len(), object.tags.len()), (0x14e, 26, 26));
         let slots = &object.slots;
@@ -120,7 +120,7 @@ mod tests {
         let replacement = strip.update(refreshed, 2200, 453.2).unwrap();
         assert_eq!(replacement.len(), 2);
         assert!(matches!(call(&replacement[0], REMOVE).as_slice(), [PackValue::Int(1)]));
-        assert!(matches!(call(&replacement[1], ADD).as_slice(), [PackValue::Int(2), PackValue::Reference(_)]));
+        assert!(matches!(call(&replacement[1], ADD).as_slice(), [PackValue::Reference(_), PackValue::Int(2)]));
         let removal = strip.update(Snapshot::new(), 5300, 456.3).unwrap();
         assert!(matches!(call(&removal[0], REMOVE).as_slice(), [PackValue::Int(2)]));
     }

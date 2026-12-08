@@ -36,9 +36,9 @@ UTexture2D* MakeWaterBumpMap()
     auto* Texture=UTexture2D::CreateTransient(Size,Size,PF_B8G8R8A8);
     Texture->SRGB=false;
     Texture->NeverStream=true;
-    Texture->Filter=TF_Bilinear;
-    auto& Data=Texture->GetPlatformData()->Mips[0].BulkData;
-    auto* Pixels=static_cast<FColor*>(Data.Lock(LOCK_READ_WRITE));
+    Texture->Filter=TF_Trilinear;
+    TArray<FColor> Pixels;
+    Pixels.SetNumUninitialized(Size*Size);
     for(int32 Y=0;Y<Size;++Y)for(int32 X=0;X<Size;++X){
         const double U=double(X)/Size-.5,V=double(Y)/Size-.5;
         const double Radius=FMath::Sqrt(U*U+V*V);
@@ -48,7 +48,24 @@ UTexture2D* MakeWaterBumpMap()
         const int32 Dv=int32(16.*FMath::Sin(A))-int32(Amplitude*FMath::Sin(300.*Radius))-int32(-32.*FMath::Sin(B));
         Pixels[Y*Size+X]=FColor(uint8(128+Du),uint8(128+Dv),0,255);
     }
-    Data.Unlock();
+    // The native renderer rasterizes the bump field to a smaller screen buffer.
+    // Average signed directions in their linear byte encoding for distant pixels.
+    auto& Mips=Texture->GetPlatformData()->Mips;
+    for(int32 Width=Size;;Width/=2){
+        FTexture2DMipMap* Mip;
+        if(Width==Size)Mip=&Mips[0];
+        else { Mip=new FTexture2DMipMap(Width,Width,1);Mips.Add(Mip); }
+        Mip->BulkData.Lock(LOCK_READ_WRITE);
+        const int64 Bytes=int64(Width)*Width*sizeof(FColor);
+        FMemory::Memcpy(Mip->BulkData.Realloc(Bytes),Pixels.GetData(),Bytes);
+        Mip->BulkData.Unlock();
+        if(Width==1)break;
+        for(int32 Y=0;Y<Width/2;++Y)for(int32 X=0;X<Width/2;++X){
+            const int32 I=2*Y*Width+2*X;
+            const auto A=Pixels[I], B=Pixels[I+1], C=Pixels[I+Width], D=Pixels[I+Width+1];
+            Pixels[Y*(Width/2)+X]=FColor((A.R+B.R+C.R+D.R+2)/4,(A.G+B.G+C.G+D.G+2)/4,0,255);
+        }
+    }
     Texture->UpdateResource();
     return Texture;
 }

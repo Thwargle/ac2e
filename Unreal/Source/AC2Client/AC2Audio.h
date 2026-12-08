@@ -17,6 +17,10 @@ public:
     void Stop(uint32 Context,float Fade=0);
     bool Finished(uint32 Context) const;
     void Music(uint32 Sound);
+    uint32 PlayWorldLoop(uint32 Sound);
+    void SetStoryPlaying(bool Playing);
+    uint32 ChangeStoryTrack(uint32 Previous, uint32 Sound, bool MusicTrack);
+    bool StoryTrackFinished(uint32 Context) const;
     void Tick(double Time);
     void SetVolume(uint32 Channel,float Volume);
     void SetSoundVolume(uint32 Context,float Volume);

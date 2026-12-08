@@ -61,35 +61,59 @@ impl Profile {
 
     pub(crate) fn decode(self, function:u32, arguments:&[u8]) -> Option<Value> {
         let transmute = [false, true].into_iter().find(|&op| self.bulk(op).1 == function)?;
-        Some(result(transmute, self.bulk(transmute).2, arguments)
-            .unwrap_or_else(||json!({"event":"error","message":"Unsupported bulk inventory reply"})))
+        let package = self.bulk(transmute).2;
+        Some(result(transmute, package, arguments).unwrap_or_else(|reason| {
+            // Only log the inventory reply. Keep the player-facing notice brief.
+            use std::fmt::Write;
+            let mut prefix = String::new();
+            for byte in arguments.iter().take(192) {
+                write!(prefix, "{byte:02x}").unwrap();
+            }
+            let action = if transmute { "Transmute All" } else { "Take All" };
+            json!({"event":"error","message":format!("Could not confirm the {action} result."),
+                "bulk_diagnostic":format!("{self:?} {action} function={function:08x} expected_package={package:04x} bytes={} reason={reason} prefix={prefix}", arguments.len())})
+        }))
     }
 }
-fn result(transmute:bool, package:u32, arguments:&[u8])->Option<Value> {
-    let values=unpack_values(arguments).ok()?;
-    let [PackValue::Reference(r)]=values.as_slice() else{return None};
-    let PackedEntry::Heap{object,..}=r.entries.first()? else{return None};
-    let (size,source,owner,status,taken,remaining)=if transmute {
-        (15,8,13,7,2,10)
-    }else{(14,6,12,5,11,8)};
-    if object.pkg_id != package || object.native.is_some() || object.slots.len()!=size || object.tags.len()!=size{return None;}
-    let long=|at:usize|->Option<String>{
-        if !matches!(object.tags[at],0x82|0x84) || object.tags[at+1]!=0xcd{return None;}
-        Some((u64::from(object.slots[at])|(u64::from(object.slots[at+1])<<32)).to_string())
+fn result(transmute: bool, package: u32, arguments: &[u8]) -> Result<Value, String> {
+    let values = unpack_values(arguments).map_err(|e| format!("packed arguments: {e:?}"))?;
+    let [PackValue::Reference(r)] = values.as_slice() else { return Err("expected one reference".into()) };
+    let Some(PackedEntry::Heap { object, .. }) = r.entries.first() else { return Err("missing descriptor".into()) };
+    let (size, source, owner, status, taken, remaining) = if transmute {
+        (15, 8, 13, 7, 2, 10)
+    } else {
+        (14, 6, 12, 5, 11, 8)
     };
-    let list=|slot:usize|->Option<Vec<String>> {
-        if object.tags[slot]!=1{return None;}
-        let id=object.slots[slot];if id==u32::MAX{return Some(vec![])};
-        let entry=r.entries.get(r.ids.iter().position(|v|*v==id)?)?;
-        let PackedEntry::Heap{object,..}=entry else{return None};
-        let Some(NativeObject::List(list))=&object.native else{return None};
-        if list.native_type!=ntype::L_LIST{return None;}
-        Some(list.items.iter().map(u64::to_string).collect())
+    if object.pkg_id != package || object.native.is_some() || object.slots.len() != size || object.tags.len() != size {
+        return Err(format!("descriptor package={:04x} slots={}", object.pkg_id, object.slots.len()));
+    }
+    // HandleRLoad_Long reads both words at the member offset. HandleRStore_Long
+    // writes only the low word's tag. The high tag is not a wire sentinel.
+    let iid = |slot: usize| {
+        (u64::from(object.slots[slot]) | (u64::from(object.slots[slot + 1]) << 32)).to_string()
     };
-    let mut event=json!({"event":"inventory_bulk","id":long(source)?,"owner":long(owner)?,
-        "detail":object.slots[0],"status":object.slots[status],"transmute":transmute,"items":list(taken)?,"remaining":list(remaining)?});
-    if transmute {event["gold"]=json!(object.slots[4]);}
-    Some(event)
+    let list = |slot: usize| -> Result<Vec<String>, String> {
+        let handle = object.slots[slot];
+        if handle == u32::MAX { return Ok(vec![]); }
+        // ReferenceTable relocates references by the type in the low nibble.
+        if object.tags[slot] & 0x0f != 1 {
+            return Err(format!("list slot {slot} has tag {:02x}", object.tags[slot]));
+        }
+        let entry = r.ids.iter().position(|id| *id == handle).and_then(|index| r.entries.get(index));
+        if let Some(PackedEntry::Heap { object, .. }) = entry {
+            if let Some(NativeObject::List(list)) = &object.native {
+                if list.native_type == ntype::L_LIST {
+                    return Ok(list.items.iter().map(u64::to_string).collect());
+                }
+            }
+        }
+        Err(format!("list slot {slot} has no IID list at handle {handle}"))
+    };
+    let mut event = json!({"event":"inventory_bulk","id":iid(source),"owner":iid(owner),
+        "detail":object.slots[0],"status":object.slots[status],"transmute":transmute,
+        "items":list(taken)?,"remaining":list(remaining)?});
+    if transmute { event["gold"] = json!(object.slots[4]); }
+    Ok(event)
 }
 
 #[cfg(test)]
@@ -109,6 +133,55 @@ mod tests {
         let e=Profile::Icefire.decode(0x820e006c,&pack_values(&[PackValue::Reference(r)])).unwrap();
         assert_eq!(e["status"],54);assert_eq!(e["items"],json!(["9223372036854776099"]));
         assert_eq!(e["remaining"],json!(["9223372036854776918"]));
+    }
+    #[test]
+    fn transmute_preserves_quest_loot_with_native_long_members() {
+        let corpse = 0x8000_0000_0000_0010;
+        let player = 0x2000_0000_0000_0020;
+        let glyph = 0x8000_0000_0000_0030;
+        let sale = 0x8000_0000_0000_0040;
+        for profile in [Profile::Icefire, Profile::Legions] {
+            let (_, function, package) = profile.bulk(true);
+            for mixed in [false, true] {
+                let mut graph = InvTransmuteAllDesc::new(corpse, player).to_reference();
+                let PackedEntry::Heap { object, .. } = &mut graph.entries[0] else { panic!() };
+                object.pkg_id = package;
+                object.slots[0] = 1105;
+                object.slots[7] = if mixed { 0 } else { 1105 };
+                object.slots[4] = if mixed { 10 } else { 0 };
+                // A native long read uses the member offset even if the upper
+                // word has a copied type tag or a zero-initialized tag.
+                object.tags[9] = 0x84;
+                object.tags[14] = 0;
+                object.slots[10] = 41;
+                if mixed { object.slots[2] = 93; }
+                let mut add_list = |handle, item| {
+                    graph.ids.push(handle);
+                    graph.entries.extend(PackedReference::native(NativeObject::List(ScriptList {
+                        native_type: ntype::L_LIST, items: vec![item],
+                    })).entries);
+                };
+                add_list(41, glyph);
+                if mixed { add_list(93, sale); }
+                let decode = |graph| profile.decode(function, &pack_values(&[PackValue::Reference(graph)])).unwrap();
+                let event = decode(graph.clone());
+                assert_eq!(event["event"], "inventory_bulk");
+                assert_eq!(event["id"], corpse.to_string());
+                assert_eq!(event["owner"], player.to_string());
+                assert_eq!(event["remaining"], json!([glyph.to_string()]));
+                assert_eq!(event["items"], if mixed { json!([sale.to_string()]) } else { json!([]) });
+                assert_eq!(event["gold"], if mixed { 10 } else { 0 });
+                assert_eq!(event["status"], if mixed { 0 } else { 1105 });
+                assert_eq!(event["detail"], 1105);
+
+                // A dangling glyph list must never become a successful sale.
+                graph.ids[1] = 57;
+                let invalid = decode(graph);
+                assert_eq!(invalid["event"], "error");
+                assert!(invalid["bulk_diagnostic"].as_str().unwrap().contains("list slot 10"));
+                assert!(invalid.get("items").is_none());
+            }
+        }
     }
     #[test]
     fn bulk_requests_and_replies_follow_the_selected_profile() {

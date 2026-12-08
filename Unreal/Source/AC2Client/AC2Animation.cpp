@@ -163,11 +163,16 @@ bool FAC2Animation::Decode(uint32 Id, TConstArrayView<uint8> Bytes)
         N=R.Count(20,4096);
         for(int32 I=0;I<N && R.Good;++I)
         {
-            const uint32 Type=R.Word();R.Take(12);const float Phase=R.Float();
+            const uint32 Type=R.Word();R.Word();const uint32 Hook=R.Word();R.Word();const float Phase=R.Float();
             if(!FMath::IsFinite(Phase)||Phase<0||Phase>1)R.Good=false;
             // StoryManager::HandleAnimHook increments its counter for this
             // hook. Presentation only: damage is still entirely server-owned.
-            if(Type==0x40000002)StoryTriggers.Add(Phase);
+            if(Type==0x40000002)
+            {
+                StoryTriggers.Add(Phase);
+                if(Hook==0x40000003 && (!MissileReleasePhase || Phase<*MissileReleasePhase))
+                    MissileReleasePhase=Phase;
+            }
         }
         StoryTriggers.Sort();
         N=R.Count(12,4096);

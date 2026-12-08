@@ -251,7 +251,12 @@ void AAC2GameMode::UISmokeTick(float Delta)
         Capture(TEXT("AC2UI-empyrean-eyes-last.png"));
     else if (UIStage == 28)
     {
-        UI->Close();
+        // The preview avatar is already in the world. Finish the creator as a world-entry reply would.
+        if (UI->IsOpen())
+        {
+            UI->NetworkEntered();
+            return;
+        }
         HUD->GameUI->ClosePanels();
         FString Error;
         if (!HUD->GameUI || !HUD->GameUI->Smoke(Error))
@@ -307,7 +312,7 @@ void AAC2GameMode::UISmokeTick(float Delta)
         Capture(TEXT("AC2UI-character-selection.png"));
     else if (UIStage == 40)
     {
-        UI->Close();HUD->GameUI->ClosePanels();FString Error;
+        UI->NetworkEntered();HUD->GameUI->ClosePanels();FString Error;
         if(!HUD->GameUI->SmokeShortcutNumbers(0,Error)){Finish(false,Error);return;}
     }
     else if (UIStage == 41)

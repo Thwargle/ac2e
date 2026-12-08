@@ -113,7 +113,7 @@ void AAC2PortalSpace::Tick(float Delta)
         StopSounds();
         if(auto* Audio=FAC2Audio::Get(GetWorld())){
             SoundContexts.Add(Audio->Play(Sounds.Enter));
-            for(uint32 Loop:Sounds.Loops)SoundContexts.Add(Audio->Play(Loop));
+            for(uint32 Loop:Sounds.Loops)SoundContexts.Add(Audio->PlayWorldLoop(Loop));
         }
     }
     if(!Phase){DepartureScene=false;return;}
@@ -123,7 +123,7 @@ void AAC2PortalSpace::Tick(float Delta)
         // tunnel immediately, before the flash exposes that new destination.
         Phase=2;Age=0;StopSounds();
         if(auto* Audio=FAC2Audio::Get(GetWorld()))
-            for(uint32 Loop:Sounds.Loops)SoundContexts.Add(Audio->Play(Loop));
+            for(uint32 Loop:Sounds.Loops)SoundContexts.Add(Audio->PlayWorldLoop(Loop));
     }
     Age+=Delta;Time+=Delta;
     if(Phase==1 && Age>=1){Phase=2;Age=0;DepartureScene=false;

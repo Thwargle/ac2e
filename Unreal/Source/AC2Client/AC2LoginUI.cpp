@@ -43,11 +43,11 @@ void SAC2LoginUI::Construct(const FArguments& Args)
 {
     Mode=Args._Mode;Status=Args._Message;
     FString Error;Fonts.Open(Mode->DatDirectory,Error);Assets=MakeUnique<FAC2AssetLibrary>();Assets->Open(Mode->DatDirectory,Error);
-    Background.SetResourceObject(Assets->Texture(0x410002ec));Background.DrawAs=ESlateBrushDrawType::Image;
+    Background.SetResourceObject(Assets->Texture(0x410002ec,true));Background.DrawAs=ESlateBrushDrawType::Image;
     auto LoadButtonStyle=[this](uint32 NormalId,uint32 PressedId,uint32 HoverId,uint32 GhostedId,FVector2D Size){
         auto Brush=[&](uint32 Id){
             FSlateBrush Art;
-            Art.SetResourceObject(Assets->Texture(Id));
+            Art.SetResourceObject(Assets->Texture(Id,true));
             Art.DrawAs=ESlateBrushDrawType::Image;
             Art.ImageSize=Size;
             return Art;

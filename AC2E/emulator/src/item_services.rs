@@ -25,6 +25,18 @@ pub const POTION_ICON: u32 = 0x20000268;
 pub const POTION_HEALTH: u32 = 25;
 pub const POTION_COOLDOWN_MS: u64 = 5000;
 
+/// A character below the minimum for Hero Initiation cannot activate a mature
+/// Tyrant egg. The adjacent Unusual and Cleansed eggs are quest hand-ins.
+pub fn starter_egg_rejection(item: &Item, level: u16) -> Option<ac2_net::protocol::ScriptMessage> {
+    if level < 45 && matches!(item.location, Location::Bag(_))
+        && matches!(item.definition, 0x470020d6..=0x470020d8)
+    {
+        Some(ac2_net::protocol::ScriptMessage::UsageError { error: 10049, target: 0, item: item.id })
+    } else {
+        None
+    }
+}
+
 const ACQUIRE_TAGS: [u8; 51] = [
     2, 2, 0x84, 0xcd, 2, 2, 4, 2, 0x84, 0xcd, 2, 2, 2, 2, 2, 2, 0x84, 0xcd, 0x82, 0xcd, 2, 2, 4, 2,
     2, 2, 4, 2, 0x84, 0xcd, 1, 2, 0x84, 0xcd, 2, 2, 0x84, 0xcd, 4, 2, 2, 2, 2, 2, 0x82, 0xcd, 2, 2,
@@ -252,6 +264,34 @@ pub fn removed(item: u64) -> Result<Vec<u8>, WorldError> {
         return Err(WorldError::InvalidValue);
     }
     crate::script::private_call(REMOVE, &crate::script::identity(item))
+}
+
+#[cfg(test)]
+mod use_tests {
+    use super::*;
+    use ac2_net::protocol::ScriptMessage;
+
+    #[test]
+    fn starter_gets_hero_use_error_only_for_mature_backpack_eggs() {
+        let mut egg = potion(crate::inventory::ITEM_NAMESPACE + 1, 4);
+        for definition in 0x470020d6..=0x470020da {
+            egg.definition = definition;
+            for level in [1, 44] {
+                match starter_egg_rejection(&egg, level) {
+                    Some(ScriptMessage::UsageError { error: 10049, target: 0, item }) => {
+                        assert!(definition <= 0x470020d8);
+                        assert_eq!(item, egg.id);
+                    }
+                    None => assert!(definition > 0x470020d8),
+                    unexpected => panic!("Unexpected egg use reply: {unexpected:?}"),
+                }
+            }
+            assert!(starter_egg_rejection(&egg, 45).is_none());
+        }
+        egg.definition = 0x470020d6;
+        egg.location = Location::Equipped(1);
+        assert!(starter_egg_rejection(&egg, 1).is_none());
+    }
 }
 
 #[cfg(test)]

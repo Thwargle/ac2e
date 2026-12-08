@@ -11,9 +11,9 @@ if($LASTEXITCODE -ne 0 -or $referenceHead -ne 'bcf67b4b9ac3ee9eb429d68ba6766cfce
 # Reviewed codec additions are kept as a patch against the pinned revision.
 # Never advance the submodule or overwrite conflicting local work implicitly.
 $reference=Join-Path $root 'References/AC2_Rusted'
-foreach ($patch in @('native-login-profiles.patch','native-story-scenes.patch','native-container-selectors.patch')) {
+foreach ($patch in @('native-login-profiles.patch','native-story-scenes.patch','native-container-selectors.patch','native-dat-plan.patch')) {
     $codecPatch=Join-Path $root "Network/Bridge/patches/$patch"
-    & git -C $reference apply --reverse --check $codecPatch 2>$null
+    & git -C $reference apply --reverse --check --quiet $codecPatch
     if($LASTEXITCODE -eq 0){continue}
     & git -C $reference apply --check $codecPatch
     if($LASTEXITCODE -ne 0){throw "$patch conflicts with AC2_Rusted local changes. Resolve the conflict before building."}

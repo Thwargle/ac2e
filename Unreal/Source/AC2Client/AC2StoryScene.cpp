@@ -50,7 +50,7 @@ public:
         for (const FAC2StoryFrame& Frame : Frames)
         {
             if (!(Frame.Tracks & 1) || !Frame.Video || Images.Contains(Frame.Video)) continue;
-            if (UTexture2D* Texture = Library.Texture(Frame.Video))
+            if (UTexture2D* Texture = Library.Texture(Frame.Video,true))
             {
                 FSlateBrush& Brush = Images.Add(Frame.Video);
                 Brush.SetResourceObject(Texture);
@@ -89,9 +89,18 @@ public:
             ]
         ];
         SetCursor(EMouseCursor::None);
-        if (Ready()) Advance();
+        if (Ready())
+        {
+            if (auto* Audio = FAC2Audio::Get(World.Get()))
+            {
+                Audio->SetStoryPlaying(true);
+                OwnsAudio = true;
+            }
+            Advance();
+        }
     }
 
+    virtual ~SAC2StoryScene() override { Stop(); }
     bool Ready() const { return !Frames.IsEmpty() && !Images.IsEmpty() && Caption.IsValid(); }
     virtual bool SupportsKeyboardFocus() const override { return true; }
     virtual FReply OnKeyDown(const FGeometry&, const FKeyEvent& Event) override
@@ -118,17 +127,17 @@ public:
         Fade = FMath::Min(Fade + float(Elapsed), 1.f);
         NewImage->SetRenderOpacity(Fade);
         if (Music && MusicId)
-            if (auto* Audio = FAC2Audio::Get(World.Get()); Audio && Audio->Finished(Music))
-                Music = Audio->Play(MusicId);
+            if (auto* Audio = FAC2Audio::Get(World.Get()); Audio && Audio->StoryTrackFinished(Music))
+                Music = Audio->ChangeStoryTrack(0, MusicId, true);
     }
 
     void Stop()
     {
         Done = true;
-        if (auto* Audio = FAC2Audio::Get(World.Get()))
+        if (OwnsAudio)
         {
-            Audio->Stop(Voice, 2);
-            Audio->Stop(Music, 2);
+            if (auto* Audio = FAC2Audio::Get(World.Get())) Audio->SetStoryPlaying(false);
+            OwnsAudio = false;
         }
         Voice = Music = 0;
     }
@@ -136,7 +145,7 @@ private:
     void Complete()
     {
         if (Done) return;
-        Done = true;
+        Stop();
         const auto Callback = OnDone;
         Callback.ExecuteIfBound();
     }
@@ -156,14 +165,12 @@ private:
         {
             if (Frame.Tracks & 2)
             {
-                Audio->Stop(Music, 2);
                 MusicId = Frame.Audio;
-                Music = MusicId ? Audio->Play(MusicId) : 0;
+                Music = Audio->ChangeStoryTrack(Music, MusicId, true);
             }
             if (Frame.Tracks & 4)
             {
-                Audio->Stop(Voice, 2);
-                Voice = Frame.Voice ? Audio->Play(Frame.Voice) : 0;
+                Voice = Audio->ChangeStoryTrack(Voice, Frame.Voice, false);
             }
         }
         Remaining = Frame.Duration < 0 ? 5.0 : Frame.Duration;
@@ -179,7 +186,7 @@ private:
     double Remaining = 0;
     float Fade = 0;
     uint32 ImageId = 0, Voice = 0, MusicId = 0, Music = 0;
-    bool Done = false;
+    bool Done = false, OwnsAudio = false;
 };
 
 void AAC2Explorer::BeginShardOrbit(TFunction<bool(FVector&, FVector&)> CameraSockets, double Duration)
