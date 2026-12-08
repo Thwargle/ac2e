@@ -258,6 +258,12 @@ bool FAC2NativeUI::Add(const FAC2UILayout &L, int32 Index, int32 Parent, FIntPoi
         if(FrameImage==0x4100a4cfu)Placement.Anchors[2]=2;
         if(FrameImage==0x4100a4d0u)Placement.Anchors[0]=2;
     }
+    if(N.Window==T(TEXT("SocialField")) && (Ref.Id==0x0bf232bdu || Ref.Id==0x0bf77f41u)){
+        // The page and its enclosing frame originally lived in the fixed-width sidebar.
+        Placement.Anchors[0]=0;Placement.Anchors[1]=0;
+        Placement.Anchors[2]=1;Placement.Anchors[3]=1;
+        N.Attributes.Add(T(TEXT("max_width")),32768);N.Attributes.Add(T(TEXT("max_height")),32768);
+    }
     if(QuestWindow && (Ref.Id==0x85413ff5u || Ref.Id==0x87e7c1f5u ||
         Ref.Id==0x6a170865u || Ref.Id==0x6bc945a5u || Ref.Id==0x5f75e612u)){
         Placement.Anchors[2]=1;

@@ -592,3 +592,16 @@ fn recorded_inventory_requests_and_bulk_results() {
     assert!(checked>0);
     println!("Compared {checked} captured inventory requests and replies");
 }
+
+#[test]
+#[ignore = "Set AC2_PACK_REPLAY to captured player-load messages with expected per-pack counts"]
+fn captured_player_pack_layouts() {
+    for case in oracle("AC2_PACK_REPLAY").as_array().unwrap() {
+        let arguments=serde_json::from_value(case["arguments"].clone()).unwrap();
+        let events=crate::events::SelectionReturn::default().convert(ServerEvent::Interp{function:0x82120027,arguments,object:None});
+        let bag=events.iter().find(|e|e["event"]=="inventory").expect("client decoded player inventory");
+        assert_eq!(bag["segments"],case["segments"]);
+        let used:usize=case["segments"].as_array().unwrap().iter().map(|s|s[1].as_u64().unwrap() as usize).sum();
+        assert_eq!(bag["items"].as_array().unwrap().len(),used);
+    }
+}

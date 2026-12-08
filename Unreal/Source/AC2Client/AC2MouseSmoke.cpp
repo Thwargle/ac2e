@@ -38,7 +38,11 @@ bool SAC2GameUI::SmokeInventoryInput(int32 Step,FString& Error)
             for(float Y:{.35f,.5f,.2f,.65f})for(float X:{.55f,.7f,.4f,.85f,.25f})
             {
                 const FVector2D Candidate(Size.X*X,Size.Y*Y);
-                if(!Found && !OwnsPointer(Candidate))
+                if(Found || OwnsPointer(Candidate) || !WorldNameAt(Candidate).IsEmpty())continue;
+                auto* PC=Mode->GetWorld()->GetFirstPlayerController();
+                FVector Origin,Direction;
+                if(PC && PC->DeprojectScreenPositionToWorld(Candidate.X,Candidate.Y,Origin,Direction)
+                    && Net->WorldTargetAtRay(Origin,Direction).IsEmpty())
                 {End=GetCachedGeometry().LocalToAbsolute(Candidate*Scale);Found=true;}
             }
             if(!Found)return false;
@@ -219,6 +223,7 @@ bool SAC2GameUI::SmokeMouseControls(int32 Step,const FString& Id,FString& Error)
     {
     case 0:
         if(!Mode->GetWorld()->GetGameViewport()->HasSoftwareCursor(EMouseCursor::Default))return Fail(TEXT("DAT software cursor not installed"));
+        if(!Mode->InCombat())return Fail(TEXT("The body inspection scenario requires server-confirmed combat stance"));
         if(!SmokeWorldTarget(Id,Error,EKeys::RightMouseButton))return false;
         if(!ShowStats || InspectedObject!=Id || !Mode->Network->ExaminationPending)return Fail(TEXT("Right click did not request native examination"));
         break;
@@ -229,6 +234,9 @@ bool SAC2GameUI::SmokeMouseControls(int32 Step,const FString& Id,FString& Error)
         Rebuild();
         if(!Native.Nodes.ContainsByPredicate([&](const auto& N){return N.Text==Mode->Network->ExaminationRows[0].Text;}))
             return Fail(TEXT("Server examination name missing from native text nodes"));
+        if(!Mode->InCombat() || Mode->Network->TargetId!=Id)return Fail(TEXT("Receiving Examine changed the stance or selected creature"));
+        UE_LOG(LogTemp,Display,TEXT("AC2 received native examination for the right-clicked creature in combat"));
+        Mode->SetCombat(false);
         FScreenshotRequest::RequestScreenshot(FPaths::ProjectSavedDir()/TEXT("Screenshots/AC2Mouse-inspect.png"),true,false);
         break;
     case 2:
@@ -288,7 +296,7 @@ bool SAC2GameUI::SmokeMouseControls(int32 Step,const FString& Id,FString& Error)
         App.SetCursorPos(Pointer);OriginalView=PC->GetControlRotation();OriginalYaw=Pawn->GetActorRotation().Yaw;
         if(!Gesture(EKeys::LeftMouseButton,true) || !Gesture(FKey(),false,FVector2D(40,0)) ||
             !PC->FreeOrbit || PC->CameraSteersPlayer || PC->bShowMouseCursor)
-        {Error=FString::Printf(TEXT("LMB drag did not capture free orbit: L=%d R=%d drag=%d orbit=%d steer=%d cursor=%d travel=%g"),CameraLeft,CameraRight,CameraDragging,PC->FreeOrbit,PC->CameraSteersPlayer,PC->bShowMouseCursor,CameraTravel);return false;}
+        {Error=FString::Printf(TEXT("LMB drag did not capture free orbit: L=%d R=%d drag=%d orbit=%d steer=%d cursor=%d travel=%g"),CameraLeft,CameraRight,CameraDragging,PC->FreeOrbit,PC->CameraSteersPlayer,PC->bShowMouseCursor,CameraDisplacement.Size());return false;}
         if(Mode->Network->TargetId!=Id)return Fail(TEXT("Camera drag cleared the selected creature"));
         break;
     case 7:

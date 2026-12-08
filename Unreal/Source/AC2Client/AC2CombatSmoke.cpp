@@ -39,6 +39,9 @@ bool SAC2GameUI::SmokeCombatInput(int32 Step, FString& Error)
     auto Stance=[&](bool Expected){
         Rebuild();
         return Mode->InCombat()==Expected && (P->GetNativeMode()!=AC2Motion::Peace)==Expected &&
+            Native.Find(TEXT("StartAttackButton")) && Native.Find(TEXT("StopAttackButton")) &&
+            (Native.Find(TEXT("StartAttackButton"))->State==FAC2UILayout::Token(TEXT("ghosted")))==Expected &&
+            (Native.Find(TEXT("StopAttackButton"))->State==FAC2UILayout::Token(TEXT("ghosted")))!=Expected &&
             Buttons.Contains(TEXT("StartAttackButton")) && Buttons.Contains(TEXT("StopAttackButton"))==Expected;
     };
     switch(Step)
@@ -99,7 +102,7 @@ bool SAC2GameUI::SmokeWorldTarget(const FString& Id,FString& Error,FKey Button,b
                 for(int32 J=0;J<3;++J)Center+=Part->ProcVertexBuffer[Part->ProcIndexBuffer[I+J]].Position/3.;
                 if(!PC->ProjectWorldLocationToScreen(Mesh->GetComponentTransform().TransformPosition(Center),Screen,true) ||
                     Screen.X<0 || Screen.Y<0 || Screen.X>=Size.X || Screen.Y>=Size.Y)continue;
-                const bool Covered=OwnsPointer(Screen);
+                const bool Covered=OwnsPointer(Screen) || (Button==EKeys::RightMouseButton && !CenterAim && !WorldNameAt(Screen).IsEmpty());
                 FVector Origin,Direction;
                 Found=!Covered && PC->DeprojectScreenPositionToWorld(Screen.X,Screen.Y,Origin,Direction) &&
                     Mode->Network->WorldTargetAtRay(Origin,Direction)==Id;
@@ -132,6 +135,16 @@ bool SAC2GameUI::SmokeWorldTarget(const FString& Id,FString& Error,FKey Button,b
     {Error=TEXT("World hover did not retain the native default pointer");return false;}
     if(DoubleClick)App.RoutePointerDoubleClickEvent(Path,FPointerEvent(0,Absolute,Absolute,Down,Button,0,FModifierKeysState()));
     else App.RoutePointerDownEvent(Path,FPointerEvent(0,Absolute,Absolute,Down,Button,0,FModifierKeysState()));
+    if(Button==EKeys::RightMouseButton && !CenterAim && !DoubleClick)
+    {
+        // Small movements in opposite directions should still inspect the body under the press.
+        const FVector2D Offset(1,0);
+        for(int32 J=0;J<4;++J)
+        {
+            App.RoutePointerMoveEvent(Path,FPointerEvent(0,Absolute+Offset,Absolute,Down,FKey(),0,FModifierKeysState()),false);
+            App.RoutePointerMoveEvent(Path,FPointerEvent(0,Absolute,Absolute+Offset,Down,FKey(),0,FModifierKeysState()),false);
+        }
+    }
     App.RoutePointerUpEvent(Path,FPointerEvent(0,Absolute,Absolute,None,Button,0,FModifierKeysState()));
     if(Mode->Network->TargetId!=Id){Error=FString::Printf(TEXT("World click at %.0f,%.0f did not select %s"),Screen.X,Screen.Y,*Id);return false;}
     UE_LOG(LogTemp,Display,TEXT("AC2 combat world pointer selected %s at %.0f,%.0f"),*Contact->Name,Screen.X,Screen.Y);

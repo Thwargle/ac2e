@@ -88,6 +88,29 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         UI->Native.RootOffsets.Reset();UI->Native.RootSizes.Reset();
         const auto G=FGeometry::MakeRoot(FVector2D(1600,900),FSlateLayoutTransform());
         UI->Tick(G,FPlatformTime::Seconds(),.016f);
+        // Sweep a label across the selected name one pixel at a time.
+        const TArray<FIntRect> Reserved={FIntRect(100,100,180,120)};
+        for(int32 X=174;X<=182;++X)
+        {
+            FIntRect Label(X,100,X+60,120);
+            TestTrue(TEXT("Panning preserves the nameplate"),UI->PlaceWorldText(Label,Reserved,50));
+            TestEqual(TEXT("One-pixel pan never jumps a line"),Label.Min,FIntPoint(FMath::Max(180,X),100));
+        }
+        FIntRect Below(102,119,178,139);
+        TestTrue(TEXT("Overlapping the lower edge keeps a label below its neighbor"),UI->PlaceWorldText(Below,Reserved,50));
+        TestEqual(TEXT("A one-pixel vertical overlap moves one pixel"),Below.Min,FIntPoint(102,120));
+        const auto& Layout=UI->Native.Layouts[0x22000001];
+        // Both retail layouts declare the back slot but position its frame outside the paper doll.
+        const auto* Back=Layout.Find(TEXT("Back_Slot"));
+        if(TestNotNull(TEXT("Native back slot declaration"),Back))
+        {
+            const auto* Frame=Layout.Controls.FindByPredicate([&](const auto& C){return C.Id==Back->Parent;});
+            const auto* Doll=Frame?Layout.Controls.FindByPredicate([&](const auto& C){return C.Id==Frame->Parent;}):nullptr;
+            TestTrue(TEXT("Authored back frame lies outside the paper doll"),Doll && !Doll->Rect.Intersect(Frame->Rect));
+        }
+        for(const TCHAR* Name:{TEXT("Head"),TEXT("Torso"),TEXT("Legs"),TEXT("Feet"),TEXT("Hands"),
+                                TEXT("PrimaryHand"),TEXT("SecondaryHand"),TEXT("PrimaryRing"),TEXT("SecondaryRing"),TEXT("Necklace")})
+            TestNotNull(FString::Printf(TEXT("%s equipment slot in the active DAT"),Name),UI->Native.Find(*(FString(Name)+TEXT("_Slot"))));
         auto Read=[&](){return FPlatformProcess::ReadPipe(Commands);};Read();
         const FString Corpse=TEXT("9223372036854775960"),FirstLoot=TEXT("9223372036854775961"),SecondLoot=TEXT("9223372036854775962");
         Net.LootContainer=Corpse;Net.LootItems={FirstLoot,SecondLoot};UI->Rebuild();
@@ -143,6 +166,32 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
                 UI->OnMouseButtonDown(G,FPointerEvent(0,A,A,{EKeys::LeftMouseButton},EKeys::LeftMouseButton,0,FModifierKeysState()));
                 UI->OnMouseMove(G,FPointerEvent(0,B,A,{EKeys::LeftMouseButton},EKeys::Invalid,0,FModifierKeysState()));
                 UI->OnMouseButtonUp(G,FPointerEvent(0,B,B,{},EKeys::LeftMouseButton,0,FModifierKeysState()));};
+            for(int32 Pack=1;Pack<=3;++Pack)
+            {
+                const TCHAR* Tabs[]={TEXT("PackMainButton"),TEXT("PackOneButton"),TEXT("PackTwoButton"),TEXT("PackThreeButton")};
+                const FName Tab(Tabs[Pack]);
+                const auto* Button=UI->Buttons.Find(Tab);
+                if(!TestNotNull(TEXT("Side pack button"),Button))continue;
+                Drag(FVector2D((Button->Left+Button->Right)/2,(Button->Top+Button->Bottom)/2));
+                TSharedPtr<FJsonObject> Move;
+                if(TestTrue(TEXT("Dragging onto a closed pack sends one move"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Move))){
+                    TestEqual(TEXT("Move targets the side pack"),Move->GetIntegerField(TEXT("to")),Net.PackStart(Pack));
+                    TestEqual(TEXT("Original IID"),Move->GetStringField(TEXT("id")),Item);
+                }
+                auto PackSnapshot=Event(TEXT("bag"),Net.PlayerId);
+                PackSnapshot->SetArrayField(TEXT("items"),{MakeShared<FJsonValueString>(Item)});
+                TArray<TSharedPtr<FJsonValue>> Segments;
+                for(int32 I=0;I<4;++I){
+                    TArray<TSharedPtr<FJsonValue>> Pair={MakeShared<FJsonValueNumber>(I?12:42),MakeShared<FJsonValueNumber>(I==Pack?1:0)};
+                    Segments.Add(MakeShared<FJsonValueArray>(Pair));
+                }
+                PackSnapshot->SetArrayField(TEXT("segments"),Segments);Net.Handle(PackSnapshot);UI->Action(Tab);UI->Rebuild();
+                const FString CellName=FString::Printf(TEXT("Cell%d"),Net.PackStart(Pack));
+                TestTrue(TEXT("The side pack shows its item after a fresh server snapshot"),UI->Hints.Contains(FName(*CellName)));
+                TestEqual(TEXT("Other packs stay empty"),Net.PackUsed(0),0);
+                PackSnapshot->RemoveField(TEXT("segments"));Net.Handle(PackSnapshot);UI->Action(TEXT("Pack0"));UI->Rebuild();
+                Read();
+            }
             const FString Chest=TEXT("9313444020089714433");
             auto ChestObject=MakeUnique<FAC2Network::FObject>();ChestObject->EntityType=0x20103;
             Net.Objects.Add(Chest,MoveTemp(ChestObject));Net.LootContainer=Chest;

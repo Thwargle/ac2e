@@ -4,7 +4,17 @@ use std::collections::BTreeMap;
 /// Native InvMoveDesc quantities are positive signed 32-bit words.
 pub const MAX_STACK: u32 = i32::MAX as u32;
 pub const ITEM_NAMESPACE: u64 = 0x8130000000000000;
-pub const BAG_SLOTS: u16 = 78; // Local policy: 42 + 12 + 12 + 12.
+pub const BAG_SLOTS: u16 = 78; // Both retail HUD DATs use 42 + 12 + 12 + 12.
+const PACK_ENDS: [u16; 4] = [42, 54, 66, BAG_SLOTS];
+fn pack_bounds(slot: u16) -> Result<std::ops::Range<u16>, InventoryError> {
+    let mut start = 0;
+    for end in PACK_ENDS {
+        if slot < end { return Ok(start..end); }
+        start = end;
+    }
+    Err(InventoryError::StaleLocation)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
     Bag(u16),
@@ -52,6 +62,8 @@ impl Default for Inventory {
 }
 #[derive(Clone, Debug)]
 pub enum Command {
+    /// Replay pre-pack journals with their original global compaction rules.
+    LegacyDense(Box<Command>),
     Grant(Item),
     /// Server-only, monotonic per-instance durability; never accepted from a packet.
     ToolWear { item:u64, previous:u16, used:u16 },
@@ -150,8 +162,14 @@ impl Inventory {
             .map(|slot| slot as u16)
     }
     pub fn dense_bags(&self) -> bool {
-        let count = self.bags.iter().flatten().count();
-        self.bags[..count].iter().all(Option::is_some)
+        let mut start = 0;
+        for end in PACK_ENDS {
+            let pack = &self.bags[start..usize::from(end)];
+            let used = pack.iter().flatten().count();
+            if pack[..used].iter().any(Option::is_none) { return false; }
+            start = usize::from(end);
+        }
+        true
     }
     /// Receive an existing item whose ownership was validated by the store.
     pub(crate) fn receive_stored(&self, item: &Item) -> Result<Self, InventoryError> {
@@ -187,7 +205,9 @@ impl Inventory {
             let item = target.clone();
             return Ok((next, item, before));
         }
-        let free = self.free_slot().ok_or(InventoryError::NoSpace)?;
+        let pack = pack_bounds(slot.min(BAG_SLOTS-1))?;
+        let free = pack.clone().find(|&index| self.bags[usize::from(index)].is_none())
+            .ok_or(InventoryError::NoSpace)?;
         let slot = slot.min(free);
         for item in next.items.values_mut() {
             if let Location::Bag(index) = &mut item.location {
@@ -233,8 +253,14 @@ impl Inventory {
     }
     /// Candidate state is published by Store only after its event has been flushed.
     pub fn apply(&self, command: &Command) -> Result<Self, InventoryError> {
+        if let Command::LegacyDense(old) = command { return self.apply_ordered(old, false); }
+        self.apply_ordered(command, true)
+    }
+    fn apply_ordered(&self, command: &Command, segmented: bool) -> Result<Self, InventoryError> {
+        let bounds = |slot| if segmented { pack_bounds(slot) } else { Ok(0..BAG_SLOTS) };
         let mut next = self.clone();
         match command {
+            Command::LegacyDense(_) => return Err(InventoryError::InvalidItem),
             Command::ToolWear {item,previous,used} => {
                 let old=self.owned(*item)?;
                 let durability=crate::professions::tool_durability(old.definition).ok_or(InventoryError::InvalidItem)?;
@@ -338,36 +364,41 @@ impl Inventory {
                 if moved.location != Location::Bag(*source) {
                     return Err(InventoryError::StaleLocation);
                 }
-                let mut order: Vec<u64> = self.bags.iter().flatten().copied().collect();
-                // Captures establish insertion in a dense list, not how holes
-                // should compact. Refuse sparse bags rather than moving them.
-                if self.bags[..order.len()].iter().any(Option::is_none)
-                    || usize::from(*source) >= order.len()
-                    || usize::from(*destination) > order.len()
-                {
-                    return Err(InventoryError::StaleLocation);
-                }
-                let destination = usize::from(*destination) - usize::from(source < destination);
-                order.remove(usize::from(*source));
-                order.insert(destination, *item);
-                for (slot, id) in order.into_iter().enumerate() {
-                    next.items.get_mut(&id).unwrap().location = Location::Bag(slot as u16);
+                let src = bounds(*source)?;
+                let dst = bounds((*destination).min(BAG_SLOTS-1))?;
+                if *destination > BAG_SLOTS { return Err(InventoryError::StaleLocation); }
+                let ids = |range: std::ops::Range<u16>| -> Result<Vec<u64>,InventoryError> {
+                    let slots = &self.bags[usize::from(range.start)..usize::from(range.end)];
+                    let order: Vec<_> = slots.iter().flatten().copied().collect();
+                    if slots[..order.len()].iter().any(Option::is_none) { return Err(InventoryError::StaleLocation); }
+                    Ok(order)
+                };
+                let mut source_order = ids(src.clone())?;
+                source_order.remove(usize::from(source-src.start));
+                let (mut target_order, boundary) = if src.start==dst.start {
+                    (source_order, destination-dst.start-u16::from(source<destination))
+                } else {
+                    for (i,id) in source_order.into_iter().enumerate() {
+                        next.items.get_mut(&id).unwrap().location=Location::Bag(src.start+i as u16);
+                    }
+                    (ids(dst.clone())?, destination-dst.start)
+                };
+                if target_order.len() >= dst.len() { return Err(InventoryError::NoSpace); }
+                if usize::from(boundary)>target_order.len() { return Err(InventoryError::StaleLocation); }
+                target_order.insert(usize::from(boundary),*item);
+                for (i,id) in target_order.into_iter().enumerate() {
+                    next.items.get_mut(&id).unwrap().location=Location::Bag(dst.start+i as u16);
                 }
             }
             Command::Wear { item, slot } => {
-                let order: Vec<u64> = self.bags.iter().flatten().copied().collect();
-                if self.bags[..order.len()].iter().any(Option::is_none)
-                    || self.at(Location::Equipped(*slot)).is_some()
-                    || !matches!(self.owned(*item)?.location, Location::Bag(_))
-                {
-                    return Err(InventoryError::StaleLocation);
-                }
-                next = self.apply(&Command::Equip {
-                    item: *item,
-                    slot: *slot,
-                })?;
-                for (slot, id) in order.into_iter().filter(|id| id != item).enumerate() {
-                    next.items.get_mut(&id).unwrap().location = Location::Bag(slot as u16);
+                let Location::Bag(source)=self.owned(*item)?.location else { return Err(InventoryError::StaleLocation) };
+                if !self.dense_bags() || self.at(Location::Equipped(*slot)).is_some() { return Err(InventoryError::StaleLocation); }
+                next = self.apply(&Command::Equip { item:*item, slot:*slot })?;
+                let pack=bounds(source)?;
+                for entry in next.items.values_mut() {
+                    if let Location::Bag(index)=&mut entry.location {
+                        if *index>source && pack.contains(index) { *index-=1; }
+                    }
                 }
             }
             Command::Equip { item, slot } => {
@@ -403,26 +434,16 @@ impl Inventory {
                 destination,
             } => {
                 let original = self.owned(*item)?;
-                let count = self
-                    .items
-                    .values()
-                    .filter(|item| matches!(item.location, Location::Bag(_)))
-                    .count();
-                if !self.dense_bags()
-                    || original.location != Location::Equipped(*slot)
-                    || usize::from(*destination) > count
-                    || *destination >= BAG_SLOTS
-                {
+                let pack=bounds(*destination)?;
+                let used=pack.clone().filter(|&i|self.bags[usize::from(i)].is_some()).count();
+                if !self.dense_bags() || original.location!=Location::Equipped(*slot)
+                    || usize::from(*destination-pack.start)>used || *destination>=BAG_SLOTS {
                     return Err(InventoryError::StaleLocation);
                 }
-                if self.free_slot().is_none() {
-                    return Err(InventoryError::NoSpace);
-                }
+                if used>=pack.len() {return Err(InventoryError::NoSpace);}
                 for entry in next.items.values_mut() {
-                    if let Location::Bag(index) = &mut entry.location {
-                        if *index >= *destination {
-                            *index += 1;
-                        }
+                    if let Location::Bag(index)=&mut entry.location {
+                        if *index>=*destination && pack.contains(index) { *index+=1; }
                     }
                 }
                 next.items.get_mut(item).unwrap().location = Location::Bag(*destination);
@@ -469,7 +490,7 @@ impl Inventory {
                 next.items.remove(item);
                 for entry in next.items.values_mut() {
                     if let Location::Bag(slot) = &mut entry.location {
-                        if *slot > source {
+                        if *slot > source && bounds(source)?.contains(slot) {
                             *slot -= 1;
                         }
                     }
@@ -498,6 +519,7 @@ impl Command {
     /// Local journal format; independent of the native serialized request graphs.
     pub fn encode(&self) -> String {
         match self {
+            Self::LegacyDense(old) => old.encode().trim_start_matches('p').to_owned(),
             Self::ToolWear {item,previous,used} => format!("j,{item},{previous},{used}"),
             Self::Grant(item) if item.roll.is_some_and(|r|r.crafted&&r.wear>0) => {
                 let r=item.roll.unwrap();format!("H,{},{},{},{},{},{},{},{},{},{},{},{}",item.id,item.definition,item.visual,item.quantity,item.stack_limit,item.equipment_mask,
@@ -539,16 +561,16 @@ impl Command {
                 source,
                 destination,
             } => {
-                format!("r,{item},{source},{destination}")
+                format!("pr,{item},{source},{destination}")
             }
             Self::Equip { item, slot } => format!("e,{item},{slot}"),
-            Self::Wear { item, slot } => format!("w,{item},{slot}"),
+            Self::Wear { item, slot } => format!("pw,{item},{slot}"),
             Self::Unequip { item } => format!("u,{item}"),
             Self::UnequipAt {
                 item,
                 slot,
                 destination,
-            } => format!("n,{item},{slot},{destination}"),
+            } => format!("pn,{item},{slot},{destination}"),
             Self::Split {
                 item,
                 new_id,
@@ -556,8 +578,8 @@ impl Command {
                 destination,
             } => format!("s,{item},{new_id},{quantity},{destination}"),
             Self::Consume { item, quantity } => format!("c,{item},{quantity}"),
-            Self::ConsumeDense { item } => format!("d,{item}"),
-            Self::ConsumeStackDense { item, quantity } => format!("b,{item},{quantity}"),
+            Self::ConsumeDense { item } => format!("pd,{item}"),
+            Self::ConsumeStackDense { item, quantity } => format!("pb,{item},{quantity}"),
         }
     }
     pub fn decode(text: &str) -> Result<Self, InventoryError> {
@@ -571,7 +593,7 @@ impl Command {
             .collect::<Result<_, _>>()?;
         let small = |v: u64| u16::try_from(v).map_err(|_| InventoryError::InvalidItem);
         let word = |v: u64| u32::try_from(v).map_err(|_| InventoryError::InvalidItem);
-        Ok(match (kind, values.as_slice()) {
+        let command = match (kind, values.as_slice()) {
             ("j",[item,previous,used])=>Self::ToolWear{item:*item,previous:small(*previous)?,used:small(*used)?},
             ("H",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage,wear])=>Self::Grant(Item{
                 id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
@@ -600,7 +622,7 @@ impl Command {
                 source: small(*source)?,
                 destination: small(*destination)?,
             },
-            ("r", [item, source, destination]) => Self::Reorder {
+            ("pr" | "r", [item, source, destination]) => Self::Reorder {
                 item: *item,
                 source: small(*source)?,
                 destination: small(*destination)?,
@@ -609,12 +631,12 @@ impl Command {
                 item: *item,
                 slot: small(*slot)?,
             },
-            ("w", [item, slot]) => Self::Wear {
+            ("pw" | "w", [item, slot]) => Self::Wear {
                 item: *item,
                 slot: small(*slot)?,
             },
             ("u", [item]) => Self::Unequip { item: *item },
-            ("n", [item, slot, destination]) => Self::UnequipAt {
+            ("pn" | "n", [item, slot, destination]) => Self::UnequipAt {
                 item: *item,
                 slot: small(*slot)?,
                 destination: small(*destination)?,
@@ -629,13 +651,14 @@ impl Command {
                 item: *item,
                 quantity: word(*quantity)?,
             },
-            ("d", [item]) => Self::ConsumeDense { item: *item },
-            ("b", [item, quantity]) => Self::ConsumeStackDense {
+            ("pd" | "d", [item]) => Self::ConsumeDense { item: *item },
+            ("pb" | "b", [item, quantity]) => Self::ConsumeStackDense {
                 item: *item,
                 quantity: word(*quantity)?,
             },
             _ => return Err(InventoryError::InvalidItem),
-        })
+        };
+        Ok(if matches!(kind,"r"|"w"|"n"|"d"|"b") {Self::LegacyDense(Box::new(command))} else {command})
     }
     pub fn allocated_id(&self) -> Option<u64> {
         match self {

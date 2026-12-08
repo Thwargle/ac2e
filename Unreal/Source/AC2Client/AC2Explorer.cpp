@@ -286,18 +286,6 @@ void AAC2Explorer::EndPlay(const EEndPlayReason::Type Reason)
 void AAC2Explorer::Tick(float Delta)
 {
     Super::Tick(Delta);
-    if (auto* PC=Cast<AAC2PlayerController>(Controller); PC && !bHeld && !bDead && !PC->IsMoveInputIgnored() &&
-        !PC->CameraSteersPlayer && !PC->FreeOrbit && (!FMath::IsNearlyZero(ManualAxes.X) || !FMath::IsNearlyZero(ManualAxes.Y)))
-    {
-        // Follow the runner after an orbit without rotating the pawn into the view.
-        FRotator View=PC->GetControlRotation();
-        const double Offset=FMath::FindDeltaAngleDegrees(View.Yaw,GetActorRotation().Yaw);
-        if (!FMath::IsNearlyZero(Offset))
-        {
-            View.Yaw+=Offset*(1.0-FMath::Exp(-4.0*Delta));
-            PC->SetControlRotation(View);
-        }
-    }
     AnimationTime += Delta;
     GroundTime=GetCharacterMovement()->IsMovingOnGround()?GroundTime+Delta:0;
     UpdateSpeed();

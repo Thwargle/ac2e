@@ -21,6 +21,10 @@ class AAC2Explorer : public ACharacter
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
     bool ApplyAvatar(uint32 Physics, float Height, float Build, const FAC2Appearance &Appearance = {});
     bool PlayBehavior(uint32 Behavior,uint32 Mode=0,float Rate=1,bool Hold=false);
+    bool HitVisibleBody(const FVector& Start,const FVector& End,double& Fraction) const
+    {
+        return bThirdPerson && Model && Model->HitModel(Start,End,Fraction);
+    }
     bool HandlingItem() const {return Model && Model->HandlingItem();}
     bool ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implement = {}) const {return Model && Model->ReleasedHeldItem(Holding,Implement);}
     bool HoldingStreakActive(uint32 Holding) const {return Model && Model->HoldingStreakActive(Holding);}

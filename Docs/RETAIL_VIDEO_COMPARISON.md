@@ -359,7 +359,17 @@ the reflected view. Water at the other elevations continues to transmit the bed.
 
 `CreateLocalMemBumpMap` constructs a 256 by 256 signed two-channel field from
 a damped radial wave and two diagonal wave trains. Its signed RG displacement
-is applied at 0.04 screen scale using the native scrolling UV transform.
+is applied at 0.04 screen scale using the native scrolling UV transform
+when the retail water reflection setting is 2. At setting 1 the same reflected
+scene is sampled directly. Setting 0 leaves the animated lake and shore passes
+visible. The retail quality presets select these settings in order 0, 0, 1, 2, 2.
+
+Both the Admin and Legions decompiles gate `StartWaterBumpMap` on setting 2.
+`SceneTool::PrepareGenericRenderTarget1` and `PrepareGenericRenderTarget2`
+allocate 512 by 512 render targets. The Unreal client uses a 512-square
+reflected scene with the player camera's aspect ratio. For distorted reflections
+the shader interpolates four samples on that screen grid using the water UV
+gradient. The Graphics options expose all three modes and default to setting 1.
 The shoreline draw retains its two overlapping mask scrolls. Retail assigns a
 random phase between 0 and 0.8 to each locally assembled strip. The streamed
 mesh uses stable local phases with continuous interpolation across tile joins.
@@ -368,6 +378,12 @@ The Unreal capture reserves a margin outside the viewport for the signed ripple
 offset. The projected lookup uses the same margin so near-edge samples still
 see the reflected scene. Partial shoreline crests use the retail display-RGB
 blend before conversion to the linear framebuffer.
+
+The Icefire pond at 44.3 N, 11.7 E was rendered from one fixed position in clear
+daylight in all three modes. The reflected trees have distinct silhouettes at
+setting 1 and ripple at setting 2. Setting 0 shows the lake material and shoreline.
+A 480 by 100 pixel patch of the dry bank was identical in all three captures.
+The scene can be reproduced with `-game -AC2EnvironmentSmoke -AC2PondReflectionSmoke -AC2Block=8EB7 -AC2Radius=2` and the Icefire DAT directory.
 
 ### Ordinary lakes and Icefire shoreline assets
 

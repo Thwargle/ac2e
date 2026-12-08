@@ -117,6 +117,7 @@ class AAC2GameMode : public AGameModeBase
     friend class FAC2GeneralChatTest;
     friend class FAC2FriendsTest;
     friend class FAC2InventoryTransferTest;
+    friend class FAC2CombatPickingTest;
 #endif
     FAC2ScenePresentationBarrier ArrivalRender;
     bool bRevealing=false;

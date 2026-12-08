@@ -535,7 +535,7 @@ pub(crate) fn backpack_contents(inventory: &crate::inventory::Inventory) -> Resu
 }
 
 fn pack_backpack(args:&mut Vec<u8>, inventory:Option<&crate::inventory::Inventory>) {
-    // Four backpack segments in the local capacity policy.
+    // The retail backpack graph lists main and three side packs in display order.
     graph(
         args,
         &[
@@ -555,6 +555,10 @@ fn pack_backpack(args:&mut Vec<u8>, inventory:Option<&crate::inventory::Inventor
                 bag_items[slot as usize] = item.id;
             }
         }
+    }
+    // Earlier journals can contain grants at sparse absolute slots.
+    if inventory.is_none_or(|inv| inv.dense_bags()) {
+        bag_items.retain(|&id| id != 0);
     }
     let mut list = vec![bag_items.len() as u32];
     for id in bag_items {

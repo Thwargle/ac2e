@@ -1,6 +1,7 @@
 #include "AC2GameUI.h"
 #include "AC2Audio.h"
 #include "AC2TextureDetail.h"
+#include "AC2WaterReflection.h"
 #include "AC2GameMode.h"
 #include "AC2Explorer.h"
 #include "Camera/CameraComponent.h"
@@ -53,7 +54,8 @@ const FSetting Settings[]={
     {TEXT("Auto target"),1,0,1,1,true},
     {TEXT("Texture Detail"),4,0,4,1,false},
     {TEXT("Trilinear Filtering"),1,0,1,1,true},
-    {TEXT("Anisotropic Filtering"),1,0,1,1,true}
+    {TEXT("Anisotropic Filtering"),1,0,1,1,true},
+    {TEXT("Water Reflections"),1,0,2,1,false}
 };
 // Native GameplayOptionsProfile bits (gmCharacterUI / ggmCWInterface).
 struct FGameOptionBit {int32 Row;uint32 Bit;};
@@ -67,7 +69,7 @@ bool IsServerOption(int32 Row)
 uint32 T(const TCHAR* V){return FAC2UILayout::Token(V);}
 TArray<int32> OptionRows(int32 Tab)
 {
-    if(Tab==1)return {35,36,37,0,7,8,9,4,5,6,1,2,3,13,14,15,16,17,18};
+    if(Tab==1)return {35,36,37,38,0,7,8,9,4,5,6,1,2,3,13,14,15,16,17,18};
     if(Tab==2)return {10,11,34,19,20,21,22,23,24,25,26,27,28,29,32,30,31,33};
     if(Tab==3)return {12};
     return {};
@@ -169,6 +171,8 @@ void SAC2GameUI::RestoreOptions()
     auto* PC=Mode->GetWorld()->GetFirstPlayerController();
     if(auto* P=PC?Cast<AAC2Explorer>(PC->GetPawn()):nullptr)
     {P->Camera->SetFieldOfView(AppliedOptions[0]);P->MouseSensitivity=AppliedOptions[1];P->InvertMouse=AppliedOptions[2]>.5;P->SetCameraDistance(AppliedOptions[3]);}
+    if (!TestingOptions)
+        SetAC2WaterReflectionQuality(Mode->GetWorld(),FMath::RoundToInt(AppliedOptions[38]));
     if (!TestingOptions)
         UAC2TextureDetail::SetPreferences(FMath::RoundToInt(AppliedOptions[TextureDetailRow]), AppliedOptions[36]>.5, AppliedOptions[37]>.5);
     HealthNumbers=AppliedOptions[10]>.5;VigorNumbers=AppliedOptions[11]>.5;
@@ -301,7 +305,7 @@ void SAC2GameUI::BuildOptions()
         if(I==32)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_ShortcutNumbersText")));
         if(I==34)Native.Text.Add(T(TEXT("OptionText")),Native.Localized(TEXT("ID_Option_AutoTargetText")));
         const bool Choice = I==33 || I==TextureDetailRow;
-        if (I>=TextureDetailRow) {
+        if (I>=TextureDetailRow && I<=37) {
             const TCHAR* Keys[]={TEXT("ID_Graphics_TextureDetail"),TEXT("ID_Graphics_TrilinearFiltering"),TEXT("ID_Graphics_AnisotropicFiltering")};
             Native.Text.Add(T(TEXT("OptionText")),Native.Localized(T(Keys[I-TextureDetailRow]),0x250007c6));
         }
@@ -310,6 +314,10 @@ void SAC2GameUI::BuildOptions()
             const auto* Menu=Layout.Find(TEXT("DropDownMenu"));
             Native.Text.Add(Attribute(Menu,TEXT("selection_display")),I==33?ShortcutHeightLabel(int32(OptionValues[I])):TextureDetailLabel(int32(OptionValues[I])));
             Native.States.Add(T(TEXT("DropDownMenu")),T(OpenOptionChoice==I?TEXT("open"):TEXT("closed")));
+        }
+        if(I==38){
+            const TCHAR* Levels[]={TEXT("Off"),TEXT("Reflections"),TEXT("Distorted reflections")};
+            Native.Text.Add(T(TEXT("OptionText")),FString::Printf(TEXT("Water: %s"),Levels[FMath::Clamp(int32(OptionValues[I]),0,2)]));
         }
         if(I==17){const TCHAR* Names[]={TEXT("Fun"),TEXT("None"),TEXT("Low"),TEXT("Normal")};
             Native.Text.Add(T(TEXT("OptionText")),FString::Printf(TEXT("Blood effects: %s"),Names[FMath::Clamp(int32(OptionValues[I])-1,0,3)]));}

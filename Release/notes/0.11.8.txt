@@ -1,0 +1,7 @@
+AC2:Unreal 0.11.8 for Windows x64
+
+Right-click a moving enemy to examine the creature under the pointer when you pressed. You can click its body or name. Small mouse movements still count as a click.
+
+Object names are steadier as the camera moves. The Examine window follows your selection, and a left-button camera orbit stays where you leave it while running.
+
+Inventory uses the retail pack slots and supports moving items between all four packs. Graphics options now include the three retail water reflection modes.

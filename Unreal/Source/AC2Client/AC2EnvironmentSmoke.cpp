@@ -7,6 +7,7 @@
 #include "AC2VaultFixture.h"
 #include "AC2GameUI.h"
 #include "AC2WorldGrid.h"
+#include "AC2WaterReflection.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Engine/World.h"
@@ -327,6 +328,49 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
             }
         }
         ++SmokeStage;StageTime=0;return;
+    }
+    if(FParse::Param(FCommandLine::Get(),TEXT("AC2PondReflectionSmoke")))
+    {
+        // Position reported by the shelter player, 44.3N 11.7E.
+        const FVector Bank(2278680,2943720,0);
+        double Ground=0;
+        if(!Stream->GroundAt(Bank+FVector(0,0,100000),Ground)){Finish(false);return;}
+        const FVector Eye=Bank+FVector(0,0,Ground+240);
+        // Centre the view on the nearest submerged bed at least 2 m deep.
+        FVector Pond=FVector::ZeroVector;double Nearest=DBL_MAX;
+        for(int32 X=-12;X<=12;++X)for(int32 Y=-12;Y<=12;++Y){
+            FVector Sample=Bank+FVector(X*600,Y*600,0);
+            double Surface=0,Bed=0,Distance=FVector::DistSquared2D(Sample,Bank);
+            if(Distance<Nearest && Stream->WaterAt(Sample,Surface) &&
+               Stream->GroundAt(Sample+FVector(0,0,100000),Bed) && Bed<Surface-200){
+                Nearest=Distance;Sample.Z=Surface;Pond=Sample;
+            }
+        }
+        if(Nearest==DBL_MAX){UE_LOG(LogTemp,Error,TEXT("Reported pond has no water near the bank"));Finish(false);return;}
+        switch(SmokeStage++){
+        case 0: {
+            Sky->TimeScale=0;Sky->SetHour(14);
+            // Pick a dry, clear authored day so precipitation cannot mask the reflection.
+            int32 ClearDay=0;float BestVisibility=-1;
+            for(int32 I=0;;++I){
+                Sky->SetWeather(I);
+                if(Sky->WeatherIndex!=I)break;
+                const auto Light=Sky->Lighting();
+                const float Visibility=Light.FogMax*(1.f-Light.FogSky)*Light.Direct;
+                if(Light.Rain<=0 && Visibility>BestVisibility){BestVisibility=Visibility;ClearDay=I;}
+            }
+            Sky->SetWeather(ClearDay);Rain(0);
+            View(Eye,Pond,80);PC->ConsoleCommand(TEXT("r.Test.OverrideTimeMaterialExpressions 4"));
+            SetAC2WaterReflectionQuality(GetWorld(),1);break;
+        }
+        case 1: Capture(TEXT("AC2Pond-plain.png"));break;
+        case 2: SetAC2WaterReflectionQuality(GetWorld(),2);break;
+        case 3: Capture(TEXT("AC2Pond-distorted.png"));break;
+        case 4: SetAC2WaterReflectionQuality(GetWorld(),0);break;
+        case 5: Capture(TEXT("AC2Pond-off.png"));break;
+        default: UE_LOG(LogTemp,Display,TEXT("AC2 pond reflection modes exercised at 44.3N 11.7E, eye=%s surface=%s"),*Eye.ToString(),*Pond.ToString());Finish(true);return;
+        }
+        StageTime=0;return;
     }
     if(FParse::Param(FCommandLine::Get(),TEXT("AC2NightShoreSmoke")))
     {

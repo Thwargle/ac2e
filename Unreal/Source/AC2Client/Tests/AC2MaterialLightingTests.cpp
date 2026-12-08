@@ -144,7 +144,7 @@ bool FAC2WaterBlendRenderTest::RunTest(const FString&)
         Data.Unlock();T->UpdateResource();T->AddToRoot();return T;
     };
     auto* SplitReflection=MakeProbeTexture(64,[](int32 Y){return Y<32?FColor::Red:FColor::Blue;});
-    auto* NoDistortion=MakeProbeTexture(1,[](int32){return FColor(128,128,0);});
+
     auto* SignedDistortion=MakeProbeTexture(1,[](int32){return FColor(128,0,0);});
     TArray<UTexture2D*> Masks;
     for(uint8 Alpha:{uint8(0),uint8(128),uint8(255)}){
@@ -185,7 +185,7 @@ bool FAC2WaterBlendRenderTest::RunTest(const FString&)
     ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(.5f));
     auto BedBaseline=MakeShared<TArray<FColor>>();
     for(int32 Step=0;Step<19;++Step){
-        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([M,Mesh,Bed,World,Step,Masks,Capture,SplitReflection,NoDistortion,SignedDistortion](){
+        ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([M,Mesh,Bed,World,Step,Masks,Capture,SplitReflection,SignedDistortion](){
             M->SetScalarParameterValue(TEXT("AC2WaterReflectionReady"),Step>=3?1:0);
             M->SetScalarParameterValue(TEXT("AC2WaterReflectionHeight"),Step==3?100.f:0.f);
             if(Step==6 || Step==7 || Step==18){
@@ -223,7 +223,8 @@ bool FAC2WaterBlendRenderTest::RunTest(const FString&)
                 // Isolate reflection projection and foam coverage for these probes.
                 M->SetVectorParameterValue(TEXT("Tint"),FLinearColor::Black);
                 M->SetTextureParameterValue(TEXT("AC2WaterReflection"),SplitReflection);
-                M->SetTextureParameterValue(TEXT("AC2WaterBumpMap"),Step==16?NoDistortion:SignedDistortion);
+                M->SetScalarParameterValue(TEXT("AC2WaterDistortion"),Step==16?0.f:1.f);
+                M->SetTextureParameterValue(TEXT("AC2WaterBumpMap"),SignedDistortion);
             }
             if(Step==18){
                 M->SetScalarParameterValue(TEXT("AC2WaterReflectionReady"),0);
@@ -295,8 +296,8 @@ bool FAC2WaterBlendRenderTest::RunTest(const FString&)
                 FMath::Abs(Actual.R-Expected.X)<4 && FMath::Abs(Actual.G-Expected.Y)<4 && FMath::Abs(Actual.B-Expected.Z)<4);return true;
         }));
     }
-    ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([World,Reflection,Masks,SplitReflection,NoDistortion,SignedDistortion](){
-        for(auto* T:{SplitReflection,NoDistortion,SignedDistortion})T->RemoveFromRoot();
+    ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([World,Reflection,Masks,SplitReflection,SignedDistortion](){
+        for(auto* T:{SplitReflection,SignedDistortion})T->RemoveFromRoot();
         for(auto* T:Masks)T->RemoveFromRoot();Reflection->RemoveFromRoot();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;}));
     return true;
 }

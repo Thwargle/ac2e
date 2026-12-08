@@ -39,7 +39,7 @@ bool FAC2OptionsTest::RunTest(const FString&)
             TestEqual(TEXT("Selected tab artwork updates in the same rebuild"),UI->Native.Find(TEXT("ClientTab"))->State,T(TEXT("open")));
             TestEqual(TEXT("Unselected tab artwork is closed"),UI->Native.Find(TEXT("CommandTab"))->State,T(TEXT("closed")));
             TestEqual(TEXT("Rows use the native template height"),UI->OptionRowHeight,33);
-            TestEqual(TEXT("Content determines scrolling instead of a fixed row cap"),UI->OptionsMaxScroll,19*33-UI->OptionsList.Height());
+            TestEqual(TEXT("Content determines scrolling instead of a fixed row cap"),UI->OptionsMaxScroll,20*33-UI->OptionsList.Height());
             TestFalse(TEXT("Unchanged tab cannot apply"),UI->Buttons.Contains(TEXT("ApplyButton")));
             TestFalse(TEXT("Unchanged tab cannot recall"),UI->Buttons.Contains(TEXT("RecallButton")));
             const int32 Top=UI->OptionsThumb.Min.Y;
@@ -72,6 +72,15 @@ bool FAC2OptionsTest::RunTest(const FString&)
             TestEqual(TEXT("Only modal buttons remain clickable"),UI->Buttons.Num(),2);
             Click(TEXT("NoButton"));TestFalse(TEXT("Native No button dismisses"),UI->OptionConfirmationOpen());
         }
+        Act(TEXT("OptionsTab1"));UI->ScrollOptions(-UI->OptionsMaxScroll);
+        UI->AppliedOptions[38]=UI->OptionValues[38]=1;UI->Rebuild();
+        Click(TEXT("OptionPlus38"));
+        TestTrue(TEXT("Distorted reflections remain a draft until Apply"),UI->OptionValues[38]==2 && UI->AppliedOptions[38]==1);
+        Act(TEXT("OptionsApply"));TestEqual(TEXT("Graphics applies distorted reflections"),UI->AppliedOptions[38],2.f);
+        Click(TEXT("OptionMinus38"));Click(TEXT("OptionMinus38"));Act(TEXT("OptionsApply"));
+        TestEqual(TEXT("Graphics can turn reflections off"),UI->AppliedOptions[38],0.f);
+        Click(TEXT("OptionPlus38"));Act(TEXT("OptionsApply"));
+        TestEqual(TEXT("Graphics restores plain reflections"),UI->AppliedOptions[38],1.f);
         UI->AppliedOptions[0]=90;UI->AppliedOptions[10]=1;UI->AppliedOptions[12]=14;
         UI->OptionValues=UI->AppliedOptions;UI->RestoreOptions();
         Act(TEXT("OptionsTab1"));Act(TEXT("OptionPlus0"));

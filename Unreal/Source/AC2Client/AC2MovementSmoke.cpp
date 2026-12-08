@@ -88,15 +88,16 @@ bool SAC2GameUI::SmokeMovementInput(int32 Step,FString& Error)
             return Fail(TEXT("Running during left drag changed facing or lost the orbit"));
         Release(EKeys::LeftMouseButton);break;
     case 14:
-        if (PC->FreeOrbit || Turned()>1 || OrbitAngle()>10 ||
+        if (PC->FreeOrbit || Turned()>1 || OrbitAngle()<30 ||
             FVector::DotProduct(P->GetLastMovementInputVector().GetSafeNormal2D(),P->GetActorForwardVector())<.98)
-            return Fail(TEXT("Releasing left drag while running changed travel direction or prevented camera follow"));
+            return Fail(TEXT("Releasing left drag while running changed travel direction or lost camera bearing"));
         Key(EKeys::W,false);
         Orbit(EKeys::LeftMouseButton);Release(EKeys::LeftMouseButton);break;
     case 15:
         if (Turned()>1 || OrbitAngle()<30)return Fail(TEXT("A stationary left orbit changed the player heading or snapped back"));
-        PC->SetControlRotation(FRotator(0,InitialYaw,0));
-        Orbit(EKeys::RightMouseButton);break;
+        CameraButtonDown(FPointerEvent(0,Pointer,Pointer,{EKeys::RightMouseButton},EKeys::RightMouseButton,0,FModifierKeysState()));
+        if(OrbitAngle()>1 || Turned()>1)return Fail(TEXT("Right press did not recenter on the runner"));
+        CameraMouseMove(FPointerEvent(0,Pointer+FVector2D(450,0),Pointer,{EKeys::RightMouseButton},EKeys::Invalid,0,FModifierKeysState()));break;
     case 16:
         if (!PC->CameraSteersPlayer || Turned()<30 || OrbitAngle()>2)return Fail(TEXT("Right drag did not steer the player"));
         Release(EKeys::RightMouseButton);break;

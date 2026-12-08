@@ -2,6 +2,19 @@
 use ac2_net::protocol::*;
 use serde_json::{json, Value};
 
+// Container::GetContainerSegmentInfo reads the descriptors in RList order.
+fn pack_segments(bag: &ContainerContents) -> Option<Vec<[u32; 2]>> {
+    let graph = &bag.segments;
+    let NativeObject::List(list) = graph.root_native()? else { return None };
+    if list.native_type != ntype::R_LIST || list.items.len() != 4 { return None; }
+    list.items.iter().map(|id| {
+        let index = graph.ids.iter().position(|entry| u64::from(*entry) == *id)?;
+        let PackedEntry::Heap { object, .. } = graph.entries.get(index)? else { return None };
+        let &[capacity, used] = object.slots.as_slice() else { return None };
+        (capacity > 0 && capacity <= 1024 && used <= capacity).then_some([capacity, used])
+    }).collect()
+}
+
 /// Native world exit and the following character list are separate messages.
 /// Keep selection controls closed until the fresh list arrives, so an early
 /// click cannot race the server's reliable exit/selection transition.
@@ -427,7 +440,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                                 _ => 0,
                             };
                             let mut events=vec![
-                                json!({"event":"inventory","items":bag.items.iter().map(u64::to_string).collect::<Vec<_>>(),"equipment":equipment.iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>(),"gold":gold}),
+                                json!({"event":"inventory","segments":pack_segments(&bag),"items":bag.items.iter().map(u64::to_string).collect::<Vec<_>>(),"equipment":equipment.iter().map(|(slot,id)|json!({"slot":slot,"id":id.to_string()})).collect::<Vec<_>>(),"gold":gold}),
                             ];
                             // CPlayer::65 passes the last two LOAD arguments to the
                             // conflict handler as the region and server override.
@@ -468,7 +481,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     json!({"event":"container_state","id":container.to_string(),"open":false,"status":error})
                 }
                 Some(Ok(ScriptMessage::ContainerContents(c))) => {
-                    json!({"event":"bag","id":object.map(|o|o.id.to_string()),"items":c.items.iter().map(u64::to_string).collect::<Vec<_>>()})
+                    json!({"event":"bag","id":object.map(|o|o.id.to_string()),"segments":pack_segments(&c),"items":c.items.iter().map(u64::to_string).collect::<Vec<_>>()})
                 }
                 Some(Ok(ScriptMessage::Equipment(e))) => {
                     match e.locations() {
@@ -481,8 +494,8 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                 Some(Ok(ScriptMessage::ReorganizeContentsDone(d))) => {
                     // Native drag ordinals are insertion boundaries in the
                     // pre-removal list. The Unreal view stores final cells.
-                    let slot=d.actual_target_slot()-i32::from(d.from()==d.target() && d.actual_from_slot()<d.actual_target_slot());
-                    json!({"event":"inventory_result","status":d.status(),"id":d.item().to_string(),"slot":slot})
+                    let slot=d.actual_target_slot();
+                    json!({"event":"inventory_result","status":d.status(),"id":d.item().to_string(),"slot":slot,"reorder_from":d.actual_from_slot()})
                 }
                 Some(Ok(ScriptMessage::EquipItemDone(d))) => {
                     // Legions WM_Inventory::51 -> CPlayer::c8 ->

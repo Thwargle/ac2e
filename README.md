@@ -15,7 +15,7 @@ On Linux x86_64, extract the download and run `./Play-AC2 --dat-dir "/path/to/yo
 
 ## What works today
 
-AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. Two extended gameplay checks remain open for rain emission at block 5667 and a scripted attack at C654. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.7/RELEASE-NOTES.txt)
+AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. Two extended gameplay checks remain open for rain emission at block 5667 and a scripted attack at C654. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.8/RELEASE-NOTES.txt)
 
 - [Client behavior, renderer and controls](Unreal/README.md)
 - [Server setup, gameplay coverage and hosting](AC2E/AC2E-README.md)

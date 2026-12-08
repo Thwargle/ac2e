@@ -24,6 +24,7 @@
 #include "Materials/MaterialExpressionParticleColor.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
+#include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionVertexColor.h"
 #include "Materials/MaterialExpressionVertexNormalWS.h"
@@ -44,7 +45,8 @@ bool PrepareAC2Materials(FString &Error)
     const FString VersionPath=FPaths::Combine(FPaths::ProjectContentDir(),TEXT("AC2/Materials/template-version.txt"));
     FFileHelper::LoadFileToString(SavedVersion,*VersionPath);
     SavedVersion.TrimStartAndEndInline();
-    const bool CurrentVersion=SavedVersion==TEXT("48");
+    const bool CurrentVersion=SavedVersion==TEXT("49");
+    const bool UpdatedWaterAndParticles=SavedVersion==TEXT("48");
     const bool AddTiledTerrain=SavedVersion==TEXT("47");
     const bool ReflectionOnlyUpdate=SavedVersion==TEXT("46");
     const bool PreviousVersion=false;
@@ -85,7 +87,7 @@ bool PrepareAC2Materials(FString &Error)
     // existing page, so preserve transparent pixels instead of a black rectangle.
     const FString CapturePath=TEXT("/Game/AC2/Materials/M_AC2Capture");
     auto* CaptureMaterial=LoadObject<UMaterial>(nullptr,*(CapturePath+TEXT(".M_AC2Capture")));
-    if((!AddTiledTerrain && !ReflectionOnlyUpdate && !PreviousVersion && !CurrentVersion && !WaterOnlyUpdate && !AddedAnisotropic) || !CaptureMaterial)
+    if((!UpdatedWaterAndParticles && !AddTiledTerrain && !ReflectionOnlyUpdate && !PreviousVersion && !CurrentVersion && !WaterOnlyUpdate && !AddedAnisotropic) || !CaptureMaterial)
     {
         auto* Package=CreatePackage(*CapturePath);
         auto* Material=CaptureMaterial?CaptureMaterial:NewObject<UMaterial>(Package,TEXT("M_AC2Capture"),RF_Public|RF_Standalone);
@@ -152,8 +154,8 @@ bool PrepareAC2Materials(FString &Error)
         if(Alternate)Name+=TwoSided?TEXT("TwoSided"):TEXT("OneSided");
         const FString Path = TEXT("/Game/AC2/Materials/") + Name;
         auto *Existing = LoadObject<UMaterial>(nullptr, *(Path + TEXT(".") + Name));
-        if(Existing && AddTiledTerrain && !TiledTerrain)continue;
-        if(Existing && ReflectionOnlyUpdate && Kind!=5)continue;
+        if(Existing && Kind!=5 && Kind!=10 &&
+           (UpdatedWaterAndParticles || (AddTiledTerrain && !TiledTerrain) || (ReflectionOnlyUpdate && !TiledTerrain)))continue;
         if(Existing && (Kind<2 || Kind>6) && (PreviousVersion || ((WaterOnlyUpdate || AddedAnisotropic) && !Anisotropic)))continue;
         bool Updated = false;
         if (Existing)
@@ -564,25 +566,25 @@ bool PrepareAC2Materials(FString &Error)
             auto* Below=NewObject<UMaterialExpressionScalarParameter>(Material);Below->ParameterName=TEXT("AC2WaterBelow");Expressions.AddExpression(Below);
             auto* Time=NewObject<UMaterialExpressionTime>(Material);Expressions.AddExpression(Time);
             auto* WaterUV=NewObject<UMaterialExpressionTextureCoordinate>(Material);Expressions.AddExpression(WaterUV);
-            auto* BumpUV=NewObject<UMaterialExpressionCustom>(Material);BumpUV->OutputType=CMOT_Float2;
-            Input(BumpUV,TEXT("UV"),WaterUV);Input(BumpUV,TEXT("Time"),Time);
-            // UpdateNearWater restarts 0..1 UVs on each 40 m quad before
-            // applying its animated half-scale texture transform.
-            BumpUV->Code=TEXT("return (frac(UV)+Time*.01)*.5;");Expressions.AddExpression(BumpUV);
-            auto* Bump=NewObject<UMaterialExpressionTextureSampleParameter2D>(Material);
-            Bump->ParameterName=TEXT("AC2WaterBumpMap");Bump->Texture=Texture->Texture;
-            Bump->Coordinates.Connect(0,BumpUV);
-            // Filter the signed vectors over the reduced bump pass footprint.
-            // Use continuous input gradients so restarting a tile does not blur its edge.
-            auto Gradient=[&](const TCHAR* Code){
-                auto* G=NewObject<UMaterialExpressionCustom>(Material);G->OutputType=CMOT_Float2;
-                Input(G,TEXT("UV"),WaterUV);G->Code=Code;Expressions.AddExpression(G);return G;
-            };
-            Bump->MipValueMode=TMVM_Derivative;
-            Bump->CoordinatesDX.Connect(0,Gradient(TEXT("return ddx(UV);")));
-            Bump->CoordinatesDY.Connect(0,Gradient(TEXT("return ddy(UV);")));
-            Expressions.AddExpression(Bump);
             auto* Screen=NewObject<UMaterialExpressionScreenPosition>(Material);Expressions.AddExpression(Screen);
+            auto* Map=NewObject<UMaterialExpressionTextureObjectParameter>(Material);
+            Map->ParameterName=TEXT("AC2WaterBumpMap");Map->Texture=Texture->Texture;Expressions.AddExpression(Map);
+            auto* Bump=NewObject<UMaterialExpressionCustom>(Material);Bump->OutputType=CMOT_Float2;
+            Input(Bump,TEXT("Map"),Map);Input(Bump,TEXT("UV"),WaterUV);Input(Bump,TEXT("Time"),Time);Input(Bump,TEXT("Screen"),Screen);
+            // SceneTool rasterizes the water mesh into a 512-square buffer. Sample
+            // its four neighbouring pixel centres at the UV footprint of that pass.
+            Bump->Code=TEXT(R"(
+float2 gx=ddx(UV)/max(abs(ddx(Screen.x))*512.,1.e-5);
+float2 gy=ddy(UV)/max(abs(ddy(Screen.y))*512.,1.e-5);
+float2 f=frac(Screen*512.-.5);
+float2 uv0=UV-f.x*gx-f.y*gy;
+float2 v[4];
+[unroll] for(int i=0;i<4;i++){
+ float2 p=uv0+(i&1)*gx+(i>>1)*gy;
+ v[i]=Texture2DSampleGrad(Map,MapSampler,(frac(p)+Time*.01)*.5,.5*gx,.5*gy).rg;
+}
+return lerp(lerp(v[0],v[1],f.x),lerp(v[2],v[3],f.x),f.y);
+)");Expressions.AddExpression(Bump);
             auto* ReflectionUV=NewObject<UMaterialExpressionCustom>(Material);ReflectionUV->OutputType=CMOT_Float2;
             Input(ReflectionUV,TEXT("Screen"),Screen);Input(ReflectionUV,TEXT("Bump"),Bump);
             auto* Scale=NewObject<UMaterialExpressionScalarParameter>(Material);Scale->ParameterName=TEXT("AC2WaterProjectionScale");
@@ -590,7 +592,9 @@ bool PrepareAC2Materials(FString &Error)
             // The capture uses the reflected eye/pitch. Its vertical viewport
             // axis is reversed relative to the main view. D3D9 BUMPENVMAP
             // offsets the projected stage by the signed V8U8 texel.
-            ReflectionUV->Code=TEXT("float2 delta=clamp((Bump.rg*255.-128.)/127.,-1.,1.)*.04; return saturate(.5+(float2(Screen.x+delta.x,1.-Screen.y-delta.y)-.5)*Scale);");
+            auto* Distort=NewObject<UMaterialExpressionScalarParameter>(Material);
+            Distort->ParameterName=TEXT("AC2WaterDistortion");Expressions.AddExpression(Distort);Input(ReflectionUV,TEXT("Distort"),Distort);
+            ReflectionUV->Code=TEXT("float2 delta=clamp((Bump.rg*255.-128.)/127.,-1.,1.)*(.04*Distort); return saturate(.5+(float2(Screen.x+delta.x,1.-Screen.y-delta.y)-.5)*Scale);");
             Expressions.AddExpression(ReflectionUV);
             auto* Reflection=NewObject<UMaterialExpressionTextureSampleParameter2D>(Material);
             Reflection->ParameterName=TEXT("AC2WaterReflection");Reflection->Texture=Texture->Texture;
@@ -697,7 +701,18 @@ return FoamEnabled*saturate(2*saturate(Foam0+Foam1-.5)*FoamMask)*saturate(max(0,
                 A->A.Connect(4, Texture);
                 A->B.Connect(4, Vertex);
                 Expressions.AddExpression(A);
-                Material->GetEditorOnlyData()->Opacity.Connect(0, A);
+                auto& Opacity=Material->GetEditorOnlyData()->Opacity;
+                Opacity.Connect(0,A);
+                if(Kind==10){
+                    // ONE/ONE adds RGB independently of the image alpha. Keep
+                    // the emitter's distance and lifetime fade on the sprite.
+                    auto* One=NewObject<UMaterialExpressionScalarParameter>(Material);
+                    One->ParameterName=TEXT("AC2ParticleSourceOne");Expressions.AddExpression(One);
+                    auto* Blend=NewObject<UMaterialExpressionCustom>(Material);Blend->OutputType=CMOT_Float1;
+                    FogInput(Blend,TEXT("Coverage"),A);FogInput(Blend,TEXT("Fade"),Vertex,4);FogInput(Blend,TEXT("SourceOne"),One);
+                    Blend->Code=TEXT("return lerp(Coverage,Fade,SourceOne);");Expressions.AddExpression(Blend);
+                    Opacity.Connect(0,Blend);
+                }
             }
         }
         if (Terrain || Kind == 6)
@@ -802,7 +817,7 @@ return FoamEnabled*saturate(2*saturate(Foam0+Foam1-.5)*FoamMask)*saturate(max(0,
         UE_LOG(LogTemp, Display, TEXT("AC2 material template saved: %s"), *File);
     }
     if (!FFileHelper::SaveStringToFile(
-            TEXT("48"), *FPaths::Combine(FPaths::ProjectContentDir(), TEXT("AC2/Materials/template-version.txt"))))
+            TEXT("49"), *FPaths::Combine(FPaths::ProjectContentDir(), TEXT("AC2/Materials/template-version.txt"))))
     {
         Error = TEXT("Cannot save AC2 material template version");
         return false;

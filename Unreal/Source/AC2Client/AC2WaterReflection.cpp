@@ -24,6 +24,7 @@ struct FReflection {
     TMap<TWeakObjectPtr<AActor>,TMap<uint32,double>> Planes;
     TArray<TWeakObjectPtr<UPrimitiveComponent>> Surfaces;
     TOptional<double> ActiveHeight;
+    int32 Quality=1;
 };
 TMap<TWeakObjectPtr<UWorld>,FReflection> Reflections;
 
@@ -72,11 +73,12 @@ UTexture2D* MakeWaterBumpMap()
 
 void Bind(const FReflection& R,UMaterialInstanceDynamic* M)
 {
-    if(R.Capture.IsValid() && R.Bump.IsValid()){
+    if(R.Capture.IsValid()){
         M->SetScalarParameterValue(TEXT("AC2WaterProjectionScale"),ProjectionScale);
         M->SetTextureParameterValue(TEXT("AC2WaterReflection"),R.Capture->TextureTarget);
-        M->SetTextureParameterValue(TEXT("AC2WaterBumpMap"),R.Bump.Get());
+        if(R.Bump.IsValid())M->SetTextureParameterValue(TEXT("AC2WaterBumpMap"),R.Bump.Get());
     }
+    M->SetScalarParameterValue(TEXT("AC2WaterDistortion"),R.Quality==2?1.f:0.f);
     if(R.ActiveHeight.IsSet())M->SetScalarParameterValue(TEXT("AC2WaterReflectionHeight"),*R.ActiveHeight);
     M->SetScalarParameterValue(TEXT("AC2WaterReflectionReady"),R.ActiveHeight.IsSet()?1:0);
 }
@@ -108,13 +110,24 @@ void RegisterAC2WaterReflection(UWorld* World,UMaterialInstanceDynamic* Material
     Bind(R,Material);
 }
 
+void SetAC2WaterReflectionQuality(UWorld* World,int32 Quality)
+{
+    if(!World)return;
+    auto& R=Reflections.FindOrAdd(World);
+    Quality=FMath::Clamp(Quality,0,2);
+    if(R.Quality==Quality)return;
+    R.Quality=Quality;
+    if(!Quality)R.ActiveHeight.Reset();
+    for(auto M:R.Materials)if(M.IsValid())Bind(R,M.Get());
+}
+
 void UpdateAC2WaterReflection(UWorld* World)
 {
     if(!World || !FApp::CanEverRender())return;
     for(auto It=Reflections.CreateIterator();It;++It)if(!It.Key().IsValid())It.RemoveCurrent();
     auto* R=Reflections.Find(World);
     auto* PC=World->GetFirstPlayerController();
-    if(!R || !PC || !PC->PlayerCameraManager)return;
+    if(!R || !R->Quality || !PC || !PC->PlayerCameraManager)return;
     R->Materials.RemoveAll([](const auto& M){return !M.IsValid();});
     if(R->Materials.IsEmpty())return;
     const FVector Eye=PC->PlayerCameraManager->GetCameraLocation();
@@ -153,10 +166,9 @@ void UpdateAC2WaterReflection(UWorld* World)
     const auto Rect=Projection.GetConstrainedViewRect();
     const int32 W=Rect.Width(), H=Rect.Height();
     if(W<=0 || H<=0)return;
-    // Keep the capture projection aligned with the main camera, including
-    // when the window resizes. The original pass also uses a reduced target.
-    const int32 CaptureW=FMath::Clamp(W/2,64,768);
-    const int32 CaptureH=FMath::Max(1,FMath::RoundToInt(double(CaptureW)*H/W));
+    // SceneTool::PrepareGenericRenderTarget1 uses a square 512px target.
+    // The custom projection below still follows the main camera aspect ratio.
+    constexpr int32 CaptureW=512,CaptureH=512;
     bool Rebind=Height!=R->ActiveHeight;
     auto* Capture=R->Capture.Get();
     if(!Capture){
@@ -183,10 +195,8 @@ void UpdateAC2WaterReflection(UWorld* World)
         Capture->TextureTarget=Target;
         Capture->RegisterComponent();
         Rebind=true;
-    }else if(Capture->TextureTarget->SizeX!=CaptureW || Capture->TextureTarget->SizeY!=CaptureH){
-        Capture->TextureTarget->ResizeTarget(CaptureW,CaptureH);
     }
-    if(!R->Bump.IsValid()){
+    if(R->Quality==2 && !R->Bump.IsValid()){
         R->Bump=MakeWaterBumpMap();
         Rebind=true;
     }

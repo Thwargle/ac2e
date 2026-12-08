@@ -113,6 +113,7 @@ class SAC2GameUI : public SCompoundWidget
     friend class FAC2GeneralChatTest;
     friend class FAC2FriendsTest;
     friend class FAC2InventoryTransferTest;
+    friend class FAC2CombatPickingTest;
 #endif
     bool ShortcutInputBlocked() const;
     void SelectShortcutSet(int32 Set);
@@ -162,7 +163,7 @@ class SAC2GameUI : public SCompoundWidget
     TMap<FName, FName> ButtonActions;
     mutable TMap<FName, FString> Hints;
     FVector2D Mouse = FVector2D(-100, -100);
-    FString HoverObject, InspectedObject;
+    FString HoverObject, InspectedObject, LastExamineTarget;
     TWeakObjectPtr<class AAC2Mob> HoverMob, InspectedMob;
     double NextHover=0;
     int32 ExamineScroll=0, ExamineMaxScroll=0;
@@ -174,20 +175,24 @@ class SAC2GameUI : public SCompoundWidget
     bool OwnsPointer(FVector2D Point) const;
     bool CameraLeft=false,CameraRight=false,CameraDragging=false,CameraMoved=false;
     bool CameraPrecision=false,CameraRecapturing=false;
+    struct FWorldPick { FVector Origin=FVector::ZeroVector,Direction=FVector::ZeroVector; FString ObjectId; bool HasRay=false; };
+    FWorldPick PickWorld(FVector2D Point,bool IncludeSelf) const;
+    FWorldPick RightPressPick;
     FVector2D CameraPress,CameraScreenPress;
-    float CameraTravel=0;
+    FVector2D CameraDisplacement=FVector2D::ZeroVector;
     FReply CameraButtonDown(const FPointerEvent& E);
     FReply CameraButtonUp(const FPointerEvent& E);
     FReply CameraMouseMove(const FPointerEvent& E);
     void UpdateHover(const FGeometry&,double Time);
     void DrawWorldLabel(const FString& Text,FVector2D Point,bool Center=false,TOptional<FLinearColor> Color={});
     void BuildPointerFeedback();
+    static bool PlaceWorldText(FIntRect& Rect,const TArray<FIntRect>& Occupied,int32 Attempts);
     void BuildWorldText();
     TMap<FString,FSlateRect> WorldNameRects;
     bool DamageNumbers=true,ThirdPartyDamage=false,ShowObjectNames=true;
     float ThirdPartyDamageRange=1;
     FString WorldNameAt(FVector2D Point) const;
-    bool WorldClick(FKey Button,bool DoubleClick);
+    bool WorldClick(FKey Button,bool DoubleClick,const FWorldPick* PressPick=nullptr);
     FString AppliedItemTarget;
     int32 Filter = 0, Scroll = 0;
     mutable int32 MaxScroll = 0;
@@ -311,8 +316,9 @@ class SAC2GameUI : public SCompoundWidget
     int32 ShopNodesStart=MAX_int32,ShopIconsStart=MAX_int32;
     bool ShopOwnsPointer(FVector2D Point) const;
     bool ShopButton(FName Name) const;
-    int32 PackStart() const {return ModeHasNetwork ? (Pack?42+(Pack-1)*12:0) : Pack*24;}
-    int32 PackCount() const {return ModeHasNetwork ? (Pack?12:42) : 24;}
+    FIntRect InventoryListBounds() const;
+    int32 PackStart() const;
+    int32 PackCount() const;
     bool ModeHasNetwork=false;
     FName PressedAction;
     FVector2D ItemPressPoint;

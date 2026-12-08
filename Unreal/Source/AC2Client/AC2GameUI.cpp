@@ -50,6 +50,14 @@ const TCHAR *PackNames[] = {TEXT("PackMainContainer"), TEXT("PackOneContainer"),
 const TCHAR *PackButtons[] = {TEXT("PackMainButton"), TEXT("PackOneButton"), TEXT("PackTwoButton"),
                               TEXT("PackThreeButton")};
 } // namespace
+FIntRect SAC2GameUI::InventoryListBounds() const
+{
+    const auto* Container=Native.Find(PackNames[Pack]);
+    const auto* List=Container?Native.Descendant(*Container,TEXT("ContainerListBox")):nullptr;
+    return List?List->Clip:FIntRect(0,0,0,0);
+}
+int32 SAC2GameUI::PackStart() const {return ModeHasNetwork?Mode->Network->PackStart(Pack):(Pack==0?0:42+(Pack-1)*12);}
+int32 SAC2GameUI::PackCount() const {return ModeHasNetwork?Mode->Network->PackSizes[Pack]:(Pack==0?42:12);}
 void SAC2GameUI::Construct(const FArguments &Args)
 {
     Mode = Args._Mode;
@@ -92,6 +100,9 @@ void SAC2GameUI::Construct(const FArguments &Args)
     };
     LoadWindowGeometry(TEXT("AC2.Windows"),Native.RootOffsets,false);
     LoadWindowGeometry(TEXT("AC2.WindowSizes"),Native.RootSizes,true);
+    // The Social root carries stretch anchors from the docked HUD. Start a detached
+    // window at the DAT frame size while retaining the player's saved dimensions.
+    Native.RootSizes.FindOrAdd(Token(TEXT("SocialField")),FIntPoint(256,414));
     GConfig->GetBool(TEXT("AC2.HUD"),TEXT("ShowFPS"),ShowFps,GGameUserSettingsIni);
     FVector2D SavedFps;
     if(GConfig->GetVector2D(TEXT("AC2.HUD"),TEXT("FPSPosition"),SavedFps,GGameUserSettingsIni) && !SavedFps.ContainsNaN())
@@ -203,8 +214,20 @@ void SAC2GameUI::Tick(const FGeometry &G, double Time, float Delta)
         LastShopVendor=Mode->Network->ShopVendor;SelectedOffer=INDEX_NONE;ShopPage=0;
         if(!LastShopVendor.IsEmpty()){ShowInventory=true;UpdatePortrait();}
     }
-    if(!Frontend && ShowStats && !ExaminedSkill && !ExaminedRecipe && !InspectedObject.StartsWith(TEXT("status:")) && VisibleWorld() && Mode.IsValid() && Mode->Network)
-        Mode->Network->RefreshExamination(InspectedObject);
+    if(!Frontend && VisibleWorld() && Mode.IsValid() && Mode->Network){
+        auto& Net=*Mode->Network;
+        if(LastExamineTarget!=Net.TargetId){
+            if(ShowStats && (!Net.TargetId.IsEmpty() || InspectedObject==LastExamineTarget)){
+                InspectedObject=Net.TargetId.IsEmpty()?Net.PlayerId:Net.TargetId;
+                SelectedItem=INDEX_NONE;InspectedMob.Reset();
+                ExaminedSkill=ExaminedRecipe=0;ExamineScroll=0;
+                if(!InspectedObject.IsEmpty())Net.Examine(InspectedObject);
+            }
+            LastExamineTarget=Net.TargetId;
+        }
+        if(ShowStats && !ExaminedSkill && !ExaminedRecipe && !InspectedObject.IsEmpty() && !InspectedObject.StartsWith(TEXT("status:")))
+            Net.RefreshExamination(InspectedObject);
+    }
     Rebuild();
 }
 TArray<FString> SAC2GameUI::StatusDescription(const FString& Key) const
@@ -324,7 +347,8 @@ void SAC2GameUI::Bind(const TCHAR *Control, FName Action)
 {
     if (const auto *N = Native.Find(Control))
     {
-        if(N->State==Token(TEXT("ghosted")))return;
+        // The combat axe also toggles back to peace when clicked again.
+        if(N->State==Token(TEXT("ghosted")) && Action!=TEXT("StartAttack"))return;
         Buttons.Add(Control, SlateRect(N->Clip));
         ButtonActions.Add(Control, Action);ButtonWindows.Add(Control,N->Window);
     }
@@ -407,7 +431,7 @@ void SAC2GameUI::Rebuild()
     Show(TEXT("VigorText"), VigorNumbers);
     // The primary combat control toggles stance; the dedicated stop control only disengages.
     const bool Combat=Mode->InCombat();
-    Native.States.Add(Token(TEXT("StartAttackButton")),Token(TEXT("normal")));
+    Native.States.Add(Token(TEXT("StartAttackButton")),Token(Combat?TEXT("ghosted"):TEXT("normal")));
     Native.States.Add(Token(TEXT("StopAttackButton")),Token(Combat?TEXT("normal"):TEXT("ghosted")));
     const auto *P = Mode->Characters.Active();
     if(P && ModeHasNetwork && !SelectedNetworkItem.IsEmpty())
@@ -552,15 +576,16 @@ void SAC2GameUI::Rebuild()
         const int32 PortraitX=63+FMath::Max(0,Inventory.Width()-316)/2;
         const auto Doll=FIntRect(Inventory.Min+FIntPoint(PortraitX,52),Inventory.Min+FIntPoint(PortraitX+153,252));
         Native.Template(0x22000001,TEXT("PaperDollViewport"),Doll,Inventory,Token(TEXT("InventoryField")));
-        const FIntRect List = Native.Bounds(TEXT("ContainerListBox"));
+        const FIntRect List = InventoryListBounds();
         const int32 Columns=FMath::Max(1,List.Width()/36);
         PackMaxScroll=FMath::Max(0,FMath::DivideAndRoundUp(PackCount(),Columns)-FMath::Max(1,List.Height()/36));
         PackRow=FMath::Clamp(PackRow,0,PackMaxScroll);
-        if(const auto* N=Native.Find(0x4132bc32))Buttons.Add(TEXT("InventoryUp"),SlateRect(N->Clip));
-        if(const auto* N=Native.Find(0x312383ed))Buttons.Add(TEXT("InventoryDown"),SlateRect(N->Clip));
         for(int32 I=0;I<Native.Nodes.Num();++I){
             const auto& Bar=Native.Nodes[I];
-            if(Bar.Kind!=Token(TEXT("scrollbar")) || Bar.Window!=Token(TEXT("InventoryField")))continue;
+            if(Bar.Window!=Token(TEXT("InventoryField")))continue;
+            if(Bar.Id==0x4132bc32)Buttons.Add(TEXT("InventoryUp"),SlateRect(Bar.Clip));
+            if(Bar.Id==0x312383ed)Buttons.Add(TEXT("InventoryDown"),SlateRect(Bar.Clip));
+            if(Bar.Kind!=Token(TEXT("scrollbar")))continue;
             PackBar=Bar.Rect;
             for(int32 J=I+1;J<Native.Nodes.Num();++J)if(Native.Nodes[J].Parent==I && Native.Nodes[J].Id==Token(TEXT("widget"))){
                 const auto Offset=FIntPoint(0,PackBar.Min.Y+FMath::RoundToInt((PackBar.Height()-Native.Nodes[J].Rect.Height())*(PackMaxScroll?float(PackRow)/PackMaxScroll:0))-Native.Nodes[J].Rect.Min.Y);
@@ -1350,6 +1375,23 @@ FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
             }
             else if(Index!=INDEX_NONE)
             {
+                for(int32 TargetPack=0;TargetPack<4;++TargetPack)
+                {
+                    const FName Button(PackButtons[TargetPack]);
+                    const auto* Rect=Buttons.Find(Button);
+                    if(Rect && AllowsPanelButton(Button,Mouse) && Inside(*Rect,Mouse))
+                    {
+                        const auto& Item=P->Items[Index];
+                        if(Item.Equipped || Mode->Network->BagPack(Item.Cell)!=TargetPack)
+                        {
+                            const int32 Used=Mode->Network->PackUsed(TargetPack);
+                            if(Used<Mode->Network->PackSizes[TargetPack])
+                                Mode->Network->MoveItem(Index,Mode->Network->PackStart(TargetPack)+Used);
+                            else Mode->Notice=TEXT("That pack is full.");
+                        }
+                        break;
+                    }
+                }
                 for(const auto& B:Buttons)if(B.Key.ToString().StartsWith(TEXT("Cell")) && AllowsPanelButton(B.Key,Mouse) && Inside(B.Value,Mouse))
                     {Mode->Network->MoveItem(Index,FCString::Atoi(*B.Key.ToString().Mid(4)));break;}
                 if(WindowOwns(Token(TEXT("InventoryField")),Mouse) && !P->Items[Index].Equipped)for(int32 Bit=0;Bit<11;++Bit)
@@ -1454,10 +1496,10 @@ FReply SAC2GameUI::OnMouseWheel(const FGeometry &G, const FPointerEvent &E)
         else JournalScroll=FMath::Max(0,JournalScroll-FMath::RoundToInt(E.GetWheelDelta()*36));Rebuild();return FReply::Handled();}
     if (MapUI.Wheel(P, E.GetWheelDelta())) return FReply::Handled();
     if(ShopOwnsPointer(P)){ShopPage=FMath::Max(0,ShopPage-FMath::RoundToInt(E.GetWheelDelta()));return FReply::Handled();}
-    if (WheelWindow==Token(TEXT("InventoryField")) && ShowInventory && Inside(SlateRect(Native.Bounds(TEXT("ContainerListBox"))), P))
+    if (WheelWindow==Token(TEXT("InventoryField")) && ShowInventory && Inside(SlateRect(InventoryListBounds()), P))
     {
-        const int32 Rows=FMath::DivideAndRoundUp(PackCount(),FMath::Max(1,Native.Bounds(TEXT("ContainerListBox")).Width()/36));
-        const int32 VisibleRows=FMath::Max(1,Native.Bounds(TEXT("ContainerListBox")).Height()/36);
+        const int32 Rows=FMath::DivideAndRoundUp(PackCount(),FMath::Max(1,InventoryListBounds().Width()/36));
+        const int32 VisibleRows=FMath::Max(1,InventoryListBounds().Height()/36);
         PackRow = FMath::Clamp(PackRow - FMath::RoundToInt(E.GetWheelDelta()), 0, FMath::Max(0,Rows-VisibleRows));
         Rebuild();
         return FReply::Handled();
@@ -1612,7 +1654,11 @@ void SAC2GameUI::ToggleStats()
     SelectedItem = INDEX_NONE;
     InspectedObject.Reset();InspectedMob.Reset();ExamineScroll=0;ExaminedSkill=ExaminedRecipe=0;
     ShowStats = !ShowStats;
-    if(ShowStats && Mode.IsValid() && Mode->Network){InspectedObject=Mode->Network->PlayerId;Mode->Network->Examine(InspectedObject);}
+    if(ShowStats && Mode.IsValid() && Mode->Network){
+        LastExamineTarget=Mode->Network->TargetId;
+        InspectedObject=LastExamineTarget.IsEmpty()?Mode->Network->PlayerId:LastExamineTarget;
+        Mode->Network->Examine(InspectedObject);
+    }
     if(ShowStats)RaiseWindow(Token(TEXT("ExaminationField")));
     if (auto *PC = Controller(Mode))
         PC->SetCursor(!PC->WantsMouseLook() || ShowInventory || ShowStats || (Mode.IsValid() && Mode->bMap));

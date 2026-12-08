@@ -201,6 +201,14 @@ bool FAC2ConcurrentWindowsTest::RunTest(const FString&)
         for(const TCHAR* Name:{TEXT("InventoryField"),TEXT("SkillField"),TEXT("QuestField"),TEXT("SocialField"),TEXT("ExaminationField"),TEXT("OptionField")})
             TestNotNull(FString(TEXT("Concurrent panel: "))+Name,UI->Native.Find(Name));
         UI->Action(TEXT("Quests"));Tick();TestTrue(TEXT("Closing quests preserves inventory and skills"),UI->ShowInventory&&UI->ShowSkills&&!UI->ShowQuests);
+        Place(T(TEXT("SocialField")),FIntPoint(30,60));UI->RaiseWindow(T(TEXT("SocialField")));Tick();
+        const auto Social=UI->Native.Bounds(TEXT("SocialField"));
+        const auto SocialPage=UI->Native.Find(0x0bf77f41u)->Rect;
+        UI->Mouse=FVector2D(Social.Max)-FVector2D(2,2);
+        TestTrue(TEXT("Social corner starts resizing"),UI->BeginWindowResize());
+        UI->ResizeWindowTo(UI->Mouse+FVector2D(90,-45));UI->ResizeWindow=0;Tick();
+        TestEqual(TEXT("Social resizes on both axes"),UI->Native.Bounds(TEXT("SocialField")).Size(),Social.Size()+FIntPoint(90,-45));
+        TestEqual(TEXT("Fellowship page follows its resized frame"),UI->Native.Find(0x0bf77f41u)->Rect.Size(),SocialPage.Size()+FIntPoint(90,-45));
         UI->CloseOptions();UI->ShowSocial=false;UI->ShowStats=false;Tick();
         Place(T(TEXT("InventoryField")),FIntPoint(20,50));Place(T(TEXT("SkillField")),FIntPoint(180,90));
         UI->RaiseWindow(T(TEXT("SkillField")));Tick();

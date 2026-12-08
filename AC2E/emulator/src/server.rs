@@ -1458,18 +1458,13 @@ fn change_hand_item(
         {
             return Err(invalid("The item is no longer equipped in that slot."));
         }
-        let count = saved
-            .inventory
-            .items()
-            .filter(|item| matches!(item.location, crate::inventory::Location::Bag(_)))
-            .count() as u16;
         if requested >= crate::inventory::BAG_SLOTS {
             return Err(invalid("That backpack position is unavailable."));
         }
         crate::inventory::Command::UnequipAt {
             item: item.id,
             slot,
-            destination: requested.min(count),
+            destination: requested,
         }
     } else if equipped {
         crate::inventory::Command::Wear {

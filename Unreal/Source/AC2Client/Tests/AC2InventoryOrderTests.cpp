@@ -42,6 +42,21 @@ bool FAC2InventoryOrderTest::RunTest(const FString&)
         On->SetNumberField(TEXT("equipped"),64);Net.Handle(On);
         Order({TEXT("a"),TEXT("old"),TEXT("b")});
         TestTrue(TEXT("Only the newly equipped item occupies the hand"),Net.WornSlots.Num()==1 && Net.WornSlots.FindRef(TEXT("new"))==64);
+        // Both native swap acknowledgments can arrive while a side pack is full.
+        TArray<TSharedPtr<FJsonValue>> FullItems;
+        for(int32 I=0;I<12;++I)FullItems.Add(MakeShared<FJsonValueString>(I==1?FString(TEXT("new")):FString::FromInt(I+100)));
+        FullItems.Add(MakeShared<FJsonValueString>(TEXT("next pack")));
+        auto Full=Event(TEXT("inventory"),Profile.Id);
+        Full->SetArrayField(TEXT("items"),FullItems);
+        TArray<TSharedPtr<FJsonValue>> Segments;
+        for(int32 I=0;I<4;++I)
+            Segments.Add(MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{MakeShared<FJsonValueNumber>(I?12:42),MakeShared<FJsonValueNumber>(I==1?12:I==2?1:0)}));
+        Full->SetArrayField(TEXT("segments"),Segments);Full->SetArrayField(TEXT("equipment"),{MakeShared<FJsonValueObject>(Worn)});
+        Net.Handle(Full);Off->SetNumberField(TEXT("slot"),43);Net.Handle(Off);Net.Handle(On);Net.Handle(On);
+        TestEqual(TEXT("Swapping in a full side pack returns displaced gear to its slot"),Net.BagSlots.FindRef(TEXT("old")),43);
+        TestEqual(TEXT("The adjacent pack keeps its first item"),Net.BagSlots.FindRef(TEXT("next pack")),54);
+        TestEqual(TEXT("The full side pack keeps all twelve items"),Net.PackUsed(1),12);
+        Net.Handle(Initial);Off->SetNumberField(TEXT("slot"),1);Net.Handle(Off);Net.Handle(On);
         auto Fail=Event(TEXT("inventory_result"),TEXT("b"));Fail->SetNumberField(TEXT("status"),57);
         Fail->SetNumberField(TEXT("equipped"),2);Net.Handle(Fail);
         auto Foreign=Event(TEXT("equipment"),TEXT("other"));Foreign->SetArrayField(TEXT("slots"),{});Net.Handle(Foreign);

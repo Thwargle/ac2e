@@ -28,6 +28,9 @@
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
 #include "UnrealClient.h"
+#include "Engine/LocalPlayer.h"
+#include "Engine/GameViewportClient.h"
+#include "SceneView.h"
 #include "Camera/CameraComponent.h"
 #include "GameFramework/SpringArmComponent.h"
 #include "ProceduralMeshComponent.h"
@@ -76,6 +79,25 @@ TSharedRef<FJsonObject> Command(const TCHAR *Name)
     J->SetStringField(TEXT("command"), Name);
     return J;
 }
+bool ProjectBox(const FBox& Box,const FSceneViewProjectionData& Projection,const FMatrix& Matrix,
+    FBox2D& Bounds,bool ForSelection=false)
+{
+    const FIntRect& View=Projection.GetConstrainedViewRect();
+    bool Visible=false;
+    for(int32 I=0;I<8;++I)
+    {
+        const FVector Corner(I&1?Box.Max.X:Box.Min.X,I&2?Box.Max.Y:Box.Min.Y,I&4?Box.Max.Z:Box.Min.Z);
+        const FVector4 Clip=Matrix.TransformFVector4(FVector4(Corner,1.));
+        if(!ForSelection && Clip.W<=0.)return false;
+        if(FMath::IsNearlyZero(Clip.W))continue;
+        // SceneTool::CheckObjectSelection includes all projected corners when at
+        // least one is in view, including for a creature straddling the camera.
+        const double X=Clip.X/Clip.W,Y=Clip.Y/Clip.W;
+        Bounds+=FVector2D(View.Min.X+(1.+X)*.5*View.Width(),View.Min.Y+(1.-Y)*.5*View.Height());
+        Visible|=Clip.W>0. && FMath::Abs(X)<=1. && FMath::Abs(Y)<=1.;
+    }
+    return Bounds.bIsValid && (!ForSelection || Visible);
+}
 AAC2Explorer *Pawn(AAC2GameMode *M)
 {
     auto PC = M->GetWorld()->GetFirstPlayerController();
@@ -103,25 +125,60 @@ FAC2Appearance Aspects(const TSharedPtr<FJsonObject> &J, const TCHAR* Field=TEXT
 FAC2Network::FAC2Network(AAC2GameMode *Owner) : Mode(Owner)
 {
 }
+int32 FAC2Network::PackStart(int32 Pack) const
+{
+    int32 Start=0;
+    for(int32 I=0;I<Pack;++I)Start+=PackSizes[I];
+    return Start;
+}
+int32 FAC2Network::BagPack(int32 Slot) const
+{
+    if(Slot<0)return INDEX_NONE;
+    for(int32 I=0;I<4;++I){if(Slot<PackSizes[I])return I;Slot-=PackSizes[I];}
+    return INDEX_NONE;
+}
+int32 FAC2Network::PackUsed(int32 Pack) const
+{
+    int32 Used=0;
+    for(const auto& Entry:BagSlots)if(BagPack(Entry.Value)==Pack)++Used;
+    return Used;
+}
 void FAC2Network::RemoveBagSlot(const FString& Id)
 {
     if(const int32* Previous=BagSlots.Find(Id))
     {
         const int32 Slot=*Previous;BagSlots.Remove(Id);
-        for(auto& Entry:BagSlots)if(Entry.Value>Slot)--Entry.Value;
+        for(auto& Entry:BagSlots)if(Entry.Value>Slot && BagPack(Entry.Value)==BagPack(Slot))--Entry.Value;
     }
 }
 void FAC2Network::InsertBagSlot(const FString& Id,int32 Slot)
 {
     if(Slot<0)return; // Native -1 can indicate a merge, not a visible bag cell.
     if(const int32* Previous=BagSlots.Find(Id);Previous && *Previous==Slot)return;
-    RemoveBagSlot(Id);Slot=FMath::Clamp(Slot,0,BagSlots.Num());
-    for(auto& Entry:BagSlots)if(Entry.Value>=Slot)++Entry.Value;
+    const int32 Pack=BagPack(Slot);
+    if(Pack==INDEX_NONE)return;
+    const bool SamePack=BagSlots.Contains(Id) && BagPack(BagSlots[Id])==Pack;
+    if(!SamePack && PackUsed(Pack)>=PackSizes[Pack])return;
+    RemoveBagSlot(Id);
+    Slot=FMath::Min(Slot,PackStart(Pack)+PackUsed(Pack));
+    for(auto& Entry:BagSlots)if(Entry.Value>=Slot && BagPack(Entry.Value)==Pack)++Entry.Value;
     BagSlots.Add(Id,Slot);
 }
 void FAC2Network::SyncInventoryItems()
 {
     auto* Profile=Mode->Characters.Active();if(!Profile)return;
+    for(int32 I=0;I<PendingBagReturns.Num();)
+    {
+        const auto& Return=PendingBagReturns[I];
+        const int32 Pack=BagPack(Return.Value);
+        if(Pack!=INDEX_NONE && PackUsed(Pack)<PackSizes[Pack])
+        {
+            InsertBagSlot(Return.Key,Return.Value);
+            WornSlots.Remove(Return.Key);
+            PendingBagReturns.RemoveAt(I);
+        }
+        else ++I;
+    }
     for(const FString& Id:InventoryOwnership)
     {
         const auto* Found=Objects.Find(Id);if(!Found || !(*Found)->Entity)continue;
@@ -540,7 +597,7 @@ void FAC2Network::ClearWorld()
     for (auto &Pair : Objects)
         if (Pair.Value->Actor.IsValid())
             Pair.Value->Actor->Destroy();
-    Objects.Reset();PendingMissiles.Reset();PendingPickupSounds.Reset();AcquisitionSounds.Reset();StoryMissiles.Reset();RecentActions.Reset();
+    Objects.Reset();PendingPlayerFX.Reset();PendingMissiles.Reset();PendingPickupSounds.Reset();AcquisitionSounds.Reset();StoryMissiles.Reset();RecentActions.Reset();
     ShelterPending.Reset();ShelterSequence=0;ShelterLogFile.Reset();
     LastPickupAnimation=PickupFallbackTime=-10;
     DamageTexts.Reset();
@@ -552,7 +609,8 @@ void FAC2Network::ClearWorld()
     Friends.Reset();FriendsReceived=false;FriendError.Reset();FriendMode=0;
     Lieges.Reset();AllegianceName.Reset();AllegianceMotd.Reset();AllegiancePatron.Reset();AllegianceMonarch.Reset();AllegianceApplicant.Reset();AllegianceInvitation.Reset();AllegianceSize=0;AllegianceReceived=false;AllegianceInvitationUntil=0;
     CraftRecipes.Reset();CloseCraft();
-    BagSlots.Reset();
+    BagSlots.Reset();PendingBagReturns.Reset();
+    PackSizes[0]=42;PackSizes[1]=PackSizes[2]=PackSizes[3]=12;
     WornSlots.Reset();
     InventoryOwnership.Reset();InventoryKnown=false;
     PlayerId.Reset();
@@ -684,6 +742,12 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
 {
     if (!J)
         return;
+    // Create/placement and the visual descriptor can arrive separately.
+    // Only play recent effects belonging to this incarnation once its model exists.
+    auto ReplayFX=[&](){
+        auto Pending=MoveTemp(IsPlayer?PendingPlayerFX:Obj.PendingFX);
+        for(const auto& Fx:Pending)if(Time-Fx.At<=2.)Handle(Fx.Event);
+    };
     Obj.CachedVisual=J;
     Obj.Visual = uint32(N(J, TEXT("did")));
     Obj.Scale = V(J, TEXT("scale"), FVector::OneVector);
@@ -700,6 +764,7 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
             if (ServerArrivalEffectStrength > 0 || RevealingArrivalEffect)
                 P->PlayEffect(EnterWorldEffect, ServerArrivalEffectStrength > 0 ? ServerArrivalEffectStrength : 1.f);
             if(Obj.DamageFX>=0)P->PlayEffect(0x41000002,Obj.DamageFX);
+            if(P->HasModel())ReplayFX();
         }
         if(auto H=HUD(Mode);H && H->GameUI)H->GameUI->RefreshInventoryAppearance();
         return;
@@ -771,6 +836,7 @@ void FAC2Network::ApplyVisual(FObject &Obj, const TSharedPtr<FJsonObject> &J, bo
             Obj.PresentationBounds=A->GetComponentsBoundingBox(true).TransformBy(Body->GetComponentTransform().Inverse());
         Obj.Solid=!GroundItem && (Obj.Content || Obj.TeachingStone) && Obj.Parent.IsEmpty() && Obj.Model->EnableWorldObjectCollision()>0;
         A->SetActorEnableCollision(Obj.Solid);
+        ReplayFX();
         if(Smoke)
         {
         const FBox Bounds = A->GetComponentsBoundingBox(true);
@@ -1140,7 +1206,7 @@ bool FAC2Network::SelectWorldRay(const FVector &Origin, const FVector &Direction
     if(Id.IsEmpty()){ClearTarget();return false;}
     SelectTarget(Id);return true;
 }
-FString FAC2Network::WorldTargetAtRay(const FVector &Origin, const FVector &Direction) const
+FString FAC2Network::WorldTargetAtRay(const FVector &Origin,const FVector &Direction,double* Obstruction) const
 {
     if(!IsWorld())return FString();
     const FVector End=Origin+Direction.GetSafeNormal()*15000.;
@@ -1152,6 +1218,7 @@ FString FAC2Network::WorldTargetAtRay(const FVector &Origin, const FVector &Dire
     double Limit=1;
     if(Mode->GetWorld()->LineTraceSingleByObjectType(Wall,Origin,End,
         FCollisionObjectQueryParams(ECC_WorldStatic),Query)) Limit=Wall.Time;
+    if(Obstruction)*Obstruction=Limit;
     FString Best;
     for(const auto& E:Objects)
     {
@@ -1198,6 +1265,51 @@ FString FAC2Network::WorldTargetAtRay(const FVector &Origin, const FVector &Dire
                         Part->ProcVertexBuffer[Part->ProcIndexBuffer[I+2]].Position,Hit,Normal))
                     {Limit=FVector::DotProduct(Hit-LocalStart,Delta)/Delta.SizeSquared();Best=E.Key;}
             }
+        }
+    }
+    return Best;
+}
+
+FString FAC2Network::WorldTargetAtPoint(const FVector2D& Point,const FSceneViewProjectionData& Projection,bool IncludeSelf) const
+{
+    if(!IsWorld())return {};
+    const FMatrix Matrix=Projection.ComputeViewProjectionMatrix();
+    FVector Origin,Direction;
+    FSceneView::DeprojectScreenToWorld(Point,Projection.GetConstrainedViewRect(),Matrix.InverseFast(),Origin,Direction);
+    double WallFraction=1.;
+    FString Best=WorldTargetAtRay(Origin,Direction,&WallFraction);
+    if(!Best.IsEmpty())return Best;
+    const FVector End=Origin+Direction*15000.;
+
+    // CPhysicsObj::Draw puts the third-person player's exact hit last among
+    // actual hits. First-person and clicks through gaps in the avatar skip it.
+    if(IncludeSelf)
+    {
+        double Fraction;
+        const auto* Avatar=Pawn(Mode);
+        if(Avatar && Avatar->HitVisibleBody(Origin,End,Fraction) && Fraction<WallFraction)return PlayerId;
+    }
+
+    // SceneTool::FinishSelection considers projected object bounds only when
+    // there is no exact hit. A limb in front of another body's gap wins above.
+    const FVector Forward=Projection.ViewRotationMatrix.GetColumn(2);
+    const double WallDepth=FVector::DotProduct((Origin+(End-Origin)*WallFraction)-Projection.ViewOrigin,Forward);
+    double BestDepth=TNumericLimits<double>::Max();
+    for(const auto& Entry:Objects)
+    {
+        if(!Targetable(Entry.Key,*Entry.Value))continue;
+        const FBox Box=ObjectPresentationBounds(Entry.Key);
+        if(!Box.IsValid)continue;
+        const double Depth=FVector::DotProduct(Box.GetCenter()-Projection.ViewOrigin,Forward);
+        const double Radius=FVector::DotProduct(Box.GetExtent(),Forward.GetAbs());
+        const double FarDepth=Depth+Radius;
+        if(FarDepth<=0 || Depth-Radius>=WallDepth || FarDepth>BestDepth)continue;
+        FBox2D Rect(ForceInit);
+        if(ProjectBox(Box,Projection,Matrix,Rect,true) && Rect.IsInsideOrOn(Point) &&
+           (FarDepth<BestDepth || Entry.Key<Best))
+        {
+            BestDepth=FarDepth;
+            Best=Entry.Key;
         }
     }
     return Best;
@@ -1334,13 +1446,11 @@ bool FAC2Network::ObjectScreenBounds(const FString& Id,FBox2D& Bounds) const
     const auto Box=ObjectPresentationBounds(Id);
     Bounds=FBox2D(ForceInit);
     if(!Box.IsValid)return false;
-    for(int32 I=0;I<8;++I)
-    {
-        FVector2D Point;
-        if(!PC->ProjectWorldLocationToScreen(FVector(I&1?Box.Max.X:Box.Min.X,I&2?Box.Max.Y:Box.Min.Y,I&4?Box.Max.Z:Box.Min.Z),Point))return false;
-        Bounds+=Point;
-    }
-    return Bounds.bIsValid;
+    const ULocalPlayer* Local=PC->GetLocalPlayer();
+    FSceneViewProjectionData Projection;
+    if(!Local || !Local->ViewportClient || !Local->GetProjectionData(Local->ViewportClient->Viewport,Projection))return false;
+    const FMatrix Matrix=Projection.ComputeViewProjectionMatrix();
+    return ProjectBox(Box,Projection,Matrix,Bounds);
 }
 void FAC2Network::Examine(const FString& Id)
 {
@@ -1695,11 +1805,13 @@ void FAC2Network::UseItem(int32 Index, uint32 EquipSlot, bool PickWorldTarget)
 void FAC2Network::MoveItem(int32 Index, int32 Slot)
 {
     auto P = Mode->Characters.Active();
-    if (!IsWorld() || !P || !P->Items.IsValidIndex(Index) || Slot < 0 || Slot >= 78)
+    if (!IsWorld() || !P || !P->Items.IsValidIndex(Index) || BagPack(Slot)==INDEX_NONE)
         return;
     auto &I = P->Items[Index];
-    int32 Count=0;for(const auto& Item:P->Items)if(!Item.Equipped)++Count;
-    Slot=FMath::Min(Slot,Count);
+    const int32 Pack=BagPack(Slot), Used=PackUsed(Pack), Start=PackStart(Pack);
+    const bool SamePack=!I.Equipped && BagPack(I.Cell)==Pack;
+    if(!SamePack && Used>=PackSizes[Pack]){Mode->Notice=TEXT("That pack is full.");return;}
+    Slot=FMath::Min(Slot,Start+Used);
     if (I.Equipped)
     {
         auto J=Command(TEXT("unequip"));J->SetStringField(TEXT("id"),I.NetworkId);
@@ -1710,7 +1822,7 @@ void FAC2Network::MoveItem(int32 Index, int32 Slot)
     J->SetNumberField(TEXT("from"), I.Cell);
     // The UI names the final cell; native sorting uses a boundary in the list
     // before removing the source. Otherwise dragging to the next cell is a no-op.
-    J->SetNumberField(TEXT("to"), FMath::Min(Slot + (Slot > I.Cell ? 1 : 0), Count));
+    J->SetNumberField(TEXT("to"), FMath::Min(Slot + (SamePack && Slot>I.Cell && Slot+1<Start+PackSizes[Pack] ? 1 : 0), Start+Used));
     J->SetNumberField(TEXT("quantity"), I.Quantity);
     Send(J);
 }
@@ -2385,28 +2497,41 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if(Smoke)++SmokeMissiles;
         if(O.Actor.IsValid()){O.Actor->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);O.Actor->SetActorLocation(O.Goal);O.Actor->SetActorEnableCollision(false);}return;
     }
-    if(Event==TEXT("fx_script"))
+    if(Event==TEXT("fx_script") || Event==TEXT("fx") || Event==TEXT("stop_fx"))
     {
-        auto Found=Objects.Find(Id);if(!Found || (*Found)->Instance!=int32(N(J,TEXT("instance"))))return;
-        if(auto* Player=Id==PlayerId?Pawn(Mode):nullptr)Player->PlayEffectScript(N(J,TEXT("script")));
-        else if((*Found)->Model)(*Found)->Model->PlayEffectScript(N(J,TEXT("script")));
-        return;
-    }
-    if(Event==TEXT("fx") || Event==TEXT("stop_fx"))
-    {
-        // Private FX has no explicit IID: retail resolves it to the current player.
+        // Private FX has no explicit IID. Public events require the matching incarnation.
         if(Id.IsEmpty())Id=PlayerId;
-        auto Found=Objects.Find(Id);if(!Found || (J->HasField(TEXT("instance")) && (*Found)->Instance!=int32(N(J,TEXT("instance")))))return;
-        auto Player=Id==PlayerId?Pawn(Mode):nullptr;const uint32 Fx=N(J,TEXT("fx"));
+        if(Id.IsEmpty())return;
+        auto Found=Objects.Find(Id);
+        if(J->HasField(TEXT("instance")) && (!Found || (*Found)->Instance!=int32(N(J,TEXT("instance")))))return;
+        auto Player=Id==PlayerId?Pawn(Mode):nullptr;
+        if(!Found && Id!=PlayerId)return;
+        auto* Model=Found?(*Found)->Model.Get():nullptr;
+        const uint32 Fx=N(J,TEXT("fx"));
+        const bool Stop=Event==TEXT("stop_fx");
+        // Private, unnumbered effects may precede the player's initial Create.
+        auto& Pending=Id==PlayerId?PendingPlayerFX:(*Found)->PendingFX;
+        if(Stop)Pending.RemoveAll([&](const auto& P){return S(P.Event,TEXT("event"))==TEXT("fx") && uint32(N(P.Event,TEXT("fx")))==Fx;});
+        auto DeferUntilVisual=[&](){
+            if(Model || (Player && Player->HasModel()))return;
+            Pending.RemoveAll([&](const auto& P){return Time-P.At>2.;});
+            if(Pending.Num()<32)Pending.Add({J,Time});
+        };
+        if(Event==TEXT("fx_script")){
+            if(Player && Player->HasModel())Player->PlayEffectScript(N(J,TEXT("script")));
+            else if(Model)Model->PlayEffectScript(N(J,TEXT("script")));
+            else DeferUntilVisual();
+            return;
+        }
         if (Id == PlayerId && Fx == EnterWorldEffect)
         {
             ServerArrivalEffectStrength = Event == TEXT("stop_fx") ? 0.f : float(N(J,TEXT("strength"),1));
             if (RevealingArrivalEffect && ServerArrivalEffectStrength <= 0) return;
         }
-        if(Fx==0x41000002)(*Found)->DamageFX=Event==TEXT("stop_fx")?0:float(N(J,TEXT("strength"),1));
+        if(Found && Fx==0x41000002)(*Found)->DamageFX=Event==TEXT("stop_fx")?0:float(N(J,TEXT("strength"),1));
         if(Event==TEXT("stop_fx"))
         {
-            if(Player)Player->StopEffect(Fx);else if((*Found)->Model)(*Found)->Model->StopEffect(Fx);
+            if(Player)Player->StopEffect(Fx);else if(Model)Model->StopEffect(Fx);
             for(auto& Entry:Objects)if(Entry.Value->Parent==Id && Entry.Value->Model)Entry.Value->Model->StopEffect(Fx);
             return;
         }
@@ -2415,9 +2540,10 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             ActivateShard(Id, TargetIdValue);
         if(TargetIdValue==PlayerId){if(auto P=Pawn(Mode))Target=P->GetRootComponent();}
         else if(auto T=Objects.Find(TargetIdValue))if((*T)->Actor.IsValid())Target=(*T)->Actor->GetRootComponent();
-        bool Played=Player?Player->PlayEffect(Fx,N(J,TEXT("strength"),1),Target):(*Found)->Model && (*Found)->Model->PlayEffect(Fx,N(J,TEXT("strength"),1),Target);
+        bool Played=Player?Player->PlayEffect(Fx,N(J,TEXT("strength"),1),Target):Model && Model->PlayEffect(Fx,N(J,TEXT("strength"),1),Target);
         if(!Played)for(auto& Entry:Objects)if(Entry.Value->Parent==Id && Entry.Value->Model)
             Played|=Entry.Value->Model->PlayEffect(Fx,N(J,TEXT("strength"),1),Target);
+        if(!Played && Fx!=EnterWorldEffect && Fx!=0x41000002 && Fx!=MenhirActivateEffect)DeferUntilVisual();
         if(Smoke)UE_LOG(LogTemp,Display,TEXT("AC2 server FX %08X played=%d player=%d"),Fx,Played,Player!=nullptr);
         if(Played)++PlayedEffects;return;
     }
@@ -2701,6 +2827,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     }
     if (Event == TEXT("player"))
     {
+        if(PlayerId!=Id)PendingPlayerFX.Reset();
         PlayerId = Id;
         Mode->Characters.ActiveId = Id;
         return;
@@ -2896,11 +3023,30 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if ((Event == TEXT("inventory") || Id.IsEmpty() || Id == PlayerId) &&
             J->TryGetArrayField(TEXT("items"), List))
         {
-            BagSlots.Reset();
+            BagSlots.Reset();PendingBagReturns.Reset();
+            TArray<int32> Cells;
+            const TArray<TSharedPtr<FJsonValue>>* Segments;
+            if(J->TryGetArrayField(TEXT("segments"),Segments) && Segments->Num()==4)
+            {
+                int32 Sizes[4]={},Start=0;
+                for(int32 Pack=0;Pack<4;++Pack)
+                {
+                    const TArray<TSharedPtr<FJsonValue>>* Pair;
+                    if(!(*Segments)[Pack]->TryGetArray(Pair) || Pair->Num()!=2)break;
+                    int32 Capacity,Used;
+                    if(!(*Pair)[0]->TryGetNumber(Capacity) || !(*Pair)[1]->TryGetNumber(Used) ||
+                       Capacity<1 || Capacity>1024 || Used<0 || Used>Capacity)break;
+                    for(int32 Local=0;Local<Used;++Local)Cells.Add(Start+Local);
+                    Sizes[Pack]=Capacity;Start+=Capacity;
+                }
+                if(Sizes[3] && Cells.Num()==List->Num())FMemory::Memcpy(PackSizes,Sizes,sizeof(Sizes));
+                else Cells.Reset();
+            }
             for (int32 I = 0; I < List->Num(); ++I)
             {
                 const FString Item = (*List)[I]->AsString();
-                BagSlots.Add(Item, I);
+                if(Item.IsEmpty() || Item==TEXT("0"))continue;
+                BagSlots.Add(Item,Cells.IsValidIndex(I)?Cells[I]:I);
                 WornSlots.Remove(Item);
             }
         }
@@ -2984,6 +3130,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         InvalidateExamination(Id);InvalidateExamination(PlayerId);
         AcquisitionSounds.Remove(Id);
         if (PendingTargetItem == Id) CancelItemTarget();
+        PendingBagReturns.RemoveAll([&](const auto& Return){return Return.Key==Id;});
         InventoryOwnership.Remove(Id);
         RemoveBagSlot(Id);
         WornSlots.Remove(Id);
@@ -3042,6 +3189,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if (J->HasField(TEXT("equipped")))
         {
             const uint32 Location = N(J,TEXT("equipped"));
+            PendingBagReturns.RemoveAll([&](const auto& Return){return Return.Key==Id;});
             if (Location)
             {
                 RemoveBagSlot(Id);WornSlots.Add(Id,Location);
@@ -3049,9 +3197,15 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             else
             {
                 const int32 Destination = int32(N(J,TEXT("slot"),-1));
-                if (Destination < 0) return;
-                WornSlots.Remove(Id);
-                InsertBagSlot(Id,Destination);
+                const int32 Pack=BagPack(Destination);
+                if(Pack==INDEX_NONE)return;
+                if(!BagSlots.Contains(Id) && PackUsed(Pack)>=PackSizes[Pack])
+                    PendingBagReturns.Emplace(Id,Destination);
+                else
+                {
+                    WornSlots.Remove(Id);
+                    InsertBagSlot(Id,Destination);
+                }
             }
             InventoryOwnership.Add(Id);SyncInventoryItems();
             return;
@@ -3059,7 +3213,10 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
         if(J->HasField(TEXT("slot")))
         {
             LootItems.Remove(Id);
-            InsertBagSlot(Id,int32(N(J,TEXT("slot"),-1)));
+            int32 Destination=int32(N(J,TEXT("slot"),-1));
+            const int32 From=int32(N(J,TEXT("reorder_from"),-1));
+            if(From>=0 && From<Destination && BagPack(From)==BagPack(Destination))--Destination;
+            InsertBagSlot(Id,Destination);
             InventoryOwnership.Add(Id);SyncInventoryItems();
         }
         return;
@@ -3266,6 +3423,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
                 ExaminationError=TEXT("That object is no longer available to examine.");
             }
         }
+        PendingBagReturns.RemoveAll([&](const auto& Return){return Return.Key==Id;});
         InventoryOwnership.Remove(Id);
         RemoveBagSlot(Id);WornSlots.Remove(Id);
         if (auto P = Mode->Characters.Active())
@@ -3288,7 +3446,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     const bool IsPlayer = Id == PlayerId;
     const bool NewInstance=Event==TEXT("object") && Obj.Instance!=int32(N(J,TEXT("instance")));
     if(NewInstance && (IsPlayer || ApproachTarget==Id))ApproachTarget.Reset();
-    if(NewInstance){Obj.Dead=false;Obj.DeathStarted=0;Obj.AnimMode=AC2Motion::Peace;Obj.Element=AC2Motion::Ground;}
+    if(NewInstance){Obj.PendingFX.Reset();Obj.Dead=false;Obj.DeathStarted=0;Obj.AnimMode=AC2Motion::Peace;Obj.Element=AC2Motion::Ground;}
     if (Event == TEXT("object"))
     {
         InvalidateExamination(Id);
@@ -4169,6 +4327,7 @@ void FAC2Network::Tick(float Delta)
                             P->Boom->SetRelativeLocation(P->Boom->GetRelativeLocation()+FVector(0,0,300));
                             PC->SetControlRotation((E.Value->Actor->GetComponentsBoundingBox(true).GetCenter()-P->Boom->GetComponentLocation()).Rotation());
                         }
+                        if(FPlatformMisc::GetEnvironmentVariable(TEXT("AC2_MOUSE_SMOKE"))==TEXT("1"))SetCombat(true);
                         ++CombatSmokeStep;Started=0;return;
                     }
                     FString RadarError;

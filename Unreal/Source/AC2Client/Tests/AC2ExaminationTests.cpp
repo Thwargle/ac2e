@@ -211,6 +211,7 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
         TestTrue(TEXT("Unknown server examination target sends no requests"),ReadCommands().IsEmpty());
         UI->ClosePanels();Due();
 
+        Net.TargetId=TEXT("202");
         UI->InspectTarget(TEXT("202"));
         TestTrue(TEXT("Opening panel requests authoritative object profile"),ReadCommands().Contains(TEXT("\"id\":\"202\"")));
         Profile(TEXT("202"),TEXT("Red Soldier Wasp"),TEXT("Health: 100 / 100"));Tick();
@@ -247,9 +248,10 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
         Net.ExaminationStarted=FPlatformTime::Seconds();Tick();
         TestTrue(TEXT("Death updates both name and health"),Shows(TEXT("Corpse of Red Soldier Wasp")) && Shows(TEXT("Health: 0 / 100")));
 
-        // The selected combat target is independent from the inspected object.
+        // An open panel follows a newly selected target without raising the window.
         Net.TargetId=TEXT("303");ReceiveVital(TEXT("202"),0x103,0);Due();Tick();
-        TestTrue(TEXT("Inspection continues on its own object"),ReadCommands().Contains(TEXT("\"id\":\"202\"")));
+        TestEqual(TEXT("Open examination follows selection"),UI->InspectedObject,FString(TEXT("303")));
+        TestTrue(TEXT("Selection requests the new profile"),ReadCommands().Contains(TEXT("\"id\":\"303\"")));
         UI->InspectTarget(TEXT("101"));
         TestTrue(TEXT("Rapid target switch waits for server cooldown"),ReadCommands().IsEmpty());
         Profile(TEXT("202"),TEXT("Old target"),TEXT("Health: 0 / 100"));

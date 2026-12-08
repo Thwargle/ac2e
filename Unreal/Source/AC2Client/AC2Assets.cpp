@@ -4735,7 +4735,7 @@ bool FAC2AssetLibrary::AuditLocomotion(uint32 VisualId, FString &Details)
 bool FAC2AssetLibrary::ParticleMaterialUsesLighting(uint32 Id)
 {
     const auto M=Impl->Material(Id);
-    return M && !M->Layers.IsEmpty() && M->Layers[0].ParticleLighting;
+    return M && !M->Layers.IsEmpty() && M->Layers[FImpl::SelectedLayer(*M)].ParticleLighting;
 }
 UMaterialInterface *FAC2AssetLibrary::ParticleMaterial(uint32 Id)
 {
@@ -4753,6 +4753,10 @@ UMaterialInterface *FAC2AssetLibrary::ParticleMaterial(uint32 Id)
     Impl->Objects.Add(M);
     if (I)
         M->SetTextureParameterValue(TEXT("Albedo"), Impl->Texture(*I));
+    if(Native && !Native->Layers.IsEmpty() && !Native->Layers[FImpl::SelectedLayer(*Native)].MaterialDiffuse)
+        Tint=FLinearColor::White;
+    if(Additive && Native->Layers[FImpl::SelectedLayer(*Native)].SourceBlend==2)
+        M->SetScalarParameterValue(TEXT("AC2ParticleSourceOne"),1.f);
     M->SetVectorParameterValue(TEXT("Tint"), Tint);
     Impl->TrackMaterial(Id, M);
     return M;

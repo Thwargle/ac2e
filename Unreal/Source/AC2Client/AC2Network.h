@@ -13,6 +13,7 @@
 
 class AAC2GameMode;
 struct FAC2FoliageContact;
+struct FSceneViewProjectionData;
 struct FAC2ConnectionSettings
 {
     FString Host=TEXT("127.0.0.1"),Account=TEXT("local"),Ticket,DirectPassword,Protocol,DatDirectory;
@@ -116,7 +117,8 @@ class FAC2Network
     TArray<FExaminationRow> ExaminationRows;
     bool ExaminationPending=false;
     bool SelectWorldRay(const FVector &Origin, const FVector &Direction);
-    FString WorldTargetAtRay(const FVector &Origin, const FVector &Direction) const;
+    FString WorldTargetAtRay(const FVector& Origin,const FVector& Direction,double* WallFraction=nullptr) const;
+    FString WorldTargetAtPoint(const FVector2D& Point,const FSceneViewProjectionData& Projection,bool IncludeSelf) const;
     void Attack();
     void SetCombat(bool Enabled);
     bool RequestedCombat() const {return Time<CombatRequestUntil ? LastCombatRequest : Combat;}
@@ -137,6 +139,10 @@ class FAC2Network
     bool OwnsInventoryItem(const FString& Id) const {return InventoryOwnership.Contains(Id);}
     TOptional<uint32> HeldImplement(uint32 Slot) const;
     void MoveItem(int32 Index, int32 Slot);
+    int32 PackSizes[4]={42,12,12,12};
+    int32 PackStart(int32 Pack) const;
+    int32 BagPack(int32 Slot) const;
+    int32 PackUsed(int32 Pack) const;
     void DropItem(int32 Index);
     TOptional<uint32> DepositChestType() const;
     void DepositItem(int32 Index,int32 Destination,int32 Quantity);
@@ -273,6 +279,7 @@ class FAC2Network
     friend class FAC2HeldRunningTest;
     friend class FAC2SwimmingRenderTest;
     friend class FAC2TargetPresentationTest;
+    friend class FAC2CombatPickingTest;
     friend class FAC2AnimationContinuityTest;
     friend class FAC2NetworkPresentationTest;
     friend class FAC2StoryMissileRenderTest;
@@ -317,6 +324,8 @@ class FAC2Network
     int32 FoliageSmokeStep=0;
     int8 PlayerGroove=0;
     double FoliageSmokeNext=0;
+    struct FPendingFX { TSharedPtr<FJsonObject> Event; double At; };
+    TArray<FPendingFX> PendingPlayerFX;
     struct FObject
     {
         uint32 Visual = 0, Cell = 0, Entity = 0, Icon = 0;
@@ -350,6 +359,7 @@ class FAC2Network
         float BodyHeight=180;
         FAC2Appearance Aspects;
         TSharedPtr<FJsonObject> CachedVisual;
+        TArray<FPendingFX> PendingFX;
         TWeakObjectPtr<AActor> Actor;
         TWeakObjectPtr<USceneComponent> Body;
         // Body-local bounds captured when the visual is built. Animation must
@@ -470,6 +480,8 @@ class FAC2Network
     TMap<FString, int32> BagSlots;
     TSet<FString> InventoryOwnership;
     TMap<FString, uint32> WornSlots;
+    // Icefire can acknowledge the displaced equipment before the new item leaves a full pack.
+    TArray<TPair<FString,int32>> PendingBagReturns;
     void RemoveBagSlot(const FString& Id);
     void InsertBagSlot(const FString& Id,int32 Slot);
     void SyncInventoryItems();
