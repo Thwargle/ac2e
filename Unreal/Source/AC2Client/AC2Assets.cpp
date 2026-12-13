@@ -3942,7 +3942,7 @@ void FAC2AssetLibrary::Animate(float Time, float Speed,
                         AnimationEffects.Append(ActionGraph->EffectsBetween(Wraps>0?Action.Loop.Start:PreviousPhase,FMath::Min(Phase,1.),Input));
                         for (int32 I=FirstEvent; I<AnimationEffects.Num(); ++I) AnimationEffects[I].SourceAction=Action.Instance;
                     }
-                    auto ActionPose=ActionGraph->Sample(float(FMath::Min(Phase,.99999)),Input,Pose);
+                    auto ActionPose=ActionGraph->Sample(float(FMath::Min(Phase,.99999)),Input,Pose,FAC2Animator::ELayer::Overlay);
                     const float In=Action.Ramp>0?float(FMath::Min(1.,Action.Time/Action.Ramp)):1.f;
                     const float Out=Action.Hold||Action.Ramp<=0?1.f:float(FMath::Clamp((Action.Duration-Action.Time)/Action.Ramp,0.,1.));
                     const float Weight=FMath::Min(In,Out);
@@ -3955,7 +3955,7 @@ void FAC2AssetLibrary::Animate(float Time, float Speed,
         if(Impl->Mode!=AC2Motion::Dead)for(uint32 Behavior:Impl->Behaviors.InitialBehaviors)
             if(Behavior==0x40000003 || Behavior==0x40000010)
                 if(auto Tweak=Impl->Graph(G,Impl->Behaviors.Key(Impl->Element,Impl->Mode,Behavior)))
-                    Pose=Tweak->Sample(0,G.Motion,Pose);
+                    Pose=Tweak->Sample(0,G.Motion,Pose,FAC2Animator::ELayer::Overlay);
         if(G.TransitionPose.Num()==Pose.Num() && G.TransitionTime<G.TransitionDuration)
         {
             G.TransitionTime=FMath::Min(G.TransitionDuration,G.TransitionTime+Delta);
@@ -5366,6 +5366,21 @@ bool FAC2AssetLibrary::LightingCellAt(const FVector& Position,uint32& Cell) cons
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
+bool FAC2AssetLibrary::ReadBodySetup(uint32 VisualId, FAC2Setup& Setup, uint32& Map, FVector& Scale)
+{
+    FAC2DecodedVisual Visual;
+    if (!Impl->Visual(VisualId, Visual)) return false;
+    for (const auto& Part : Visual.Parts)
+    {
+        if (Part.Parent || !Part.AnimMap || !Part.Setup) continue;
+        TArray<uint8> Bytes;
+        Map = Part.AnimMap;
+        Scale = Visual.Scale;
+        return Impl->Read(Part.Setup, Bytes) && Setup.Decode(Part.Setup, Bytes);
+    }
+    return false;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2AttachmentStreakTest,"AC2.Data.AttachmentStreaks",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAC2AttachmentStreakTest::RunTest(const FString&)

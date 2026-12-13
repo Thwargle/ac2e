@@ -116,8 +116,9 @@ class FAC2Animator
     float JumpDelay(const FAC2AnimatorInput &Input) const;
     const FAC2Animation* DominantClip(const FAC2AnimatorInput &Input) const;
     FAC2HoldLoop HoldLoop(const FAC2AnimatorInput &Input) const;
+    enum class ELayer { Base, Overlay };
     TArray<FTransform> Sample(float Phase, const FAC2AnimatorInput &Input,
-                              const TArray<FTransform> &Rest) const;
+                              const TArray<FTransform> &Rest, ELayer Layer = ELayer::Base) const;
     TArray<uint32> ActiveClips(const FAC2AnimatorInput &Input) const;
     // Looping tracks pass unwrapped cycle times; pose sampling still uses the fractional phase.
     TArray<FAC2Animation::FEffect> EffectsBetween(double From,double To,const FAC2AnimatorInput& Input,

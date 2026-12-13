@@ -327,7 +327,7 @@ float FAC2Animator::JumpDelay(const FAC2AnimatorInput& Input) const
     return Phase*Period(Input);
 }
 TArray<FTransform> FAC2Animator::Sample(float Phase, const FAC2AnimatorInput &Input,
-                                        const TArray<FTransform> &Rest) const
+                                        const TArray<FTransform> &Rest, ELayer Layer) const
 {
     TArray<FWeighted> Clips;
     Gather(Root.Get(), Input, 1, Clips);
@@ -357,10 +357,20 @@ TArray<FTransform> FAC2Animator::Sample(float Phase, const FAC2AnimatorInput &In
             Weights[I] += W;
         }
     }
-    // Authored partial bone weights leave the underlying locomotion/rest pose visible.
-    for(int32 I=0;I<Pose.Num();++I)
-        if(Weights[I]>0 && Weights[I]<1)
-        {FTransform Mixed;Mixed.Blend(Rest[I],Pose[I],Weights[I]);Pose[I]=Mixed;}
+    // CPartArray::DoAnimation (7160 004E3710) normalizes each contributed
+    // bone. The running average above already does this. Only overlays have
+    // a lower animation to blend with, e.g. an action over locomotion.
+    for (int32 I = 0; I < Pose.Num(); ++I)
+    {
+        if (Weights[I] < .0002f)
+            Pose[I] = Rest[I];
+        else if (Layer == ELayer::Overlay && Weights[I] < 1.f)
+        {
+            FTransform Mixed;
+            Mixed.Blend(Rest[I], Pose[I], Weights[I]);
+            Pose[I] = Mixed;
+        }
+    }
     for(const auto& C:Clips)
     {
         const auto& N=*C.Node;

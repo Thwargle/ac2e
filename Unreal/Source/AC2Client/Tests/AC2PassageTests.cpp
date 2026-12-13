@@ -1,3 +1,4 @@
+#include "AC2Animation.h"
 #include "AC2Assets.h"
 #include "AC2CharacterData.h"
 #include "AC2Explorer.h"
@@ -17,6 +18,72 @@
 #include "Misc/AutomationTest.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2AvatarIdleTest,"AC2.Data.AvatarLoginIdle",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2AvatarIdleTest::RunTest(const FString&)
+{
+    const FString Directory=AC2::ResolveDatDirectory(TEXT(""));
+    FAC2CharacterCatalog Catalog;FAC2AssetLibrary Reference;FAC2DatArchive Portal;FString Error;
+    if(!TestTrue(TEXT("Native avatar catalog"),Catalog.Open(Directory,Error) &&
+        Reference.Open(Directory,Error) && Portal.Open(Directory/TEXT("portal.dat"),1,Error)))return false;
+    TestEqual(TEXT("All playable race and sex combinations"),Catalog.Avatars.Num(),10);
+    const auto Init=UWorld::InitializationValues().AllowAudioPlayback(false).RequiresHitProxies(false)
+        .CreateNavigation(false).CreateAISystem(false).ShouldSimulatePhysics(false).CreateFXSystem(false);
+    auto* World=UWorld::CreateWorld(EWorldType::Game,false,NAME_None,nullptr,true,ERHIFeatureLevel::Num,&Init);
+    GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+    World->SetGameInstance(NewObject<UGameInstance>(GEngine));
+    World->GetWorldSettings()->DefaultGameMode=AAC2GameMode::StaticClass();World->SetGameMode(FURL());
+    World->InitializeActorsForPlay(FURL());
+    World->GetAuthGameMode<AAC2GameMode>()->DatDirectory=Directory;
+    for(const auto& Avatar:Catalog.Avatars)
+    for(uint32 Mode:{AC2Motion::Peace,0x41000010u,0x41000011u})
+    {
+        const FString Label=FString::Printf(TEXT("%s %s %08X stance %08X"),*Catalog.RaceName(Avatar.Race),
+            Avatar.Sex==8192?TEXT("female"):TEXT("male"),Avatar.BodyVisual,Mode);
+        FAC2Setup Setup;uint32 Map=0;FVector Scale;
+        if(!TestTrue(Label+TEXT(" body setup"),Reference.ReadBodySetup(Avatar.BodyVisual,Setup,Map,Scale)))continue;
+        // Both Lugian variants have partial bone weights in the two non-peace
+        // stances. Follow the actual map switch rather than assuming its default.
+        FAC2AnimatorInput Input;Input.Element=AC2Motion::Ground;Input.Mode=Mode;Input.Terrain=0x80000001;
+        const auto Graph=FAC2Animator::Load(Portal,Map,0x80000012);
+        const auto* Idle=Graph?Graph->DominantClip(Input):nullptr;
+        if(!TestTrue(Label+TEXT(" native idle"),Idle && Graph->ActiveClips(Input).Num()==1 && Idle->Period>0))continue;
+        auto* Player=World->SpawnActor<AAC2Explorer>();
+        if(!TestTrue(Label+TEXT(" apply server body visual"),Player && Player->ApplyAvatar(Avatar.BodyVisual,1,1,
+            Avatar.Resolve(Avatar.Defaults()))))continue;
+        Player->SetNativeMode(Mode);
+        double MaxError=0;
+        // Compare with the authored clip independently of the graph blender.
+        // A static bind pose or a partial blend toward it must fail on both hands.
+        constexpr float Step=1.f/30;
+        for(int32 Frame=0;Frame<=120;++Frame)
+        {
+            if(Frame)
+            {
+                Player->GetCharacterMovement()->Velocity=Frame>30 && Frame<=60?FVector(250,0,0):FVector::ZeroVector;
+                Player->Tick(Step);
+            }
+            if(!(Frame==0 && Mode==AC2Motion::Peace) && Frame!=24 && Frame!=90 && Frame!=120)continue;
+            const auto Bones=Setup.World(Idle->Sample(Frame*Step,Setup.Rest),false);
+            for(uint32 Hand:{1u,2u})
+            {
+                const auto* Socket=Setup.Sockets.Find(Hand);FTransform Actual;
+                if(!TestTrue(Label+TEXT(" animated hand socket"),Socket && Bones.IsValidIndex(Socket->Bone) &&
+                    Player->HoldingTransform(Hand,Actual)))continue;
+                const FVector Expected=(Socket->Frame.ToMatrixWithScale()*Bones[Socket->Bone]).GetOrigin()*Scale;
+                const FVector Position=Player->Body->GetComponentTransform().InverseTransformPosition(Actual.GetLocation());
+                MaxError=FMath::Max(MaxError,FVector::Distance(Position,Expected));
+                TestTrue(FString::Printf(TEXT("%s frame %d hand %u idle error %.3f cm"),*Label,Frame,Hand,
+                    FVector::Distance(Position,Expected)),FVector::Distance(Position,Expected)<.1);
+            }
+        }
+        AddInfo(FString::Printf(TEXT("%s map %08X max idle hand error %.4f cm"),*Label,Map,MaxError));
+        Player->Destroy();
+    }
+    World->DestroyWorld(false);GEngine->DestroyWorldContext(World);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2TumerokPassageTest,"AC2.Data.TumerokPassageWalking",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2TumerokPassageTest::RunTest(const FString&)

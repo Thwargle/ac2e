@@ -143,6 +143,9 @@ class FAC2AssetLibrary : public FGCObject
     int32 AnimationCount() const;
     int32 MovementAnimationUpdates() const;
     bool AuditLocomotion(uint32 Visual, FString &Details);
+#if WITH_DEV_AUTOMATION_TESTS
+    bool ReadBodySetup(uint32 VisualId, FAC2Setup& Setup, uint32& Map, FVector& Scale);
+#endif
     // Offline inspection only: enumerate renderer record families through the
     // runtime decoders. Does not imply that all decoded semantics are rendered.
     TSharedPtr<class FJsonObject> AuditRenderRecords(FString &Error);

@@ -1,0 +1,3 @@
+AC2:Unreal 0.11.9 for Windows x64
+
+Female Tumerok characters now use their native idle pose when entering the world and after they stop walking. The same animation correction applies to other models, including Lugian weapon stances.

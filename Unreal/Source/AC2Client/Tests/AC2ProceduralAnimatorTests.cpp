@@ -39,6 +39,21 @@ bool FAC2ProceduralAnimatorTest::RunTest(const FString&)
     FAC2AnimatorState State;State.Random.Initialize(42);
     FAC2AnimatorInput Input;Input.State=&State;
     TArray<FTransform> Rest{FTransform::Identity};
+    // A lightly weighted bone supplies its entire transform in an idle clip,
+    // but masks the same transform when layered over another animation.
+    for (float Weight : {0.f, .0001f, .01f, 1.f})
+    {
+        auto& Clip=Records.Add(0x05001007);
+        Word(Clip,0x05001007);Word(Clip,0x40000001);Float(Clip,2);Word(Clip,1);
+        Word(Clip,0);Word(Clip,1);Float(Clip,1);Float(Clip,0);Float(Clip,0);Float(Clip,0);
+        Word(Clip,0);Word(Clip,1);Float(Clip,Weight);Float(Clip,0);
+        auto Graph=FAC2Animator::Load(Read,0x05001007,0);
+        if(!TestTrue(TEXT("Weighted bone clip loads"),Graph.IsValid()))return false;
+        const double Base=Graph->Sample(0,Input,Rest)[0].GetTranslation().X;
+        const double Overlay=Graph->Sample(0,Input,Rest,FAC2Animator::ELayer::Overlay)[0].GetTranslation().X;
+        TestEqual(TEXT("Base pose normalizes contributing weights"),Base,Weight<.0002f?0.:100.);
+        TestTrue(TEXT("Overlay retains its bone mask"),FMath::IsNearlyEqual(Overlay,Base*Weight,.0001));
+    }
     TestEqual(TEXT("initial random child"),R->ActiveClips(Input)[0],0x05001001u);
     TestEqual(TEXT("initial period"),R->Period(Input),2.f);
     TSet<uint32> Seen;bool Ramped=false;
@@ -130,15 +145,47 @@ bool FAC2InstalledAnimationAudit::RunTest(const FString&)
 {
     FAC2DatArchive Portal;FString Error;TArray<FAC2DatEntry> Entries;
     if(!TestTrue(TEXT("enumerate installed portal.dat"),Portal.Open(FPaths::Combine(AC2::ResolveDatDirectory(TEXT("")),TEXT("portal.dat")),1,Error) && Portal.Enumerate(Entries,Error)))return false;
-    int32 GraphCount=0,Bindings=0;
+    int32 GraphCount=0,Bindings=0,LeafCount=0,PartialCount=0,IdleCount=0;
     TSet<uint32> Animators;
     for(const auto& E:Entries)if((E.Id>>24)==5)Animators.Add(E.Id);
     for(const auto& E:Entries)
     {
         if((E.Id>>24)==5)
         {
-            if(!FAC2Animator::Load(Portal,E.Id,0))AddError(FString::Printf(TEXT("Undecodable animation %08X"),E.Id));
+            const auto Graph=FAC2Animator::Load(Portal,E.Id,0);
+            if(!Graph){AddError(FString::Printf(TEXT("Undecodable animation %08X"),E.Id));continue;}
             ++GraphCount;
+            // Test each leaf directly, including clips only reached through a
+            // non-default stance, a random choice or a movement lattice.
+            const FAC2AnimatorInput Input;
+            const auto Clips=Graph->ActiveClips(Input);
+            if(Clips.Num()!=1 || Clips[0]!=E.Id)continue;
+            const auto* Clip=Graph->DominantClip(Input);
+            ++LeafCount;
+            TArray<FTransform> Rest;
+            Rest.Init(FTransform(FVector(13,29,47)),Clip->Tracks.Num());
+            bool Partial=false;
+            for(float Phase:{0.f,.25f,.5f,.75f})
+            {
+                const auto Raw=Clip->Sample(Phase*Clip->Period,Rest);
+                const auto Base=Graph->Sample(Phase,Input,Rest);
+                const auto Overlay=Graph->Sample(Phase,Input,Rest,FAC2Animator::ELayer::Overlay);
+                for(int32 Bone=0;Bone<Raw.Num();++Bone)
+                {
+                    const float Weight=Clip->BoneWeight(Bone,Phase);
+                    const bool Active=Weight>=.0002f;
+                    Partial|=Active && Weight<1;
+                    FTransform Masked;
+                    Masked.Blend(Rest[Bone],Raw[Bone],Active?FMath::Min(Weight,1.f):0.f);
+                    if(!Base[Bone].Equals(Active?Raw[Bone]:Rest[Bone],.0001) || !Overlay[Bone].Equals(Masked,.0001))
+                    {
+                        AddError(FString::Printf(TEXT("Pose mismatch on clip %08X bone %d phase %.2f weight %g"),
+                            E.Id,Bone,Phase,Weight));
+                        break;
+                    }
+                }
+            }
+            PartialCount+=Partial;
         }
         if((E.Id>>24)!=3)continue;
         TArray<uint8> Data;
@@ -149,12 +196,24 @@ bool FAC2InstalledAnimationAudit::RunTest(const FString&)
         {
             const uint32 Key=Reader.Word(),Graph=Reader.Word();
             if(Graph && !Animators.Contains(Graph))AddError(FString::Printf(TEXT("Animation map %08X key %08X references missing graph %08X"),E.Id,Key,Graph));
+            if(Key==0x80000012 && Graph)
+            {
+                ++IdleCount;
+                auto Idle=FAC2Animator::Load(Portal,Graph,0);
+                if(!Idle){AddError(FString::Printf(TEXT("Missing idle graph for %08X"),E.Id));continue;}
+                FAC2AnimatorInput Input;
+                Input.Element=AC2Motion::Ground;Input.Mode=AC2Motion::Peace;Input.Terrain=0x80000001;
+                if(Idle->ActiveClips(Input).IsEmpty())
+                    AddError(FString::Printf(TEXT("No ground idle clip for map %08X"),E.Id));
+            }
             ++Bindings;
         }
         if(!Reader.End())AddError(FString::Printf(TEXT("Invalid animation map %08X"),E.Id));
     }
     AddInfo(FString::Printf(TEXT("Audited %d installed native animators and %d animation-map bindings"),GraphCount,Bindings));
-    return TestTrue(TEXT("installed archive contains native animation sets"),GraphCount>0 && Bindings>0);
+    AddInfo(FString::Printf(TEXT("Checked %d idle maps and %d clips as base poses and overlays (%d partially weighted)"),
+        IdleCount,LeafCount,PartialCount));
+    return TestTrue(TEXT("installed archive contains native animation sets"),IdleCount>0 && PartialCount>0 && Bindings>0);
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2InstalledProceduralTest,"AC2.Data.InstalledProceduralAnimators",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
