@@ -196,7 +196,7 @@ bool FAC2DamageRenderTest::RunTest(const FString&)
                     TestTrue(FString::Printf(TEXT("%08X rendered healing restores appearance (%d changed pixels)"),Visual,Changed),Changed<10);
                 }
                 else TestTrue(TEXT("Next native wound stage changes visible pixels"),Different>50);
-                TArray<uint8> PNG;FImageUtils::CompressImageArray(Portrait->Image->SizeX,Portrait->Image->SizeY,Pixels,PNG);
+                TArray64<uint8> PNG;FImageUtils::PNGCompressImageArray(Portrait->Image->SizeX,Portrait->Image->SizeY,Pixels,PNG);
                 TestTrue(TEXT("Save wound comparison"),FFileHelper::SaveArrayToFile(PNG,*(Output/FString::Printf(TEXT("%08X-%d-health%.0f.png"),Visual,Step,Health))));
                 State->Previous=MoveTemp(Pixels);return true;
             }));

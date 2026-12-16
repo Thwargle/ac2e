@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.8',
+    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.9',
     [string]$Inno = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     [string]$Python = 'python',
     [switch]$UseArchivedGame,

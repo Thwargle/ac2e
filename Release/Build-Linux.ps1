@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.8',
+    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.9',
     [string]$ToolchainRoot = $env:LINUX_MULTIARCH_ROOT,
     [string]$Python = 'python',
     [string]$Distribution = 'Ubuntu',

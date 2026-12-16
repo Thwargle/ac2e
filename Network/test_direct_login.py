@@ -62,7 +62,7 @@ def main():
         if '--ui' in sys.argv:
             password = uuid.uuid4().hex[:7]+'!'
             log_path = directory / 'ui.log'
-            args = [str(Path('C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor.exe')),
+            args = [str(Path('C:/Program Files/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor.exe')),
                     str(ROOT/'Unreal/AC2Unreal.uproject'), '-game', '-AC2Online',
                     '-AC2Server=127.0.0.1', '-AC2Port='+str(port), '-AC2Account='+account,
                     '-AC2AccountUrl=https://unused.invalid', '-AC2DirectLoginSmoke',

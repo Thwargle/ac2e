@@ -2,7 +2,7 @@
 
 [Download the Windows installer and see the update guide](https://thwargle.com/ac2-unreal/).
 
-Native Unreal Engine 5.8 client foundation for Asheron's Call 2. The active project
+Native Unreal Engine 5.9 client foundation for Asheron's Call 2. The active project
 is `AC2Unreal.uproject`; it has no ACEClient dependency. It supports offline exploration
 and native multiplayer through AC2E or Pyrealium. See [network setup](../Network/README.md)
 and the [AC2E server project](../AC2E/AC2E-README.md) for capabilities and limits.

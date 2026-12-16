@@ -6,7 +6,7 @@ param(
     [string]$Block = '5667',
     [ValidateRange(1, 6)][int]$Radius = 2,
     [ValidateRange(0, 24)][double]$Hour = 12,
-    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.8',
+    [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.9',
     [switch]$SkipBuild,
     [switch]$Dx11,
     [switch]$Smoke,
@@ -41,7 +41,7 @@ $project = Join-Path $PSScriptRoot 'Unreal/AC2Unreal.uproject'
 $build = Join-Path $EngineRoot 'Engine/Build/BatchFiles/Build.bat'
 $editor = Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor.exe'
 $commandlet = Join-Path $EngineRoot 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
-if (!(Test-Path -LiteralPath $build)) { throw "Unreal Engine 5.8 not found: $EngineRoot" }
+if (!(Test-Path -LiteralPath $build)) { throw "Unreal Engine 5.9 not found: $EngineRoot" }
 if (!$SkipBuild) {
     # A running game/editor locks the client DLL. Additional play windows share
     # the existing build; rebuilding must never close someone else's session.

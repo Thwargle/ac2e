@@ -1,6 +1,6 @@
 # AC2:Unreal and AC2E
 
-AC2:Unreal is a Windows and Linux client for Asheron’s Call 2 built with Unreal Engine 5.8. It renders the world from the DAT archives on your computer. AC2E is the Rust multiplayer server in this repository, derived from Pyrealium. The client also has a separate profile for the community-operated Icefire server.
+AC2:Unreal is a Windows and Linux client for Asheron’s Call 2 built with Unreal Engine 5.9. It renders the world from the DAT archives on your computer. AC2E is the Rust multiplayer server in this repository, derived from Pyrealium. The client also has a separate profile for the community-operated Icefire server.
 
 **[Download for Windows or Linux](https://thwargle.com/ac2-unreal/)** · [Host AC2E](AC2E/AC2E-README.md)
 
@@ -15,7 +15,7 @@ On Linux x86_64, extract the download and run `./Play-AC2 --dat-dir "/path/to/yo
 
 ## What works today
 
-AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. Two extended gameplay checks remain open for rain emission at block 5667 and a scripted attack at C654. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.9/RELEASE-NOTES.txt)
+AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. Two extended gameplay checks remain open for rain emission at block 5667 and a scripted attack at C654. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.10/RELEASE-NOTES.txt)
 
 - [Client behavior, renderer and controls](Unreal/README.md)
 - [Server setup, gameplay coverage and hosting](AC2E/AC2E-README.md)
@@ -25,7 +25,7 @@ AC2E supports accounts, persistent characters, combat and skills, inventory and 
 
 ## Build from source
 
-Install Git, Rust via rustup, Python 3, Visual Studio with the MSVC C++ toolchain and a Windows SDK. Building the client also requires Unreal Engine 5.8. Clone the pinned dependency along with the project.
+Install Git, Rust via rustup, Python 3, Visual Studio with the MSVC C++ toolchain and a Windows SDK. Building the client also requires Unreal Engine 5.9. Clone the pinned dependency along with the project.
 
 ~~~powershell
 git clone --recurse-submodules https://github.com/Thwargle/ac2e.git

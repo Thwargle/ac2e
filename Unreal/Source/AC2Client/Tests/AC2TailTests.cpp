@@ -118,7 +118,7 @@ bool FAC2TailRenderTest::RunTest(const FString&)
             TestTrue(TEXT("Read tail rendering"),Portrait->Image->GameThread_GetRenderTargetResource()->ReadPixels(Pixels));
             int32 Visible=0;for(auto& Pixel:Pixels){Pixel.A=255;Visible+=Pixel.R+Pixel.G+Pixel.B>30;}
             TestTrue(TEXT("Tumerok is visible"),Visible>1000);
-            TArray<uint8> PNG;FImageUtils::CompressImageArray(Portrait->Image->SizeX,Portrait->Image->SizeY,Pixels,PNG);
+            TArray64<uint8> PNG;FImageUtils::PNGCompressImageArray(Portrait->Image->SizeX,Portrait->Image->SizeY,Pixels,PNG);
             TestTrue(TEXT("Save tail seam view"),FFileHelper::SaveArrayToFile(PNG,*(Output/FString::Printf(TEXT("%u-%s.png"),Avatar.Sex,Tall?TEXT("tall-thin"):TEXT("short-wide")))));
             State->Model.Reset();Portrait->Destroy();return true;
         }));

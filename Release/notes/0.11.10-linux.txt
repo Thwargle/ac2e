@@ -1,0 +1,3 @@
+AC2:Unreal 0.11.10 for Linux x86_64
+
+The client now runs on Unreal Engine 5.9.0. Continue using your existing AC2 DAT folder and server profile.

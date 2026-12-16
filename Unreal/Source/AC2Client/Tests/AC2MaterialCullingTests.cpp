@@ -127,7 +127,7 @@ bool FAC2TentCullingTest::RunTest(const FString&)
                 int32 Visible=0;for(auto& P:Pixels){P.A=255;if(P.R+P.G+P.B>30)++Visible;}
                 const FString Name=FString::Printf(TEXT("%s-%s"),Preview?TEXT("preview"):TEXT("world"),View==0?TEXT("outside"):View==1?TEXT("inside-wall"):TEXT("inside-roof"));
                 TestTrue(FString::Printf(TEXT("%s contains textured fabric (%d pixels)"),*Name,Visible),Visible>(View==0?10000:120000));
-                TArray<uint8> PNG;FImageUtils::CompressImageArray(640,480,Pixels,PNG);
+                TArray64<uint8> PNG;FImageUtils::PNGCompressImageArray(640,480,Pixels,PNG);
                 TestTrue(TEXT("Save tent view"),FFileHelper::SaveArrayToFile(PNG,*(Output/(Name+TEXT(".png")))));
                 return true;
             }));

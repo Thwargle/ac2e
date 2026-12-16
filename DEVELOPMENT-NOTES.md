@@ -3,7 +3,7 @@
 Historical implementation and validation notes. For the current download, requirements and setup, see [the project README](README.md).
 
 
-AC2E combines an Unreal Engine 5.8 client for Asheron's Call 2 with a persistent
+AC2E combines an Unreal Engine 5.9 client for Asheron's Call 2 with a persistent
 Rust server derived from Pyrealium. The client is in `Unreal/`, and the server is
 in `AC2E/`. This is an experimental implementation, with offline exploration and
 native multiplayer; it is not yet complete retail emulation.
@@ -850,7 +850,7 @@ For an existing checkout, run `git submodule update --init --recursive`.
 `References/AC2_Rusted` is pinned to the tested protocol revision; do not update
 it to the latest upstream commit as part of a normal build.
 
-Install Unreal Engine 5.8, Visual Studio's C++/Windows SDK and Unreal workloads
+Install Unreal Engine 5.9, Visual Studio's C++/Windows SDK and Unreal workloads
 (see `.vsconfig`), Rust through rustup with `cargo` on PATH, and Python 3.10 or
 newer. The verified Rust toolchain is 1.99.1. Windows is the supported client
 build platform. No Unreal Engine binaries are included.
@@ -867,7 +867,7 @@ together. Game assets and decompiles are not included or required for compilatio
 - Local server: `start-ac2e.bat`
 - Generate Visual Studio files: `GenerateProjectFiles.bat`
 
-The client requires Unreal Engine 5.8 and the retail AC2 DAT installation in
+The client requires Unreal Engine 5.9 and the retail AC2 DAT installation in
 `Asheron's Call 2 - Legions/`. A different DAT directory can be supplied with
 `Launch-AC2.bat -DatDirectory "D:\Games\AC2"`.
 
@@ -1033,7 +1033,7 @@ python .\Network\test_map_travel.py --render
 ```
 
 Pass `-Python 'path\to\python.exe'` to the build/server scripts if Python is not
-on PATH. Pass `-EngineRoot` to the client launcher for another UE 5.8 location.
+on PATH. Pass `-EngineRoot` to the client launcher for another UE 5.9 location.
 
 ## Project files
 

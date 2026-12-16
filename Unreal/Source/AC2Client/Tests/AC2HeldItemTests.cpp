@@ -212,7 +212,7 @@ bool FAC2HeldRenderTest::RunTest(const FString&) {
             ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(.2f));
             ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([this,State,Output,Avatar,Pose](){
                 TArray<FColor> Pixels;TestTrue(TEXT("Read weapon pose"),State->Actor->Image->GameThread_GetRenderTargetResource()->ReadPixels(Pixels));
-                for(auto& P:Pixels)P.A=255;TArray<uint8> PNG;FImageUtils::CompressImageArray(640,674,Pixels,PNG);
+                for(auto& P:Pixels)P.A=255;TArray64<uint8> PNG;FImageUtils::PNGCompressImageArray(640,674,Pixels,PNG);
                 TestTrue(TEXT("Save weapon pose"),FFileHelper::SaveArrayToFile(PNG,*(Output/FString::Printf(TEXT("%u-%d.png"),Avatar.Sex,Pose))));return true;
             }));
         }

@@ -2,7 +2,7 @@
 
 The Windows installer contains the x64 Shipping target. The launcher and game can be installed per user. The launcher stores its DAT folder and update preference in HKCU. Players sign in to a server to manage their characters.
 
-Run `Build-Windows.ps1` from PowerShell on a Windows machine with Unreal Engine 5.8, the Visual C++ toolchain, rustup, Python 3.11 or later, .NET Framework 4.8 and Inno Setup 6. Initialize the submodule first. The script builds the standalone bridges, generates the engine materials, cooks and archives the game, exercises the update verifier, then creates an installer and the matching public page and manifest in `Saved/PublicRelease/<version>/`. The game directory must be dedicated to that build. Supply your data directory when testing the installed game.
+Run `Build-Windows.ps1` from PowerShell on a Windows machine with Unreal Engine 5.9, the Visual C++ toolchain, rustup, Python 3.11 or later, .NET Framework 4.8 and Inno Setup 6. Initialize the submodule first. The script builds the standalone bridges, generates the engine materials, cooks and archives the game, exercises the update verifier, then creates an installer and the matching public page and manifest in `Saved/PublicRelease/<version>/`. The game directory must be dedicated to that build. Supply your data directory when testing the installed game.
 
 Publish the installer, RELEASE-NOTES.txt and SHA256SUMS.txt together under `https://thwargle.com/downloads/ac2/v<version>/`. Publish the generated site directory at `https://thwargle.com/ac2-unreal/` after verifying the uploaded files. Supply `Release/notes/<version>.txt` before building each release. Keep versioned files immutable and publish the new release.json last to enable updates.
 

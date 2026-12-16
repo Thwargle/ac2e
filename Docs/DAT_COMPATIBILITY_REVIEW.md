@@ -594,7 +594,7 @@ Full generated reports and logs are local under `Saved/DatReview/` and
 using the locally configured Unreal and Rust toolchains:
 
 ```powershell
-$editor = 'C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
+$editor = 'C:/Program Files/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
 $project = Join-Path $PWD 'Unreal/AC2Unreal.uproject'
 $data = Join-Path $PWD "Asheron's Call 2 - Legions"
 & $editor $project -run=AC2Inspect "-AC2DatDir=$data" `

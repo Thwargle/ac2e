@@ -41,7 +41,7 @@ def main():
             mark=len(peer.events);peer.send('logout',id=character);until(peer,mark,'selection')
             peer.close();peer=None
             editor=os.environ.get('AC2_EDITOR',
-                'C:/Program Files/Epic Games/UE_5.8/Engine/Binaries/Win64/UnrealEditor.exe')
+                'C:/Program Files/Epic Games/UE_5.9/Engine/Binaries/Win64/UnrealEditor.exe')
             args=[editor,str(ROOT/'Unreal/AC2Unreal.uproject'),'-game','-AC2Performance',
                 '-AC2Online','-AC2NetworkSmoke','-AC2Server=127.0.0.1','-AC2Port=19486',
                 '-AC2Account=local','-AC2Block=7EBA','-AC2Radius=2','-AC2Hour=12',
