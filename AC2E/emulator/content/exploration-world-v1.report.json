@@ -1,9 +1,46 @@
 {
+  "anchors": {
+    "47000865": {
+      "file": "pkt_2017-1-17_1484698303_log.pcap",
+      "message": 2287
+    },
+    "47000866": {
+      "source": "Existing inferred Esper Emerald, Legions route"
+    },
+    "4700086b": {
+      "file": "pkt_2017-1-17_1484698303_log.pcap",
+      "message": 2171
+    },
+    "47000872": {
+      "file": "pkt_2017-1-22_1485083715_log.pcap",
+      "message": 67
+    },
+    "47000877": {
+      "file": "pkt_2017-1-22_1485083715_log.pcap",
+      "message": 220
+    },
+    "4700087b": {
+      "file": "pkt_2017-1-22_1485083715_log.pcap",
+      "message": 346
+    },
+    "4700087c": {
+      "file": "pkt_2017-1-22_1485102264_log.pcap",
+      "message": 402
+    },
+    "47000881": {
+      "file": "pkt_2017-1-22_1485102264_log.pcap",
+      "message": 94
+    },
+    "47000893": {
+      "file": "pkt_2017-1-22_1485102264_log.pcap",
+      "message": 226
+    }
+  },
   "existing_outdoor_sha256": "996bdbb1b67ce6cd47461f87fd5f7c99cd9d2db0ba98223158d282467e53743a",
   "groups": [],
   "included": 9,
   "inferred": true,
-  "manifest_sha256": "b62a05339120955414e86c303824dd5e8bd509ed4e16b2ab62e4c20c94833c99",
+  "manifest_sha256": "e6dee7c4c8e21c292252728b3aae4ca83820450846fd739d11eeb14a4f57ca19",
   "native_ground_verified": true,
   "rejected": [],
   "source_sha256": "3371afd7e346bff1453863f6a295eb227babdc9927da88ccf13e4ef2f3e9c0f9",

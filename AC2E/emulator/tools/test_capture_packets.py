@@ -37,6 +37,7 @@ class CaptureTest(unittest.TestCase):
                   frame(fragment(b'B',1,2)),frame(fragment(b'A',0,2)),frame(fragment(b'X',0,2),9002),
                   frame(fragment(b'A',0,2))])
         self.assertEqual([m.data for m in reassemble(raw)],[b'AB',b'XY'])
+        self.assertEqual([m.stream for m in reassemble(raw, track_streams=True)], [0,1])
 
     def test_offline_patch_records_can_exceed_live_fragment_limits(self):
         raw=pcap([frame(fragment(bytes([i%256]),i,4066)) for i in range(4066)])

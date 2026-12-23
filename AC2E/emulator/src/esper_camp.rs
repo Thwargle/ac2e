@@ -1,4 +1,4 @@
-//! Esper's starter camp. `e1` journal records replay this immutable quest policy.
+//! Esper's starter camp. Keep the original e1 transaction for old journals.
 //! Placements, recipes and items are recovered; server transitions are reconstructed.
 use crate::{
     inventory::{Command, Inventory, Item, Location},
@@ -6,6 +6,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, sync::OnceLock};
+
+pub const SOUND_HEART_HEALTH: u32 = 40;
+pub const CHALLENGE: u16 = 7;
+// 1485104940 #4176 and 1484598119 #54677. Both DATs use stat 0x40107.
+pub fn sound_heart_effect() -> u32 {
+    if crate::data_profile::unconverted_7230() { 0x6f001b0f } else { 0x6f000223 }
+}
 
 pub const QUEST: u32 = 0x400000d0;
 pub const WARDER: u32 = 0x470015c2;
@@ -25,6 +32,7 @@ pub struct State {
     pub phase: u32,
     pub started: u64,
     pub completed: u64,
+    pub camp_xp: u64,
     pub last_action: u64,
 }
 #[derive(Deserialize)]
@@ -107,17 +115,25 @@ pub fn check_equip(item: &Item, race: u32, level: u16) -> io::Result<()> {
     if level < 6 {
         return Err(bad("Cadre Slayer weapons require level 6."));
     }
-    let allowed = match item.definition {
+    if !weapon_for_race(item.definition, race) {
+        return Err(bad("This Cadre Slayer weapon is for another race."));
+    }
+    Ok(())
+}
+// 1485104940 #26–28 (Human) and 1484598119 #43506–43508
+// (Tumerok) teach only the recipes for wearable weapons.
+pub fn recipe_for_race(id: u32, race: u32) -> bool {
+    !recipe(id) || weapon_for_race(0x470015b2 + (id - 0x6f001f0f), race)
+}
+fn weapon_for_race(definition: u32, race: u32) -> bool {
+    let allowed = match definition {
         0x470015b2 => 1,
         0x470015b3 => 2,
         0x470015b4 | 0x470015b5 => 4,
         0x470015b6 => 3,
         _ => u32::MAX,
     };
-    if race & allowed == 0 {
-        return Err(bad("This Cadre Slayer weapon is for another race."));
-    }
-    Ok(())
+    race & allowed != 0
 }
 pub fn slayer_weapon(item: &Item) -> bool {
     weapon(item.definition) && content().items.iter().any(|a| a.id == item.definition && a.visual == item.visual)
@@ -133,6 +149,11 @@ pub fn damage_multiplier(bag: &Inventory, target: u32, periodic: bool, weapon_hi
     }
 }
 impl State {
+    pub fn sound_heart(&self, now: u64) -> Option<crate::effects::Lifetime> {
+        // Historical e1 awards never included this effect.
+        if self.camp_xp == 0 { return None; }
+        crate::effects::Lifetime::from_quest(self.completed, 10800, now)
+    }
     pub fn active(&self, time: u64) -> bool {
         (1..=3).contains(&self.phase) && time >= self.started && time - self.started < LIMIT
     }
@@ -146,7 +167,8 @@ impl State {
         match self.phase {
             1=>format!("{} Gather 25 Bone by using a Hunting Knife on vermin you have defeated. Craft a Cadre Slayer weapon under Quest Recipes. The weapons require level 6 to equip; other weapons can also defeat the Cadre. You have 24 hours.",content().phases[0]),
             2=>format!("{} Take the Southwest Esper ringway outpost and follow the road east to the island southeast of Millstone.",content().phases[1]),
-            3=>format!("{} Return to Millstone at 37.5N, 19.9W; select the Esper Warder and use the Drudge Cadre Bone.",content().phases[2]),
+            3=>format!("{} Return to Millstone at 37.5N, 19.9W; give the Drudge Cadre Bone to the Esper Warder.",content().phases[2]),
+            4 if self.camp_xp > 0 => format!("Drudge Outcast Camp complete. You earned {} experience and an Esper Glyph. Sound Heart raises maximum health by 40 for three hours. You may repeat this task after 20 hours.", self.camp_xp),
             4=>"Drudge Outcast Camp Quest complete: 320 experience and an Esper Glyph. The glyph opens the Esper Vault. You may repeat this task after 20 hours.".into(),
             _=>"Speak to the Esper Warder in Millstone at 37.5N, 19.9W.".into(),
         }
@@ -187,6 +209,24 @@ pub struct Plan {
     pub rewards: Vec<crate::progression::Command>,
     pub quests: Book,
 }
+// Replay a complete hand-in as a single event. Derive the award from
+// the level before the award and retain it for the completed journal.
+pub fn current_plan(
+    book: &Book, bag: &Inventory, level: u16, action: Action, first: u64, time: u64,
+) -> io::Result<Plan> {
+    let mut p = plan(book, bag, action, first, time)?;
+    if p.quests.esper.completed > book.esper.completed {
+        let xp = crate::exploration_quests::starter_xp(320, CHALLENGE, level);
+        p.quests.esper.camp_xp = xp;
+        p.rewards = crate::quest_points::completion_rewards(QUEST, xp);
+        // No extra Use occurs between the inventory reply and 400000cf.
+        let referral = book.warder.converse(WARDER, level, true, time)?;
+        p.quests.warder = referral.book;
+        p.rewards.extend(referral.rewards);
+    }
+    Ok(p)
+}
+
 pub fn plan(
     book: &Book,
     bag: &Inventory,
@@ -233,7 +273,7 @@ pub fn plan(
     match action {
         Action::Talk => {
             // Completing the preceding referral is part of the same transaction.
-            if next.windmill.warder_started > 0 && next.windmill.warder_completed == 0 {
+            if next.windmill.warder_pending(time) {
                 next.windmill.warder_completed = time;
             }
             if !next.esper.active(time)
@@ -349,6 +389,28 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modern_camp_handoff_and_legacy_replay() {
+        let mut book = Book::default();
+        let mut bag = Inventory::default();
+        step(&mut book,&mut bag,Action::Talk,90);
+        step(&mut book,&mut bag,Action::Bone,91);
+        let first = bag.high_water() + 1;
+        let give = Action::Return(crate::arwic_mines::owned(&bag, BONE).unwrap());
+        let old = plan(&book,&bag,give,first,100).unwrap();
+        assert!(old.quests.warder.0.is_empty());
+        assert!(old.quests.esper.sound_heart(100).is_none());
+        for (level, xp) in [(7,320),(17,320),(18,272),(23,32),(24,3),(150,3)] {
+            let p = current_plan(&book,&bag,level,give,first,100).unwrap();
+            assert_eq!(p.quests.esper.camp_xp, xp);
+            assert_eq!(p.rewards,crate::quest_points::completion_rewards(QUEST,xp));
+            assert_eq!(p.quests.warder.0[&crate::warder_referrals::CRAGSTONE].started,100);
+            assert!(p.quests.esper.sound_heart(10899).is_some());
+            assert!(p.quests.esper.sound_heart(10900).is_none());
+            assert!(current_plan(&p.quests,&bag,level,give,first,101).is_err());
+        }
+    }
+
     fn step(
         q: &mut Book,
         b: &mut Inventory,
@@ -368,6 +430,15 @@ mod tests {
         }
         *q = p.quests;
         p.rewards
+    }
+    #[test]
+    fn warder_teaches_wearable_weapons() {
+        let offers = |race| (0x6f001f0f..=0x6f001f14)
+            .filter(|&id| recipe_for_race(id, race)).collect::<Vec<_>>();
+        assert_eq!(offers(1), [0x6f001f0f, 0x6f001f13, 0x6f001f14]);
+        assert_eq!(offers(2), [0x6f001f10, 0x6f001f13, 0x6f001f14]);
+        assert_eq!(offers(4), [0x6f001f11, 0x6f001f12, 0x6f001f14]);
+        assert!(recipe_for_race(crate::windmill::MAP_RECIPE, 1));
     }
     #[test]
     fn craft_and_hand_in_are_atomic_and_repeat_does_not_reuse_bones() {

@@ -292,7 +292,7 @@ void AAC2GameMode::EnvironmentSmokeTick(float Delta)
     if(FParse::Param(FCommandLine::Get(),TEXT("AC2WindmillSmoke")))
     {
         const FVector Bank(2298220,3004750,7380);
-        const FVector Mill=AC2::BlockOrigin(0x8ebb)+FVector(2600,6800,14550);
+        const FVector Mill=AC2::BlockOrigin(0x8ebb)+FVector(3409.7698,5013.66,14814.4);
         static TMap<TWeakObjectPtr<UProceduralMeshComponent>,TArray<FVector>> Before;
         static double TotalTravel=0;
         if(SmokeStage==0){

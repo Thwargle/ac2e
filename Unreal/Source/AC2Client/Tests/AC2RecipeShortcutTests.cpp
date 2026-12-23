@@ -140,6 +140,14 @@ bool FAC2RecipeShortcutsTest::RunTest(const FString&)
         TestTrue(TEXT("Cancelled recipe drag preserves source"),UI->Shortcuts[2].Recipe==Health && UI->Shortcuts[8].IsEmpty());
         UI->Shortcuts[99]=FAC2Shortcut::ForRecipe(Health);UI->ShortcutSet=9;UI->SaveShortcuts();UI->ShortcutOwner.Reset();UI->LoadShortcuts();
         TestTrue(TEXT("Recipe and skill bindings coexist after reload"),UI->Shortcuts[99].Recipe==Health && UI->Shortcuts[1].Skill==96 && UI->ShortcutSet==9);
+        UI->ActivateShortcut(9);
+        auto Remove = MakeShared<FJsonObject>();
+        Remove->SetStringField(TEXT("event"),TEXT("craft_remove_recipe"));
+        Remove->SetNumberField(TEXT("recipe"),Health);
+        Net.Handle(Remove);Tick();
+        TestTrue(TEXT("Mines hand-in closes only the withdrawn recipe"),Net.OpenCraftRecipe==0 &&
+            !Net.CraftCatalog.Contains(Health) && !Net.CraftRecipes.Contains(Health) &&
+            Net.CraftCatalog.Contains(VariableId) && Net.CraftRecipes.Contains(VariableId));
         Registry(false);UI->ActivateShortcut(9);
         TestTrue(TEXT("Revoked recipe is retained but cannot open"),UI->Shortcuts[99].Recipe==Health && Net.OpenCraftRecipe==0 && !UI->RecipeShortcutAllowed(Health));
         TestTrue(TEXT("Revoked recipe sends no command"),Read().IsEmpty());

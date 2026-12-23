@@ -1,4 +1,5 @@
 #include "AC2AssetReader.h"
+#include "AC2Assets.h"
 #include "AC2Scenery.h"
 #include "AC2MaterialAlpha.h"
 #include "AC2NativeMaterial.h"
@@ -84,6 +85,47 @@ bool FAC2SurfaceTest::RunTest(const FString &Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2MotionTerrainTest, "AC2.Data.MotionTerrain",
+                                 EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAC2MotionTerrainTest::RunTest(const FString&)
+{
+    const FString Directory=AC2::ResolveDatDirectory(TEXT("../Asheron's Call 2 - Legions"));
+    FString Error;
+    FAC2DatArchive Portal;
+    FAC2LandscapeDefs Defs;
+    FAC2AssetLibrary Assets;
+    FAC2WaterSource Water;
+    TArray<uint8> Bytes;
+    if (!TestTrue(TEXT("Open native motion terrain descriptors"),
+        Portal.Open(Directory/TEXT("portal.dat"),1,Error) && Portal.Read(0x36000000,Bytes,Error) &&
+        Defs.Decode(Bytes,Error) && Assets.Open(Directory,Error) && Water.Load(Portal,Error)))
+        return false;
+    auto Check=[&](uint32 Material,uint32 Expected){
+        TestTrue(TEXT("Physics material is readable"),Portal.Read(Material,Bytes,Error));
+        TestEqual(TEXT("TerrainType from physics material"),AC2PhysicsTerrain(Material,Bytes),Expected);
+        if(Bytes.Num())
+        {
+            Bytes.Pop();
+            TestEqual(TEXT("Truncated material retains the movement default"),AC2PhysicsTerrain(Material,Bytes),0x80000001u);
+        }
+    };
+    Check(Assets.SurfacePhysicsMaterial(0,0,0),0x8100003au);
+    // Road 3 resolves through different physics DIDs in the two archives.
+    Check(Assets.SurfacePhysicsMaterial(0,3,0),0x81000039u);
+    FAC2LandBlock Land;
+    Land.Id=0x0101ffff;Land.CellInfo.Init(0,289);Land.Heights.Init(0,289);
+    Check(Water.At(Defs,Land).PhysicsMaterial,0x8100000cu);
+    TestTrue(TEXT("Landscape road bit range and width"),Defs.RoadOffset==24 && Defs.RoadMask==15 && Defs.RoadWidth==4);
+    Land.CellInfo[0]=Land.CellInfo[17]=0x03000000;
+    TestTrue(TEXT("Inside southern road strip"),AC2OnRoad(Defs,Land,7,3.99));
+    TestFalse(TEXT("Outside southern road strip"),AC2OnRoad(Defs,Land,7,4.01));
+    Land.CellInfo[17]=0;Land.CellInfo[18]=0x03000000;
+    TestTrue(TEXT("Inside diagonal strip"),AC2OnRoad(Defs,Land,6,6));
+    TestTrue(TEXT("Diagonal crosses an unmarked quadrant"),AC2OnRoad(Defs,Land,5.5,4.5));
+    TestFalse(TEXT("Outside diagonal strip"),AC2OnRoad(Defs,Land,4.8,.2));
+    TestFalse(TEXT("Block edge belongs to the adjoining tile"),AC2OnRoad(Defs,Land,160,0));
+    return true;
+}
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2SceneryHashTest, "AC2.Data.SceneryDeterminism",
                                  EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAC2SceneryHashTest::RunTest(const FString &Parameters)

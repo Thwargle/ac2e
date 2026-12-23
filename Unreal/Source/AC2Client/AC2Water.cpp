@@ -166,7 +166,7 @@ bool FAC2WaterSource::Decode(TConstArrayView<uint8> Bytes, uint32 &HeightMap, ui
         {
             W.Above = R.Word();
             W.Below = R.Word();
-            R.Word();
+            W.PhysicsMaterial = R.Word();
             W.Tiling = R.Float();
             R.Float();
             W.Color = R.Word();

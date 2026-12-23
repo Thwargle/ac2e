@@ -137,7 +137,7 @@ fn published_profiles() -> &'static [Profile] {
     })
 }
 
-pub fn profiles() -> &'static [Profile] {
+fn slimelord_profiles() -> &'static [Profile] {
     static CURRENT: OnceLock<Vec<Profile>> = OnceLock::new();
     CURRENT.get_or_init(|| {
         #[derive(Deserialize)]
@@ -149,15 +149,53 @@ pub fn profiles() -> &'static [Profile] {
         q.level = revision.level;
         q.xp = revision.xp;
         q.limit_seconds = revision.limit_seconds;
+        // January 20 1484948355 #54048–54049, #78151–52, #150778–79.
+        // qsc1 uses the untouched published catalogue above.
+        for q in &mut quests {
+            match q.id {
+                crate::slavetaker::HEAD_QUEST => {
+                    q.intended_level = Some(20);
+                    q.limit_seconds = 72000;
+                    q.repeat_seconds = 259200;
+                    q.xp = 13000;
+                }
+                crate::slavetaker::SEEK => {
+                    q.intended_level = Some(20);
+                    q.repeat_seconds = 72000;
+                    q.xp = 5000;
+                }
+                _ => {}
+            }
+        }
         quests
     })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum HuntRules { Original, Hero, PublishedRewards, #[default] SlimelordRevision }
+pub(crate) enum HuntRules { Original, Hero, PublishedRewards, SlimelordRevision, #[default] EarlyHunts }
+
+pub fn profiles() -> &'static [Profile] {
+    static CURRENT: OnceLock<Vec<Profile>> = OnceLock::new();
+    CURRENT.get_or_init(|| {
+        let mut quests = slimelord_profiles().to_vec();
+        for q in &mut quests {
+            match q.id {
+                0x4000008f => q.intended_level = Some(8),
+                0x4000009d => q.limit_seconds = 3600,
+                0x400000e6 | 0x400000eb => q.limit_seconds = 7200,
+                _ => continue,
+            }
+            q.repeat_seconds = 72000;
+        }
+        quests
+    })
+}
 
 impl HuntRules {
     fn for_quest(self, id: u32) -> Self {
+        if self == Self::EarlyHunts && !matches!(id, 0x4000008f | 0x4000009d | 0x400000e6 | 0x400000eb) {
+            return Self::SlimelordRevision.for_quest(id);
+        }
         // Only the Slimelord journal changed with qk8. Other bestowals still replay
         // under exactly the same policy as their existing item and NPC records.
         if self == Self::SlimelordRevision && id != 0x40000106 { Self::PublishedRewards } else { self }
@@ -168,9 +206,22 @@ impl HuntRules {
             Self::Original => original_profiles(),
             Self::Hero => hero_profiles(),
             Self::PublishedRewards => published_profiles(),
-            Self::SlimelordRevision => profiles(),
+            Self::SlimelordRevision => slimelord_profiles(),
+            Self::EarlyHunts => profiles(),
         }
     }
+}
+
+pub fn receipt_table(id: u32) -> Option<u32> {
+    Some(match id {
+        0x40000009 => 0x250009e1,
+        0x4000000a => 0x250009e3,
+        0x4000008f => 0x2500155a,
+        0x4000009d => 0x25001578,
+        0x400000e6 => 0x250015e6,
+        0x400000eb => 0x250015f2,
+        _ => return None,
+    })
 }
 
 pub fn state_profile(id: u32, state: &State) -> Option<&'static Profile> {
@@ -297,11 +348,11 @@ impl Book {
     /// Only authoritative first death of a live encounter may call this.
     /// A starter kill bestows but does not also count toward that same quest.
     pub fn kill(&self,entity:u32,level:u16,now:u64)->(Self,u64) {
-        self.kill_version(entity,level,now,HuntRules::SlimelordRevision)
+        self.kill_version(entity,level,now,HuntRules::EarlyHunts)
     }
     pub(crate) fn kill_version(&self,entity:u32,level:u16,now:u64,rules:HuntRules)->(Self,u64) {
         let mut next=self.clone();let mut xp=0;
-        if matches!(rules, HuntRules::PublishedRewards | HuntRules::SlimelordRevision) {crate::slavetaker::on_kill(&mut next,entity,now);}
+        if matches!(rules, HuntRules::PublishedRewards | HuntRules::SlimelordRevision | HuntRules::EarlyHunts) {crate::slavetaker::on_kill(&mut next,entity,now);}
         let catalog=rules.catalog();
         for q in catalog.iter().filter(|q|!q.delivery) {
             if q.kill_starters.contains(&entity)&&self.can_start(q,level,now) {

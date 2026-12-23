@@ -147,31 +147,40 @@ fn native_bulk_requests_match_selected_dat_constructors() {
 #[ignore = "Requires AC2_COMBAT_ORACLE from RetailProbe --use-selection DID --combat --selected"]
 fn native_stance_uses_the_current_selection() {
     let oracle=oracle("AC2_COMBAT_ORACLE");
-    let mut selection=selection::Selection::new(true);
-    selection.requests(0x8000000000000123);
+    let mut selection=selection::Selection::default();
+    selection.requests(selection_profile(),0x8000000000000123);
     for (i,enabled) in [true,false].into_iter().enumerate() {
         assert_call(combat_stance(enabled,selection.combat_target()),&oracle[i]["calls"][0]);
     }
 }
 
+// Keep older standalone Icefire fixtures usable. For paired runs, derive the
+// expected branch from the actual WLib, never from the observed call count.
+fn selection_profile() -> ScriptProfile {
+    std::env::var("AC2_DAT_DIR").or_else(|_|std::env::var("AC2_BULK_DAT"))
+        .map(|dir|ScriptProfile::load(&dir).unwrap()).unwrap_or(ScriptProfile::Icefire)
+}
+
 #[test]
 #[ignore = "Requires AC2_SELECTION_ORACLE from RetailProbe --use-selection"]
-fn icefire_selection_and_use_match_installed_dat_path() {
+fn selection_and_use_match_installed_dat_path() {
     let oracle=oracle("AC2_SELECTION_ORACLE");
     assert_eq!(oracle["completed"],true);
     assert!(oracle["dropped"].as_array().unwrap().is_empty());
     let item=id(&oracle,"item").unwrap();
     let user=id(&oracle,"user").unwrap();
-    let mut state=selection::Selection::new(true);
+    let profile=selection_profile();
+    let mut state=selection::Selection::default();
     for (key,id) in [("select_calls",item),("clear_calls",0)] {
         let expected=oracle[key].as_array().unwrap();
-        assert_eq!(expected.len(),3);
-        let calls=state.requests(id);
-        assert_eq!(calls.len(),2);
+        let icefire=profile==ScriptProfile::Icefire;
+        assert_eq!(expected.len(),if icefire {3} else {1});
+        let calls=state.requests(profile,id);
+        assert_eq!(calls.len(),if icefire {2} else {1});
         for (call,native) in calls.into_iter().zip(expected) {assert_call(call,native);}
-        // The retail Select call also previews the object's summary tab. The
+        // Icefire Select also previews the object's summary tab. The
         // explicit Examine panel requests all four groups (gmExaminationUI).
-        if id != 0 {
+        if icefire && id != 0 {
             let mut summary = ExaminationRequest::object(id);
             summary.extra[2] = 0x203;
             assert_call(ScriptRequest::Examine(summary).to_event(), &expected[2]);
@@ -182,7 +191,8 @@ fn icefire_selection_and_use_match_installed_dat_path() {
             assert_eq!(full.iid, id);
             assert_eq!(full.extra[2], 0x203 | 0x18c | 0x10 | 0x60);
         }
-        assert!(state.requests(id).is_empty());
+        assert!(state.requests(profile,id).is_empty());
+        assert_eq!(state.combat_target(),id);
     }
     assert!(oracle["repeat_calls"].as_array().unwrap().is_empty());
     let expected=oracle["use_calls"].as_array().unwrap();

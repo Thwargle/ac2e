@@ -117,7 +117,7 @@ impl Bootstrap {
             validated_cells: std::collections::BTreeSet::new(),
         })
     }
-    /// Human, Lugian and Tumerok of either sex with valid appearance choices.
+    /// All five races of either sex with valid appearance choices.
     /// The requested entity is ignored; every avatar uses PLAYER_ENTITY.
     pub fn supports(&self, request: &CharacterCreationRequest) -> bool {
         supported(request)

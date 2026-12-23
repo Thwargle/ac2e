@@ -48,8 +48,10 @@ void FAC2Network::SelectionUnavailable(const FString& Id,bool Deleted)
     if(!IsWorld() || TargetId!=Id || Id==PlayerId)return;
     // Admin gmSelectionUI::RecvNotice_UpdateSelectability (00424670) and
     // RecvNotice_BeingDeleted (00424720); no replacement on health/death alone.
+    const bool Motion=MotionTarget==Id;
+    if(Motion)StopMotionAttack();
     if(!Deleted)ClearTarget();
-    if(!Deleted || AutoTarget){
+    if(!Motion && (!Deleted || AutoTarget)){
         auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("command"),TEXT("stop_target"));
         J->SetStringField(TEXT("id"),Id);Send(J);
     }

@@ -1,9 +1,12 @@
 #include "AC2Assets.h"
+#include "AC2Network.h"
 #include "AC2Sky.h"
 #include "AC2Fog.h"
 #include <atomic>
 #include "AC2CellConnectivity.h"
 #include "AC2Animation.h"
+#include "AC2PhysicsActions.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "AC2Effects.h"
 #include "AC2EffectLight.h"
 #include "Camera/PlayerCameraManager.h"
@@ -19,6 +22,7 @@
 #include "AC2CellLighting.h"
 #include "AC2Audio.h"
 #include "AC2FXScalar.h"
+#include "AC2Explorer.h"
 #include "AC2AttachmentStreak.h"
 #include "AC2HeldItem.h"
 #include "AC2GameMode.h"
@@ -33,6 +37,7 @@
 #include "PhysicsEngine/BodyInstance.h"
 #include "Components/PointLightComponent.h"
 #include "ProceduralMeshComponent.h"
+#include "AC2FoliageMeshComponent.h"
 #include "Dom/JsonObject.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Engine/Engine.h"
@@ -81,6 +86,7 @@ struct FAC2DecodedWeighted
 struct FAC2DecodedBand
 {
     float Min = 0, Max = 1, Total = 0;
+    uint32 PhysicsMaterial = 0;
     FLinearColor Tint = FLinearColor::White;
     TArray<FAC2DecodedWeighted> Base;
 };
@@ -132,7 +138,28 @@ struct FAC2DecodedEntity
     FQuat Rotation = FQuat::Identity;
     FString Name;
     TMap<uint32, TArray<uint8>> Properties;
+    TOptional<uint32> GeneratorProfile() const
+    {
+        // The data field of a weenie is a class or parent, not a mesh DID.
+        if(Type==0x40000002 && Data==0x17a)
+            if(const auto* Profile=Properties.Find(0x4100001e);Profile && Profile->Num()==4)
+                return AC2::U32(Profile->GetData());
+        return {};
+    }
 };
+// FXNode::GetSoundID / GetParticleID roll once for a list, including silent entries.
+uint32 ChooseFXResource(const TArray<uint32>& Ids, TFunctionRef<int32(int32)> RollIndex = FMath::RandHelper)
+{
+    if (Ids.IsEmpty()) return 0;
+    return Ids.Num() == 1 ? Ids[0] : Ids[RollIndex(Ids.Num())];
+}
+
+// DoStartupFX and DoTargettedFX check eligibility before DoParticleFX draws the emitter.
+uint32 ChooseFXParticle(const TArray<uint32>& Ids, TFunctionRef<int32(int32)> RollIndex = FMath::RandHelper)
+{
+    return ChooseFXResource(Ids, RollIndex) ? ChooseFXResource(Ids, RollIndex) : 0;
+}
+
 struct FAC2FXNode
 {
     FAC2EffectLight Light;
@@ -147,8 +174,13 @@ struct FAC2FXNode
     uint32 Visual=0,Behavior=0,TargetFX=0,Script=0;
     uint32 AppearanceTable=0,AppearanceKey=0;
     float AppearanceScalar=1;
+    uint32 Slider=0,Camera=0;
+    float Intensity=1,ColorLifetime=0;
+    FLinearColor Color=FLinearColor::White;
+    bool HasColor=false,Restore=false,Propagate=false;
     float Lifetime=0, RampTime=0;
     bool Parent=false,Retarget=false,FireAndForget=false;
+    bool Unparent=false,HideTarget=false,DestroyTarget=false,Conditional=false;
     FVector Offset = FVector::ZeroVector;
     bool Water = false, RemoveRotation = false;
     bool DayTime=true,NightTime=true,PlayerOnly=false;
@@ -345,6 +377,9 @@ struct FAC2AssetLibrary::FImpl
         TSharedPtr<FAC2Atoms> Atoms;
     };
     TArray<FAppearanceMaterialBinding> AppearanceBindings;
+    TMap<uint32,FLinearColor> BaseSliderTints;
+    FLinearColor SliderTint=FLinearColor::White;
+    float SliderOpacity=1;
     TMap<uint32,TArray<FAC2AppearanceKey>> LiveAppearanceFX;
     TMap<uint32,float> AppearanceFXStrengths;
     TMap<FString,uint32> AppearanceFXMaterials;
@@ -455,6 +490,14 @@ struct FAC2AssetLibrary::FImpl
         FAC2Setup::FSocket Socket;
     };
     TArray<FAnimatedGroup> Animated;
+    const FAnimatedGroup* BodyGroup() const
+    {
+        const FAnimatedGroup* Body = nullptr;
+        for (const auto& G : Animated)
+            if (G.Parent < 0 && (!Body || G.Setup.Parents.Num() > Body->Setup.Parents.Num()))
+                Body = &G;
+        return Body;
+    }
     FAC2AnimatorState AnimatorState;
     bool CreatureIdleAudio=false;
     float NextIdleSoundRoll=0;
@@ -490,6 +533,10 @@ struct FAC2AssetLibrary::FImpl
         return HoldBehaviors->Contains(Behavior);
     }
     uint32 Element=AC2Motion::Ground, Mode=AC2Motion::Peace;
+    uint64 DesiredMode=FAC2BehaviorData::State(Element,Mode);
+    float ModeRemaining=0;
+    uint32 TransitionBehavior=0;
+    uint64 TransitionInstance=0;
     // BehaviorTracker keeps independent tracks per native layer. Damage reactions
     // must not replace an attack on another layer (Legions BehaviorTracker::Think).
     struct FActionTrack
@@ -502,8 +549,51 @@ struct FAC2AssetLibrary::FImpl
         FAC2HoldLoop Loop;
         TOptional<float> SpearReleaseTime;
         bool TumerokMissile=false;
+        TArray<float> StoryPhases;
+        uint32 StoryCount=0;
+        TArray<FAC2AnimationImpulse> Impulses;
     };
+    struct FPendingImpulse {uint64 Instance;FAC2AnimationImpulse Cue;};
+    TArray<FPendingImpulse> DueImpulses;
+    void QueueImpulse(uint64 Instance,const FAC2AnimationImpulse& Cue)
+    {
+        // AnimInfo and an attached FxScript may contribute the same cue
+        // to one track. Different actions must keep independent callbacks.
+        if(!DueImpulses.ContainsByPredicate([&](const FPendingImpulse& Pending){
+            return Pending.Instance==Instance && Cue.Equivalent(Pending.Cue);
+        }))DueImpulses.Add({Instance,Cue});
+    }
     TArray<FActionTrack> Actions;
+    TArray<uint64> FinishedActions;
+    struct FBehaviorEffects
+    {
+        uint32 Effect=0;
+        FAC2FXScript Script;
+        FAC2BehaviorTarget Target;
+        TSet<uint32> ActiveKeys;
+    };
+    TMap<uint64,FBehaviorEffects> BehaviorEffects;
+    void ReleaseEndedEffects(FAC2AssetLibrary& Library)
+    {
+        ReleaseEndedStreakControllers();
+        // BehaviorTracker stops the attached FX when the owning track goes
+        // away, including layer replacement, explicit stop and natural end.
+        TSet<uint32> Ended;
+        for(auto It=BehaviorEffects.CreateIterator();It;++It)
+        {
+            if(Actions.ContainsByPredicate([&](const auto& A){return A.Instance==It.Key();}))continue;
+            if(It.Value().Effect)Ended.Add(It.Value().Effect);
+            Ended.Append(It.Value().ActiveKeys);
+            ReleaseClones(It.Key());
+            It.RemoveCurrent();
+        }
+        for(const auto& Pair:BehaviorEffects)
+        {
+            Ended.Remove(Pair.Value.Effect);
+            for(uint32 Key:Pair.Value.ActiveKeys)Ended.Remove(Key);
+        }
+        for(uint32 Key:Ended)Library.StopEffect(Key);
+    }
     void BlendFromCurrent(float Seconds)
     {
         for(auto& G:Animated)
@@ -525,8 +615,51 @@ struct FAC2AssetLibrary::FImpl
     TArray<FAppearanceAttachment> AppearanceAttachments;
     struct FNetworkEffect { FAppearanceAttachment Attachment; uint32 Effect; TWeakObjectPtr<USceneComponent> Target; FTransform BirthFrame; };
     TArray<FNetworkEffect> NetworkEffects;
-    struct FVisualEffect {FAppearanceAttachment Attachment;uint32 Effect=0;float Age=0,Life=2;TWeakObjectPtr<AActor> Actor;TSharedPtr<FAC2AssetLibrary> Model;TWeakObjectPtr<USceneComponent> Target;};
+    // FXManager::DoTargetAndCloningFXs (7148 00506680) records targets
+    // for restoration. Never overwrite an actor's server visibility flag.
+    struct FHiddenTarget
+    {
+        TArray<TWeakObjectPtr<USceneComponent>> Changed;
+        explicit FHiddenTarget(USceneComponent* Root)
+        {
+            TArray<USceneComponent*> Parts;
+            Root->GetChildrenComponents(true,Parts);
+            Parts.Add(Root);
+            for(auto* Part:Parts)if(Part && !Part->bHiddenInGame)
+            {
+                Changed.Add(Part);
+                Part->SetHiddenInGame(true);
+            }
+        }
+        ~FHiddenTarget()
+        {
+            for(auto Part:Changed)if(Part.IsValid())Part->SetHiddenInGame(false);
+        }
+    };
+    struct FVisualEffect
+    {
+        FAppearanceAttachment Attachment;
+        uint32 Effect=0;
+        float Age=0,Life=2;
+        TWeakObjectPtr<AActor> Actor;
+        TSharedPtr<FAC2AssetLibrary> Model;
+        TWeakObjectPtr<USceneComponent> Target;
+        uint64 CloneOwner=0;
+        TSharedPtr<FHiddenTarget> Hidden;
+    };
     TArray<FVisualEffect> VisualEffects;
+    void RemoveVisual(int32 Index)
+    {
+        auto& Child=VisualEffects[Index];
+        Child.Model.Reset();
+        if(Child.Actor.IsValid())Child.Actor->Destroy();
+        VisualEffects.RemoveAt(Index);
+    }
+    void ReleaseClones(uint64 Instance)
+    {
+        for(int32 I=VisualEffects.Num()-1;I>=0;--I)
+            if(VisualEffects[I].CloneOwner==Instance)RemoveVisual(I);
+    }
     struct FLightEffect { FAC2FXNode Node; uint32 Effect=0; float Age=0; TWeakObjectPtr<UPointLightComponent> Light; };
     TArray<FLightEffect> LightEffects;
     TArray<TSharedPtr<FAC2ParticleRepulsor>> Repulsors;
@@ -592,7 +725,7 @@ struct FAC2AssetLibrary::FImpl
         Light->RegisterComponent();RegisterAC2EffectLight(Light);
         LightEffects.Add({Node,Effect,0,Light});return true;
     }
-    struct FScriptEffect {FAC2FXScript Script;float Phase=0;int32 Depth=0;};
+    struct FScriptEffect {FAC2FXScript Script;float Phase=0;int32 Depth=0;uint64 OwnerAction=0;};
     TArray<FScriptEffect> ScriptEffects;
     int32 EffectDepth=0;
     uint64 EffectSerial=0x8000000000000000ULL;
@@ -609,8 +742,12 @@ struct FAC2AssetLibrary::FImpl
         bool Startup=false;
     };
     TMap<uint32,FScalarEffect> ScalarEffects;
-    TMap<uint32,bool> LoopingSounds;
-    TMap<uint32,uint32> SoundChannels;
+    struct FSoundPlayback
+    {
+        bool Available = false, Looping = false;
+        uint32 Channel = 0;
+    };
+    TMap<uint32, FSoundPlayback> SoundPlaybackCache;
     TUniquePtr<FAC2Effects> AttachedEffects;
     bool HasLoopingParticles(uint32 Effect) const
     {
@@ -645,7 +782,8 @@ struct FAC2AssetLibrary::FImpl
     uint32 CloudShadowTexture = 0;
     FLinearColor CloudShadowMotion = FLinearColor::Black;
     uint32 DefaultSurface = 0;
-    TMap<uint32, TArray<FAC2DecodedBand>> Surfaces;
+    TMap<uint32, TArray<FAC2DecodedBand>> Surfaces, Roads;
+    uint32 MotionTerrain = 0x80000001;
     TMap<uint32, TSharedPtr<FAC2DecodedImage>> Images;
     TMap<uint32, TSharedPtr<FAC2DecodedMaterial>> Materials;
     struct FShoreMaterials { uint32 Waves = 0, Transmission = 0; };
@@ -688,6 +826,7 @@ struct FAC2AssetLibrary::FImpl
     uint32 EnvironmentTerrainMask = 0;
     TMap<uint32, TArray<FVector>> InteriorPositions;
     TMap<uint32,FVector> InteriorSoundOrigins;
+    TMap<uint32,uint32> InteriorPhysics;
     TArray<FAC2AmbientPoint> LandscapeSounds;
     TMap<uint32, FBox> InteriorBounds;
     TMap<uint32,TArray<FVector>> InteriorFloorTriangles;
@@ -764,7 +903,8 @@ struct FAC2AssetLibrary::FImpl
                     FAC2DecodedBand Band;
                     Band.Min = S.Float();
                     Band.Max = S.Float();
-                    S.Take(16);
+                    S.Take(12);
+                    Band.PhysicsMaterial = S.Word();
                     const int32 NC = S.Count(48, 4096);
                     for (int32 C = 0; C < NC; ++C)
                     {
@@ -794,8 +934,7 @@ struct FAC2AssetLibrary::FImpl
                     Bands.Add(MoveTemp(Band));
                 }
                 S.Word();
-                if (!List)
-                    Surfaces.Add(Surface, MoveTemp(Bands));
+                (List ? Roads : Surfaces).Add(Surface, MoveTemp(Bands));
             }
         }
         if (!S.End())
@@ -1657,12 +1796,12 @@ struct FAC2AssetLibrary::FImpl
         return Result;
     }
 
-    void SkipProperties(FAC2AssetReader &R, TMap<uint32, TArray<uint8>>* Out = nullptr)
+    void SkipProperties(FAC2AssetReader &R, TMap<uint32, TArray<uint8>>* Out = nullptr, uint32 OnlyGroup = 0)
     {
         const int32 NG = R.Count(8);
         for (int32 I = 0; I < NG && R.Good; ++I)
         {
-            R.Word();
+            const uint32 Group = R.Word();
             const int32 NP = R.Count();
             for (int32 J = 0; J < NP && R.Good; ++J)
             {
@@ -1713,7 +1852,7 @@ struct FAC2AssetLibrary::FImpl
                     R.Good = false;
                     break;
                 }
-                if (Out && R.Good)
+                if (Out && R.Good && (!OnlyGroup || OnlyGroup == Group))
                     Out->FindOrAdd(Name).Append(R.Data.GetData() + Start, R.Pos - Start);
             }
         }
@@ -1741,7 +1880,8 @@ struct FAC2AssetLibrary::FImpl
         if (Bits & 0x20)
             E.Scale = R.Vector();
         if (Bits & 0x80)
-            SkipProperties(R, E.Type == 0x40000005 || E.Type == 0x40000006 ? &E.Properties : nullptr);
+            SkipProperties(R, E.Type == 0x40000005 || E.Type == 0x40000006 ||
+                (E.Type == 0x40000002 && E.Data == 0x17a) ? &E.Properties : nullptr);
         if (Bits & 0x40)
             R.Word();
         if (Bits & 0x100)
@@ -1765,33 +1905,37 @@ struct FAC2AssetLibrary::FImpl
         }
         return E;
     }
+    FSoundPlayback SoundPlayback(uint32 Id)
+    {
+        if (!Id) return {};
+        if (const auto* Found = SoundPlaybackCache.Find(Id)) return *Found;
+        FSoundPlayback Playback;
+        TArray<uint8> Bytes;
+        if (Read(Id, Bytes) && Bytes.Num() >= 8 && AC2::U32(Bytes.GetData()) == Id)
+        {
+            const uint32 Flags = AC2::U32(Bytes.GetData() + 4);
+            Playback.Available = true;
+            Playback.Looping = (Flags & 1) != 0;
+            // FXManager::DoSoundFX routes MusicInfo to Music or Player. SoundInfo uses Main.
+            if ((Id >> 24) == 0x2c) Playback.Channel = (Flags & 0x40000) ? 1u : 2u;
+        }
+        SoundPlaybackCache.Add(Id, Playback);
+        return Playback;
+    }
+
     FAC2FXNode FXNode(FAC2AssetReader &R)
     {
         FAC2FXNode Node;
         const uint64 Low = R.Word(), Bits = Low | (uint64(R.Word()) << 32);
-        auto Field = [&](uint64 Bit, int32 Bytes = 4) {
-            if (Bits & Bit)
-                R.Take(Bytes);
-        };
         for (uint64 Bit : {1ULL, 0x8000000000ULL})
             if (Bits & Bit)
             {
                 const int32 N = R.Count();
-                for(int32 I=0;I<N;++I){const uint32 Id=R.Word();if(Bit==1)
+                for (int32 I = 0; I < N; ++I)
                 {
-                    Node.Sounds.Add(Id);
-                    if(!LoopingSounds.Contains(Id))
-                    {
-                        TArray<uint8> Sound;
-                        const bool Valid=Read(Id,Sound)&&Sound.Num()>=8&&AC2::U32(Sound.GetData())==Id;
-                        const uint32 Flags=Valid?AC2::U32(Sound.GetData()+4):0;
-                        LoopingSounds.Add(Id,Valid&&(Flags&1));
-                        // FXManager::DoSoundFX: MusicInfo uses Player unless
-                        // DEFAULT_CHANNEL (0x40000) selects Music. UI media
-                        // keeps its own Main-channel playback policy.
-                        SoundChannels.Add(Id,Id>>24==0x2c?(Flags&0x40000?1u:2u):0u);
-                    }
-                }}
+                    const uint32 Id = R.Word();
+                    if (Bit == 1) Node.Sounds.Add(Id);
+                }
             }
         if (Bits & 2)
         {
@@ -1799,11 +1943,11 @@ struct FAC2AssetLibrary::FImpl
             for (int32 I = 0; I < N; ++I)
                 Node.Descriptors.Add(R.Word());
         }
-        Field(4);
+        if(Bits&4)Node.Camera=R.Word();
         if(Bits&8)Node.AppearanceTable=R.Word();
         if(Bits&16){Node.AppearanceKey=R.Word();Node.AppearanceScalar=R.Float();}
         if(Bits&32){Node.RampTime=R.Float();if(!FMath::IsFinite(Node.RampTime) || Node.RampTime<0)R.Good=false;}
-        Field(64);
+        if(Bits&64)Node.Intensity=R.Float();
         if (Bits & 128)
             Node.Holding = R.Word();
         if (Bits & 256)
@@ -1813,18 +1957,24 @@ struct FAC2AssetLibrary::FImpl
         if (Bits & 0x400) Node.Streak = FAC2StreakDefinition::Read(R);
         if (Bits & 0x800) Node.StartStreak = R.Word() != 0;
         if (Bits & 0x1000) Node.StopStreak = R.Word() != 0;
-        Field(0x2000);
-        Field(0x4000);
-        Field(0x8000, 20);
-        Field(0x10000);
+        if(Bits&0x2000)Node.Slider=R.Word();
+        if(Bits&0x4000)Node.Restore=R.Word()!=0;
+        if(Bits&0x8000)
+        {
+            Node.HasColor=R.Word()!=0;
+            Node.Color.R=R.Float();Node.Color.G=R.Float();
+            Node.Color.B=R.Float();Node.Color.A=R.Float();
+        }
+        if(Bits&0x10000)Node.Propagate=R.Word()!=0;
         if(Bits&0x20000)Node.Visual=R.Word();
         if(Bits&0x40000)Node.Lifetime=R.Float();
-        Field(0x2000000000ULL);
+        if(Bits&0x2000000000ULL)Node.ColorLifetime=R.Float();
         if(Bits&0x80000)Node.Behavior=R.Word();
         if(Bits&0x100000)Node.Parent=R.Word()!=0;
-        Field(0x200000);
+        if(Bits&0x200000)Node.Unparent=R.Word()!=0;
         if(Bits&0x400000)Node.Retarget=R.Word()!=0;
-        Field(0x800000);Field(0x800000000ULL);
+        if(Bits&0x800000)Node.DestroyTarget=R.Word()!=0;
+        if(Bits&0x800000000ULL)Node.HideTarget=R.Word()!=0;
         if(Bits&0x1000000)Node.TargetFX=R.Word();
         if(Bits&0x2000000)Node.DayTime=R.Word()!=0;
         if(Bits&0x4000000)Node.NightTime=R.Word()!=0;
@@ -1836,7 +1986,7 @@ struct FAC2AssetLibrary::FImpl
         if(Bits&0x10000000)Node.FireAndForget=R.Word()!=0;
         if (Bits & 0x20000000)
             Node.Water = R.Word() != 0;
-        Field(0x40000000);
+        if(Bits&0x40000000)Node.Conditional=R.Word()!=0;
         if(Bits&0x80000000)Node.Decal=FAC2Decal::Read(R);
         if (Bits & 0x200000000ULL) Node.Repulsor = FAC2RepulsorFX::Read(R);
         if (Bits & 0x100000000ULL)
@@ -1881,7 +2031,7 @@ struct FAC2AssetLibrary::FImpl
                     const uint32 Terrain = R.Word();
                     Node.Terrain.Add(Terrain, MakeShared<FAC2FXNode>(FXNode(R)));
                 }
-                if (!Node.Descriptors.IsEmpty() || !Node.Sounds.IsEmpty() || !Node.Terrain.IsEmpty() || Node.Visual || Node.TargetFX || Node.Script || Node.AppearanceTable || Node.Decal.Material || Node.Light.Enabled || Node.Repulsor.Enabled || Node.Streak.Enabled || Node.StartStreak || Node.StopStreak)
+                if (!Node.Descriptors.IsEmpty() || !Node.Sounds.IsEmpty() || !Node.Terrain.IsEmpty() || Node.Visual || Node.TargetFX || Node.Script || Node.AppearanceTable || Node.Slider || Node.HasColor || Node.Camera || Node.Retarget || Node.HideTarget || Node.Unparent || Node.DestroyTarget || Node.Decal.Material || Node.Light.Enabled || Node.Repulsor.Enabled || Node.Streak.Enabled || Node.StartStreak || Node.StopStreak)
                     Nodes.Add(MoveTemp(Node));
             }
         }
@@ -2210,6 +2360,114 @@ struct FAC2AssetLibrary::FImpl
     // FXManager::DoAppearanceFX changes materials on the existing part groups.
     // Keep the skeleton, running action tracks, sockets and dyed base appearance.
     // Cache by selected atoms (not the continuously changing health fraction).
+    // FXManager::DoSliderFX / DoColorFX (7148 005052d0 / 00505210).
+    // Local animation hooks must never edit the replicated physics snapshot.
+    struct FSliderOwner
+    {
+        uint32 Effect;
+        float Lifetime;
+        bool Restore,Propagate,Returning;
+    };
+    TMap<uint32,FSliderOwner> SliderOwners;
+    TSharedPtr<FAC2NetworkSliders> ChildSliders;
+
+    float BaseSlider(uint32 Id) const
+    {
+        const auto& Network=AnimatorState.NetworkSliders;
+        const float Default=FAC2NetworkSliders::Initial(Id);
+        return Network?Network->Value(Id,Default):Default;
+    }
+    bool StartCameraFX(const FAC2FXNode& Node,float Scalar)
+    {
+        if(!Node.Camera || PreviewMode || !ModelRoot.IsValid())return false;
+        auto* Controller=ModelRoot->GetWorld()->GetFirstPlayerController();
+        auto* Viewer=Controller?Cast<AAC2Explorer>(Controller->GetPawn()):nullptr;
+        if(!Viewer)return false;
+        FAC2CameraCue Cue;TArray<uint8> Bytes;
+        return Read(Node.Camera,Bytes) && Cue.Decode(Node.Camera,MoveTemp(Bytes)) &&
+            Viewer->CameraEffects.Start(Cue,ModelRoot.Get(),ModelRoot->GetOwner()==Viewer,Scalar);
+    }
+    bool StartSliderFX(const FAC2FXNode& Node,uint32 Effect)
+    {
+        if(!Node.Slider && !Node.HasColor)return false;
+        auto& TracksFX=AnimatorState.EffectSliders;
+        if(!TracksFX)TracksFX=MakeShared<FAC2NetworkSliders>();
+        auto Start=[&](uint32 Id,float Value,bool Color)
+        {
+            // Replacing a ramp starts at its current value, including when
+            // the new key requests the same destination with a faster ramp.
+            const float From=TracksFX->Value(Id,BaseSlider(Id));
+            TracksFX->Tracks.Add(Id,{From,From,0.});
+            TracksFX->Move(Id,Value,Node.RampTime);
+            SliderOwners.Add(Id,{Effect,Color?Node.ColorLifetime:0.f,Color && Node.Restore,
+                Node.Propagate,false});
+            if(Node.Propagate)
+            {
+                if(!ChildSliders)ChildSliders=MakeShared<FAC2NetworkSliders>();
+                ChildSliders->Tracks.Add(Id,TracksFX->Tracks[Id]);
+            }
+            else if(ChildSliders)ChildSliders->Tracks.Remove(Id);
+        };
+        if(Node.Slider)Start(Node.Slider,Node.Intensity,false);
+        if(Node.HasColor)
+        {
+            Start(0x40000016,Node.Color.R,true);
+            Start(0x40000017,Node.Color.G,true);
+            Start(0x40000018,Node.Color.B,true);
+            Start(0x4000001a,Node.Color.A,true);
+        }
+        return true;
+    }
+    void RestoreSlider(uint32 Id,FSliderOwner& Owner)
+    {
+        // StopFX resets color over 100 ms. Release ownership afterwards so
+        // later server snapshots remain visible, even during overlapping FX.
+        Owner.Returning=true;
+        AnimatorState.EffectSliders->Move(Id,BaseSlider(Id),.1);
+    }
+    void AdvanceSliderFX(float Delta)
+    {
+        auto& TracksFX=AnimatorState.EffectSliders;
+        if(!TracksFX)return;
+        for(auto It=SliderOwners.CreateIterator();It;++It)
+        {
+            auto& Owner=It.Value();
+            const uint32 Id=It.Key();
+            auto& Track=TracksFX->Tracks[Id];
+            float Remaining=Delta;
+            if(!Owner.Returning && Owner.Lifetime>0)
+            {
+                // A slow frame can cross both the expiry and the entire return.
+                const float Before=FMath::Min(Remaining,Owner.Lifetime);
+                Track.Advance(Before);
+                Remaining-=Before;
+                Owner.Lifetime-=Before;
+                if(Owner.Lifetime<=0)RestoreSlider(Id,Owner);
+            }
+            Track.Advance(Remaining);
+            if(Owner.Returning && !Track.Velocity)
+            {
+                if(ChildSliders)ChildSliders->Tracks.Remove(Id);
+                TracksFX->Tracks.Remove(Id);
+                It.RemoveCurrent();
+            }
+            else if(Owner.Propagate)ChildSliders->Tracks.Add(Id,Track);
+        }
+        if(SliderOwners.IsEmpty())TracksFX.Reset();
+    }
+    void UpdateSliderAppearance()
+    {
+        // PHYSICSOBJREP stores a capped RGBA and a separate opacity.
+        if(!AnimatorState.NetworkSliders && !AnimatorState.EffectSliders && !AnimatorState.InheritedSliders &&
+           SliderTint==FLinearColor::White && SliderOpacity==1.f)return;
+        FAC2AnimatorInput Input;Input.State=&AnimatorState;
+        auto Channel=[&](uint32 Id){return FMath::Clamp(Input.Slider(Id),0.f,1.f);};
+        const FLinearColor Color(Channel(0x40000016),Channel(0x40000017),Channel(0x40000018),Channel(0x4000001a));
+        const float Opacity=Channel(0x40000015);
+        if(Color==SliderTint && Opacity==SliderOpacity)return;
+        SliderTint=Color;SliderOpacity=Opacity;
+        RefreshAppearanceFX();
+    }
     void RefreshAppearanceFX()
     {
         TArray<uint32> Effects;LiveAppearanceFX.GetKeys(Effects);Effects.Sort();
@@ -2221,12 +2479,13 @@ struct FAC2AssetLibrary::FImpl
             FString Cache=FString::Printf(TEXT("%08X:%08X:%08X"),Binding.Original,Binding.MeshType,Binding.Base);
             for(const auto& Atom:Atoms.Materials)
                 Cache+=FString::Printf(TEXT(":%g/%08X/%08X/%08X/%08X"),Atom.Priority,Atom.Template,Atom.Modifier,Atom.MeshType,Atom.MaterialType);
-            const float Opacity = Atoms.Opacity.Value;
+            const float Opacity = Atoms.Opacity.Value * SliderOpacity;
+            if (SliderOpacity < 1.f) Atoms.Opacity.Defined = true;
             // Fade scalars change continuously: cache one translucent material
             // per atom combination, then update its uniform without allocations.
             Cache += Opacity < 1.f ? TEXT(":fade") : TEXT(":solid");
             uint32 MaterialId=Binding.Base;
-            if(!Effects.IsEmpty())
+            if(!Effects.IsEmpty() || SliderOpacity<1.f)
             {
                 if(const auto* Found=AppearanceFXMaterials.Find(Cache))MaterialId=*Found;
                 else
@@ -2245,7 +2504,19 @@ struct FAC2AssetLibrary::FImpl
             }
             auto* MaterialObject=RuntimeMaterial(MaterialId);
             if (auto* MID = Cast<UMaterialInstanceDynamic>(MaterialObject))
+            {
                 MID->SetScalarParameterValue(TEXT("AC2AppearanceOpacity"), Opacity);
+                // The same cached MID may serve several sections. Always
+                // modulate its authored color, never last frame's result.
+                if (SliderTint!=FLinearColor::White || BaseSliderTints.Contains(MaterialId))
+                {
+                    FLinearColor Original;
+                    if (!BaseSliderTints.Contains(MaterialId) && MID->GetVectorParameterValue(TEXT("Tint"), Original))
+                        BaseSliderTints.Add(MaterialId,Original);
+                    if (const auto* Base=BaseSliderTints.Find(MaterialId))
+                        MID->SetVectorParameterValue(TEXT("Tint"),*Base * SliderTint);
+                }
+            }
             MeshComponent->SetMeshSectionVisible(Binding.Section,Opacity > 0.f && !InvisibleMaterials.Contains(MaterialId));
             if(Binding.Applied==MaterialId)continue;
             Binding.Applied=MaterialId;
@@ -2432,12 +2703,12 @@ struct FAC2AssetLibrary::FImpl
                 // FXManager::DoSoundFX uses the object's origin, not the particle
                 // bone/holding offset. SoundInfo keeps its own native attenuation.
                 Source.Position=Frame.GetLocation();
-                const uint32 Choice=HashCombineFast(GetTypeHash(Source.Position),Index)%Node.Sounds.Num();
-                Source.Sound=Node.Sounds[Choice];Source.Volume=Strengths[Index];
-                Source.Channel=SoundChannels.FindRef(Source.Sound);
+                Source.Sound=ChooseFXResource(Node.Sounds);Source.Volume=Strengths[Index];
+                const FSoundPlayback Playback=SoundPlayback(Source.Sound);
+                Source.Channel=Playback.Channel;
                 Source.DayTime=Node.DayTime;Source.NightTime=Node.NightTime;
                 Source.Channels=Node.Channels;
-                Sounds.Add(MoveTemp(Source));
+                if (Playback.Available) Sounds.Add(MoveTemp(Source));
             }
             if (Node.Repulsor.Enabled && !Node.PlayerOnly && Sources.Num() < 256)
             {
@@ -2463,7 +2734,7 @@ struct FAC2AssetLibrary::FImpl
                     Attachment = Attachment * FTransform(Rest[Bone]);
             }
             FAC2ParticleSource Source;
-            Source.Descriptor = Node.Descriptors[Sources.Num() % Node.Descriptors.Num()];
+            Source.Descriptor = ChooseFXParticle(Node.Descriptors);
             if ((Source.Descriptor >> 24) != 0x39)
                 continue;
             if (Node.RemoveRotation)
@@ -2492,8 +2763,10 @@ struct FAC2AssetLibrary::FImpl
         if(!(Hour>=6 && Hour<18?Node.DayTime:Node.NightTime) ||
             (Node.PlayerOnly && (!Player || Player->GetPawn()!=ModelRoot->GetOwner())) ||
             !FAC2AssetLibrary::EffectChannelsMatch(Node.Channels))return false;
-        const uint32 Sound=Node.Sounds[FMath::RandHelper(Node.Sounds.Num())];
-        if(CreatureIdle && !LoopingSounds.FindRef(Sound))
+        const uint32 Sound=ChooseFXResource(Node.Sounds);
+        const FSoundPlayback Playback=SoundPlayback(Sound);
+        if (!Playback.Available) return false;
+        if(CreatureIdle && !Playback.Looping)
         {
             // A reedshark idle contains eight authored breath cues in 6.67 s. Space out
             // ambient opportunities per creature while retaining each cue's native timing.
@@ -2502,9 +2775,9 @@ struct FAC2AssetLibrary::FImpl
             if(FMath::FRand()>=.4f)return false;
         }
         FAC2FXScalar Scalar;Scalar.Start(Strength,Node.RampTime,Startup);
-        if(const uint32 Context=Audio->Play(Sound,ModelRoot.Get(),Scalar.Current,SoundChannels.FindRef(Sound)))
+        if(const uint32 Context=Audio->Play(Sound,ModelRoot.Get(),Scalar.Current,Playback.Channel))
         {
-            if(Startup || (LoopingSounds.FindRef(Sound) && !Node.FireAndForget))
+            if(Startup || (Playback.Looping && !Node.FireAndForget))
             {
                 auto& State=ScalarEffects.FindOrAdd(Effect);State.Contexts.Add(Context);
                 State.Scalar=Scalar;State.Startup=Startup;
@@ -2638,17 +2911,17 @@ struct FAC2AssetLibrary::FImpl
                 }
                 F.Material = Mats[Slot];
                 F.Indices.Reserve(NI);
-                for (int32 K = 0; K < NI; ++K)
+                for (int32 K = 0; K < NI && R.Good; K += 3)
                 {
-                    const uint16 Index = R.Short();
-                    if (Index >= NV)
+                    const uint16 IndexA = R.Short();
+                    const uint16 IndexB = R.Short();
+                    const uint16 IndexC = R.Short();
+                    if (IndexA >= NV || IndexB >= NV || IndexC >= NV)
                         R.Good = false;
-                    F.Indices.Add(Index);
+                    else
+                        AppendAC2Triangle(F.Indices, IndexA, IndexB, IndexC);
                 }
                 R.Align();
-                // AC mesh data is counter-clockwise; UE's visible face uses clockwise order.
-                for (int32 K = 0; K < NI; K += 3)
-                    Swap(F.Indices[K + 1], F.Indices[K + 2]);
                 Fragments.Add(MoveTemp(F));
             }
             if (D == 0 || (!Preferred && (Bits & 4)))
@@ -2678,23 +2951,25 @@ struct FAC2AssetLibrary::FImpl
         check(IsInGameThread());
         const auto &G = Draw.Mesh;
         TGuardValue<uint32> RoomContext(DrawingCell,Draw.Cell?Draw.Cell:DrawingCell);
-        auto *C = NewObject<UProceduralMeshComponent>(Owner);
+        UProceduralMeshComponent* C = Draw.Frill ? NewObject<UAC2FoliageMeshComponent>(Owner)
+                                                  : NewObject<UProceduralMeshComponent>(Owner);
         Owner->AddInstanceComponent(C);
         C->SetupAttachment(Root);
         C->SetRelativeTransform(Draw.Transform);
-        C->bUseAsyncCooking = true;
+        // Mirrored sign and structure placements need a matching physics
+        // cook. UE's async procedural path replaces the body setup on every
+        // section, always resetting bGenerateMirroredCollision to false.
+        const bool Mirrored = !SkyMode && !Animating && Draw.Solid &&
+            Draw.Transform.GetDeterminant() * (Root ? Root->GetComponentTransform().GetDeterminant() : 1.) < 0;
+        C->bUseAsyncCooking = !Mirrored;
+        if (Mirrored) C->GetBodySetup()->bGenerateMirroredCollision = true;
         C->SetCollisionProfileName(SkyMode || Animating ? TEXT("NoCollision") : TEXT("BlockAll"));
         C->SetCastShadow(!SkyMode);
         // CPU skinning changes vertices without moving the component. VSM
         // pages must invalidate for these meshes even while the actor is idle.
         if(Animating && !SkyMode)C->ShadowCacheInvalidationBehavior=EShadowCacheInvalidationBehavior::Always;
         if (Draw.Frill)
-        {
             C->SetCullDistance(20000); // Ground cover fades at 120-160 m, before batch culling.
-            FBox FrillBounds(ForceInit);for(const auto& V:G->Vertices)FrillBounds+=V;
-            const auto Extent=FrillBounds.GetExtent();
-            C->BoundsScale=1+75.f/FMath::Max(1.,FMath::Min3(Extent.X,Extent.Y,Extent.Z));
-        }
         C->RegisterComponent();
         Stats.FrillBatchesUploaded += Draw.Frill ? 1 : 0;
         bool HasCollision = false;
@@ -3128,6 +3403,14 @@ struct FAC2AssetLibrary::FImpl
             const auto Template = Entity(T);
             if (!T.End())
                 return false;
+            if(const auto Profile=Template.GeneratorProfile();Profile.IsSet())
+            {
+                // Keep counting the skipped scenery entry. Only server
+                // CreateObject messages supply its spawned actors.
+                UE_LOG(LogTemp,Verbose,TEXT("AC2 server generator template %08X profile %08X has no static visual"),
+                    E.Data,Profile.GetValue());
+                return false;
+            }
             E.Scale *= Template.Scale;
             E.Data = Template.Data;
         }
@@ -3156,6 +3439,16 @@ struct FAC2AssetLibrary::FImpl
             for (const auto &A : Atoms.Parts)
             {
                 auto *Existing = V.Parts.FindByPredicate([&](const auto &P) { return P.Key == A.Part.Key; });
+                // GearWindmillKehan's table uses the alternate root 81000001
+                // for both states. Its off setup is already the sole root in
+                // the parent. Appending it draws two copies, and leaves the
+                // broken assembly visible when the repaired setup is active.
+                if (!Existing && V.Parts.Num() == 1 && !V.Parts[0].Parent && !A.Part.Parent &&
+                    V.Parts[0].Key == 0x40000001 && A.Part.Key == 0x81000001 &&
+                    ((E.Data == 0x1f000d95 && V.Parts[0].Setup == 0x040006c2) ||
+                     (E.Data == 0x1f000770 && V.Parts[0].Setup == 0x04000538)) &&
+                    (A.Part.Setup == V.Parts[0].Setup || A.Part.Setup == 0x04000317))
+                    Existing = &V.Parts[0];
                 if (Existing)
                     *Existing = A.Part;
                 else
@@ -3493,26 +3786,49 @@ void FAC2AssetLibrary::EnableCreatureIdleAudio()
 }
 void FAC2AssetLibrary::SetAnimationState(uint32 Element,uint32 Mode)
 {
+    const uint64 Desired=FAC2BehaviorData::State(Element,Mode);
+    if(Impl->DesiredMode==Desired)return;
+    Impl->DesiredMode=Desired;
     if(Impl->Mode==AC2Motion::Dead && Mode!=AC2Motion::Dead)StopBehavior();
-    // Ground actions retain their original element/mode while playing. They
-    // must not continue overriding the water locomotion after a mode change.
-    if (Element==AC2Motion::Water && Impl->Element!=Element && Mode!=AC2Motion::Dead)
+    if(Element==AC2Motion::Water && Impl->Element!=Element && Mode!=AC2Motion::Dead)
         StopBehavior();
-    if(Impl->Element!=Element || Impl->Mode!=Mode)
-    {
-        Impl->BlendFromCurrent(Impl->Behaviors.ModeRamp(Impl->Element,Impl->Mode,Element,Mode));
-        // Preserve the gait phase across ground/air/stance changes. Resetting it
-        // on every contact change repeatedly snaps a running body's legs back.
-        for(auto& G:Impl->Animated){G.IdleTriggers={};G.MoveTriggers={};}
-    }
-    Impl->Element=Element;Impl->Mode=Mode;
+    AdvanceMode();
 }
-bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool Hold)
+void FAC2AssetLibrary::AdvanceMode()
+{
+    // ModeTracker::StartTransitioning. Retarget from the current hop, never
+    // cancel a newer action which happens to use the same behavior key.
+    if(Impl->TransitionInstance && BehaviorInstance(Impl->TransitionBehavior)==Impl->TransitionInstance)
+        StopBehavior(Impl->TransitionBehavior);
+    Impl->TransitionInstance=0;
+    const uint64 From=FAC2BehaviorData::State(Impl->Element,Impl->Mode);
+    if(From==Impl->DesiredMode)return;
+    const uint64 Next=Impl->Behaviors.NextMode(From,Impl->DesiredMode);
+    const uint32 Element=uint32(Next>>32),Mode=uint32(Next);
+    Impl->ModeRemaining=Impl->Behaviors.ModeRamp(Impl->Element,Impl->Mode,Element,Mode);
+    Impl->BlendFromCurrent(Impl->ModeRemaining);
+    // Preserve the gait phase, resetting just the mode-specific triggers.
+    for(auto& G:Impl->Animated){G.IdleTriggers={};G.MoveTriggers={};}
+    Impl->Element=Element;Impl->Mode=Mode;
+    if(const auto* Cue=Impl->Behaviors.Transition(From,Next))
+    {
+        if(Cue->Behavior && PlayBehavior(Cue->Behavior,0))
+        {
+            Impl->TransitionBehavior=Cue->Behavior;
+            Impl->TransitionInstance=BehaviorInstance(Cue->Behavior);
+            Impl->ModeRemaining=BehaviorDuration(Cue->Behavior);
+        }
+        if(Cue->Effect)PlayEffect(Cue->Effect,1.f);
+        if(Cue->StopEffect)StopEffect(Cue->StopEffect);
+    }
+}
+bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool Hold,uint32 Effect,uint32 Script,const FAC2BehaviorTarget& TargetInfo)
 {
     if(Impl->Actions.ContainsByPredicate([](const auto& A){return A.Behavior==AC2Motion::Death;}))
         return Behavior==AC2Motion::Death; // Duplicate death/hit packets cannot restart a corpse.
-    if(Mode)SetAnimationState(Impl->Element,Mode);
-    uint32 Element=Impl->Element,BehaviorMode=Impl->Mode;
+    if(Mode)SetAnimationState(uint32(Impl->DesiredMode>>32),Mode);
+    // A server-commanded action uses its requested combo even during a multi-hop blend.
+    uint32 Element=Mode?uint32(Impl->DesiredMode>>32):Impl->Element,BehaviorMode=Mode?Mode:Impl->Mode;
     uint32 Key=Impl->Behaviors.Key(Element,BehaviorMode,Behavior);
     if(!Key){Element=AC2Motion::Ground;Key=Impl->Behaviors.Key(Element,BehaviorMode,Behavior);}
     if(!Key && (Behavior==AC2Motion::Jump||Behavior==AC2Motion::Land||Behavior==AC2Motion::Fall))
@@ -3520,6 +3836,8 @@ bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool 
     if(!Key){Element=AC2Motion::Ground;BehaviorMode=AC2Motion::Peace;Key=Impl->Behaviors.Key(Element,BehaviorMode,Behavior);}
     if(!Key)return false;
     float Duration=0;int32 DriverBones=0;
+    TArray<float> StoryPhases;
+    TArray<FAC2AnimationImpulse> Impulses;
     TOptional<float> SpearReleaseTime;
     bool TumerokMissile=false;
     const bool NativeHold=Impl->IsHoldBehavior(Behavior) && Behavior!=AC2Motion::Death;
@@ -3531,29 +3849,65 @@ bool FAC2AssetLibrary::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool 
             if(Period>.001f)
             {
                 Duration=Period;DriverBones=G.Setup.Parents.Num();
-                SpearReleaseTime.Reset();
-                if(BehaviorMode==0x41000010)
-                    if(const auto* Clip=Graph->DominantClip(Input); Clip && Clip->MissileReleasePhase)
+                SpearReleaseTime.Reset();StoryPhases.Reset();Impulses.Reset();
+                if(const auto* Clip=Graph->DominantClip(Input))
+                {
+                    StoryPhases=Clip->StoryTriggers;Impulses=Clip->Impulses;
+                    if(BehaviorMode==0x41000010 && Clip->MissileReleasePhase)
                         SpearReleaseTime=Period * *Clip->MissileReleasePhase;
+                }
                 TumerokMissile=G.Map==0x0300001c || G.Map==0x03000034;
                 if(NativeHold)Loop=Graph->HoldLoop(Input);
             }}
     if(Duration<=.001f)return false;
+    // The Empyrean missile track carries FX on the body but the actual
+    // StoryManager crossings on an attached rig. Both run on the same clock.
+    // Pick a single synchronized track so we never count a marker twice.
+    if(BehaviorMode==0x41000010 && StoryPhases.IsEmpty())
+    {
+        const auto* Body=Impl->BodyGroup();
+        for(auto& G:Impl->Animated)
+        {
+            if(!Impl->Animated.IsValidIndex(G.Parent) || &Impl->Animated[G.Parent]!=Body)continue;
+            auto Graph=Impl->Graph(G,Key);
+            if(!Graph)continue;
+            auto Input=G.Motion;Input.Mode=BehaviorMode;Input.Element=Element;
+            if(!FMath::IsNearlyEqual(Graph->Period(Input),Duration,.001f))continue;
+            const auto* Clip=Graph->DominantClip(Input);
+            if(!Clip || Clip->StoryTriggers.IsEmpty())continue;
+            StoryPhases=Clip->StoryTriggers;
+            break;
+        }
+    }
     if(Behavior==AC2Motion::Death){Impl->Actions.Reset();Hold=true;}
     const uint32 Layer=Impl->Behaviors.Layer(Element,BehaviorMode,Behavior);
     const float Ramp=Impl->Behaviors.Ramp(Behavior);
     if(Impl->Actions.ContainsByPredicate([&](const auto& A){return A.Layer==Layer;}))Impl->BlendFromCurrent(Ramp);
     Impl->Actions.RemoveAll([&](const auto& A){return A.Layer==Layer;});
-    Impl->ReleaseEndedStreakControllers();
+    Impl->ReleaseEndedEffects(*this);
     // Also unique across model rebuilds (equipment/appearance changes).
     static std::atomic<uint64> NextActionInstance{0};
     uint64 Instance=0;while(!Instance)Instance=NextActionInstance.fetch_add(1,std::memory_order_relaxed)+1;
-    Impl->Actions.Add({Behavior,Key,Layer,BehaviorMode,Element,0,0,Duration,FMath::Clamp(Rate,.05f,10.f),Ramp,Hold||Loop.Active(),Instance,Loop,SpearReleaseTime,TumerokMissile});
+    Impl->Actions.Add({Behavior,Key,Layer,BehaviorMode,Element,0,0,Duration,FMath::Clamp(Rate,.05f,10.f),Ramp,Hold||Loop.Active(),Instance,Loop,SpearReleaseTime,TumerokMissile,MoveTemp(StoryPhases),0,MoveTemp(Impulses)});
     Impl->Actions.StableSort([&](const auto& A,const auto& B){
         // ComboInfo stores a layer INDEX, not the enum in BehaviorTable::mLayers.
         // AnimCompositor::Animate gives the highest index first claim on each bone.
         return A.Layer<B.Layer;
     });
+    if(Effect || Script || TargetInfo.CloneVisual || TargetInfo.Root.IsValid())
+    {
+        auto& Attached=Impl->BehaviorEffects.Add(Instance);
+        Attached.Target=TargetInfo;
+        Attached.Effect=Effect;
+        TArray<uint8> Bytes;FString Error;
+        if(Script && Impl->Portal.Read(Script,Bytes,Error) && !Attached.Script.Decode(Script,Bytes))
+            Attached.Script={};
+        if(Effect)
+        {
+            TGuardValue<uint64> ActionScope(Impl->StreakAction,Instance);
+            PlayEffect(Effect,1.f,TargetInfo.Root.Get());
+        }
+    }
     UE_LOG(LogTemp,Verbose,TEXT("AC2 behavior %08X mode=%08X key=%08X duration=%g"),Behavior,Impl->Mode,Key,Duration);
     return true;
 }
@@ -3562,7 +3916,7 @@ void FAC2AssetLibrary::StopBehavior(uint32 Behavior)
     if(Impl->Actions.ContainsByPredicate([&](const auto& A){return !Behavior || A.Behavior==Behavior;}))
         Impl->BlendFromCurrent(Behavior?Impl->Behaviors.Ramp(Behavior):.25f);
     Impl->Actions.RemoveAll([&](const auto& A){return !Behavior || A.Behavior==Behavior;});
-    Impl->ReleaseEndedStreakControllers();
+    Impl->ReleaseEndedEffects(*this);
 }
 void FAC2AssetLibrary::ReleaseBehavior(uint32 Behavior)
 {
@@ -3633,22 +3987,34 @@ bool FAC2AssetLibrary::ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implem
 }
 float FAC2AssetLibrary::LocomotionScale() const
 {
-    const FImpl::FAnimatedGroup* Driver=nullptr;
-    for(const auto& G:Impl->Animated)if(G.Parent<0 && (!Driver || G.Setup.Parents.Num()>Driver->Setup.Parents.Num()))Driver=&G;
+    const auto* Driver=Impl->BodyGroup();
     return Driver?FMath::Max(.01f,float(FMath::Abs(Driver->Frame.GetScale3D().Y))):1.f;
+}
+bool FAC2AssetLibrary::InteractionCylinder(double& Radius, double& Height) const
+{
+    const auto* Body = Impl->BodyGroup();
+    const auto* Root = Impl->ModelRoot.Get();
+    if (!Body || !Root || Body->Setup.InteractionRadius < 0 || Body->Setup.InteractionHeight < 0)
+        return false;
+    // PHYSICSOBJREP and CPhysicsObj apply visual and instance Z scale to
+    // both dimensions. Changes to build, clothing or pose don't widen it.
+    const double Scale = FMath::Abs(Body->Frame.GetScale3D().Z * Root->GetComponentScale().Z);
+    Radius = Body->Setup.InteractionRadius * Scale;
+    Height = Body->Setup.InteractionHeight * Scale;
+    return true;
 }
 TArray<float> FAC2AssetLibrary::StoryHookDelays(uint32 Behavior) const
 {
     const auto* A=Impl->Actions.FindByPredicate([&](const auto& V){return V.Behavior==Behavior;});
-    if(A)for(auto& G:Impl->Animated)if(G.Parent<0)if(auto Graph=Impl->Graph(G,A->Key))
-    {
-        auto Input=G.Motion;Input.Mode=A->Mode;Input.Element=A->Element;
-        const auto* Clip=Graph->DominantClip(Input);
-        if(!Clip)continue;
-        auto Times=Clip->StoryTriggers;
-        for(float& T:Times)T=FMath::Max(0.f,(T*A->Duration-A->Time)/A->Rate);
-        return Times;
-    }
+    if(!A)return {};
+    auto Times=A->StoryPhases;
+    for(float& T:Times)T=FMath::Max(0.f,(T*A->Duration-A->Time)/A->Rate);
+    return Times;
+}
+TOptional<uint32> FAC2AssetLibrary::StoryHookCount(uint64 Instance) const
+{
+    for(const auto& A:Impl->Actions)if(A.Instance==Instance)return A.StoryCount;
+    if(Impl->FinishedActions.Contains(Instance))return MAX_uint32;
     return {};
 }
 float FAC2AssetLibrary::JumpDelay() const
@@ -3780,40 +4146,34 @@ bool FAC2AssetLibrary::DrawModel(uint32 Id, AActor *Owner, USceneComponent *Root
     Impl->StartupEffects.GetKeys(Keys);
     Keys.Sort();
     for (uint32 Key : Keys)
-        for (const auto &Node : Impl->AppearanceEffects.Contains(Key)?Impl->AppearanceEffects[Key]:Impl->StartupEffects[Key])
+        for (const auto &Default : Impl->AppearanceEffects.Contains(Key)?Impl->AppearanceEffects[Key]:Impl->StartupEffects[Key])
         {
             const auto* Game=Owner->GetWorld()->GetAuthGameMode<AAC2GameMode>();
             const uint32 Terrain=Game?Game->SoundTerrain(Root->GetComponentLocation()):0;
-            const auto* Variant=Node.Terrain.Find(Terrain);
-            Impl->StartSound(Variant?**Variant:Node,Key,Impl->StartupStrength.FindRef(Key),true);
+            const auto* Variant=Default.Terrain.Find(Terrain);
+            const auto& Node=Variant ? **Variant : Default;
+            Impl->StartCameraFX(Node,Impl->StartupStrength.FindRef(Key));
+            Impl->StartSliderFX(Node,Key);
+            Impl->StartSound(Node,Key,Impl->StartupStrength.FindRef(Key),true);
             Impl->StartLight(Node,Key);
-            Impl->StartRepulsor(Variant ? **Variant : Node);
-            Impl->ApplyStreak(Variant ? **Variant : Node, Key);
-            // Root emitters must also follow models without an animated group.
-            if(Impl->Animated.IsEmpty() && !Node.Bone && !Node.Holding &&
-                !Node.Descriptors.IsEmpty() && Node.Descriptors[0]>>24==0x39)
-            {
-                const uint32 Descriptor=Node.Descriptors[0];
-                Impl->AppearanceAttachments.Add({INDEX_NONE,Node,uint64(Key)<<32|uint32(Impl->AppearanceAttachments.Num()+1),Descriptor});
-                Impl->AppearanceHash=HashCombineFast(Impl->AppearanceHash,Descriptor);
-            }
-            for (int32 I = 0; I < Impl->Animated.Num(); ++I)
-            {
-                const auto &G = Impl->Animated[I];
-                if ((Node.Holding && !G.Setup.Sockets.Contains(Node.Holding)) ||
-                    (Node.Bone && !G.Setup.Names.Contains(Node.Bone)) ||
-                    (!Node.Holding && !Node.Bone && G.Parent >= 0))
-                    continue;
-                if (!Node.Descriptors.IsEmpty() && Node.Descriptors[0] >> 24 == 0x39)
-                {
-                    uint32 Descriptor = Node.Descriptors[0];
-                    Impl->AppearanceAttachments.Add(
-                        {I, Node, uint64(Key) << 32 | uint32(Impl->AppearanceAttachments.Num() + 1),
-                         Descriptor});
-                    Impl->AppearanceHash = HashCombineFast(Impl->AppearanceHash, Descriptor);
-                }
-                break;
-            }
+            Impl->StartRepulsor(Node);
+            Impl->ApplyStreak(Node, Key);
+            if (Node.Descriptors.IsEmpty()) continue;
+            const int32 Group = Impl->Animated.IndexOfByPredicate([&Node](const auto& G) {
+                return (!Node.Holding || G.Setup.Sockets.Contains(Node.Holding)) &&
+                       (!Node.Bone || G.Setup.Names.Contains(Node.Bone)) &&
+                       (Node.Holding || Node.Bone || G.Parent < 0);
+            });
+            // A root emitter can also follow a model without an animated group.
+            if (Group == INDEX_NONE && (!Impl->Animated.IsEmpty() || Node.Bone || Node.Holding)) continue;
+
+            // Preview and world models compare the authored appearance across independent rolls.
+            for (uint32 Candidate : Node.Descriptors)
+                Impl->AppearanceHash = HashCombineFast(Impl->AppearanceHash, Candidate);
+            const uint32 Descriptor = ChooseFXParticle(Node.Descriptors);
+            if ((Descriptor >> 24) == 0x39)
+                Impl->AppearanceAttachments.Add(
+                    {Group, Node, uint64(Key) << 32 | uint32(Impl->AppearanceAttachments.Num() + 1), Descriptor});
         }
     if (!Impl->AppearanceAttachments.IsEmpty())
     {
@@ -3831,9 +4191,29 @@ void FAC2AssetLibrary::SetAnimationEnvironment(bool Grounded,const FVector& Grou
     Impl->AnimationNormal=GroundNormal.ContainsNaN()?FVector::UpVector:GroundNormal.GetSafeNormal();
     Impl->AnimationLook=Look.ContainsNaN()?FVector::ZeroVector:Look;
 }
+TSharedPtr<const FAC2NetworkSliders> FAC2AssetLibrary::ChildEffectSliders() const
+{
+    return Impl->ChildSliders;
+}
+void FAC2AssetLibrary::InheritEffectSliders(TSharedPtr<const FAC2NetworkSliders> Sliders)
+{
+    Impl->AnimatorState.InheritedSliders=MoveTemp(Sliders);
+}
+void FAC2AssetLibrary::SetNetworkSliders(TSharedPtr<const FAC2NetworkSliders> Sliders)
+{
+    Impl->AnimatorState.NetworkSliders = MoveTemp(Sliders);
+    Impl->UpdateSliderAppearance();
+}
+void FAC2AssetLibrary::ConsumeAnimationImpulses(TFunctionRef<void(uint64,bool,const FVector&)> Apply)
+{
+    for(const auto& Due:Impl->DueImpulses)Apply(Due.Instance,Due.Cue.Jump,Due.Cue.Velocity);
+    Impl->DueImpulses.Reset();
+}
 void FAC2AssetLibrary::Animate(float Time, float Speed,
                                const FVector *LocalVelocity)
 {
+    Impl->AdvanceSliderFX(FMath::Max(Time-Impl->PreviousAnimationTime,0.f));
+    Impl->UpdateSliderAppearance();
     if(Impl->SeenEffectChannels!=EffectChannelRevision)
     {
         Impl->SeenEffectChannels=EffectChannelRevision;
@@ -3843,11 +4223,48 @@ void FAC2AssetLibrary::Animate(float Time, float Speed,
     TArray<FAC2Animation::FEffect> AnimationEffects,CreatureIdleEffects;
     const float Delta = FMath::Clamp(Time - Impl->PreviousAnimationTime, 0.f, .2f);
     Impl->PreviousAnimationTime = Time;
-    for(auto& Action:Impl->Actions){Action.Previous=Action.Time;Action.Time+=Delta*Action.Rate;}
+    if(FAC2BehaviorData::State(Impl->Element,Impl->Mode)!=Impl->DesiredMode &&
+       (Impl->ModeRemaining-=Delta)<=0)AdvanceMode();
+    Impl->FinishedActions.Reset();
+    Impl->DueImpulses.Reset();
+    for(auto& Action:Impl->Actions)
+    {
+        Action.Previous=Action.Time;Action.Time+=Delta*Action.Rate;
+        if(!Action.Hold && Action.Time>=Action.Duration)Impl->FinishedActions.Add(Action.Instance);
+        if(Delta<=0)continue;
+        // TriggerUpdate::AddImpulseTrigger uses one fired flag per track.
+        // Keep only pending cues so a held loop cannot launch the body twice.
+        if(!Action.Impulses.IsEmpty())
+        {
+            const double From=Action.Previous/Action.Duration,To=Action.Time/Action.Duration;
+            const double End=Action.Loop.Repeats(To)>Action.Loop.Repeats(From)?
+                Action.Loop.End:Action.Loop.PhaseAt(To);
+            Action.Impulses.RemoveAll([&](const FAC2AnimationImpulse& Cue){
+                if(!Cue.Crossed(Action.Loop.PhaseAt(From),End))return false;
+                Impl->QueueImpulse(Action.Instance,Cue);
+                return true;
+            });
+        }
+        if(Action.StoryPhases.IsEmpty())continue;
+        // StoryManager::HandleAnimHook counts crossings on the selected track.
+        // A hold can cross the same key repeatedly before its release tail.
+        const double From=Action.Previous/Action.Duration,To=Action.Time/Action.Duration;
+        const double Start=Action.Loop.PhaseAt(From),End=Action.Loop.PhaseAt(To);
+        const double Wraps=Action.Loop.Repeats(To)-Action.Loop.Repeats(From);
+        for(const float Key:Action.StoryPhases)
+        {
+            const bool After=Key>Start || (From==0 && Key==0);
+            if(Wraps<=0){if(After && Key<=End)++Action.StoryCount;continue;}
+            if(After && Key<=Action.Loop.End)++Action.StoryCount;
+            if(Key>=Action.Loop.Start && Key<=End)++Action.StoryCount;
+            if(Key>=Action.Loop.Start && Key<=Action.Loop.End)
+                Action.StoryCount+=uint32(FMath::Min(65535.,Wraps-1));
+        }
+    }
     for (auto &G : Impl->Animated)
     {
         auto Pose = G.Idle ? G.Idle->Sample(Time, G.Setup.Rest) : G.Setup.Rest;
-        G.Motion.Element=Impl->Element;G.Motion.Mode=Impl->Mode;G.Motion.Terrain=0x80000001;
+        G.Motion.Element=Impl->Element;G.Motion.Mode=Impl->Mode;G.Motion.Terrain=Impl->MotionTerrain;
         G.Motion.Time=Time;G.Motion.State=&Impl->AnimatorState;G.Motion.BoneNames=G.Setup.Names;
         G.Motion.Grounded=Impl->AnimationGrounded;G.Motion.GroundNormal=Impl->AnimationNormal;G.Motion.Look=Impl->AnimationLook;
         const uint32 IdleKey=Impl->Behaviors.Key(Impl->Element,Impl->Mode,0x40000002);
@@ -4050,36 +4467,84 @@ void FAC2AssetLibrary::Animate(float Time, float Speed,
         }
         if(AppearanceChanged)Impl->RefreshAppearanceFX();
     }
+    // FxScript::GetTriggers for a behavior follows the track's normalized
+    // time, including its hold range. Standalone scripts use their own period.
+    for(const auto& Action:Impl->Actions)
+    {
+        auto* Attached=Impl->BehaviorEffects.Find(Action.Instance);
+        if(!Attached || (Attached->Script.Effects.IsEmpty() && Attached->Script.Impulses.IsEmpty()))continue;
+        const double From=Action.Previous/Action.Duration,To=Action.Time/Action.Duration;
+        const double Wraps=Action.Loop.Repeats(To)-Action.Loop.Repeats(From);
+        auto Append=[&](double Start,double End){
+            Attached->Script.Impulses.RemoveAll([&](const FAC2AnimationImpulse& Cue){
+                if(!Cue.Crossed(Start,End))return false;
+                Impl->QueueImpulse(Action.Instance,Cue);return true;
+            });
+            for(auto E:Attached->Script.EffectsBetween(float(Start),float(End)))
+            {
+                E.SourceAction=Action.Instance;
+                AnimationEffects.Add(E);
+            }
+        };
+        if(Wraps>0)
+        {
+            Append(Action.Loop.PhaseAt(From),Action.Loop.End);
+            for(int32 I=1;I<FMath::Min(16.,Wraps);++I)Append(Action.Loop.Start,Action.Loop.End);
+        }
+        Append(Wraps>0?Action.Loop.Start:Action.Loop.PhaseAt(From),FMath::Min(1.,Action.Loop.PhaseAt(To)));
+    }
     Impl->Actions.RemoveAll([](const auto& A){return !A.Hold && A.Time>=A.Duration;});
-    auto DispatchAnimationFX=[&](const TArray<FAC2Animation::FEffect>& Effects,bool CreatureIdle)
+    auto DispatchAnimationFX=[&](TConstArrayView<FAC2Animation::FEffect> Effects,bool CreatureIdle)
     {
         for(const auto& E:Effects)
         {
             ++Impl->Stats.AnimationEffectTriggers;
             TGuardValue<uint64> ActionScope(Impl->StreakAction,E.SourceAction);
-            if(E.Stop)StopEffect(E.Id);
-            if(E.Play && FMath::FRand()<FMath::Clamp(E.Probability,0.f,1.f))
-                PlayModelEffect(E.Id,FMath::Max(0.f,E.Intensity+FMath::FRandRange(-E.Variation,E.Variation)),nullptr,CreatureIdle);
+            if(E.Stop)
+            {
+                if(auto* Attached=Impl->BehaviorEffects.Find(E.SourceAction))Attached->ActiveKeys.Remove(E.Id);
+                StopEffect(E.Id);
+            }
+            if(!E.Play || FMath::FRand()>=FMath::Clamp(E.Probability,0.f,1.f))continue;
+            const float Strength=FMath::Max(0.f,E.Intensity+FMath::FRandRange(-E.Variation,E.Variation));
+            if(!PlayModelEffect(E.Id,Strength,nullptr,CreatureIdle) || !E.SourceAction)continue;
+            // TriggerUpdate::OnTrackTerminated releases sustained effects even
+            // when the trigger came from AnimInfo without an attached script.
+            // Leave finite bursts alone so their particles can finish.
+            const auto* Attached=Impl->BehaviorEffects.Find(E.SourceAction);
+            const bool ExplicitStop=Attached && Attached->Script.Effects.ContainsByPredicate(
+                [&](const auto& Cue){return Cue.Id==E.Id && Cue.Stop;});
+            bool Sustained=ExplicitStop || Impl->ScalarEffects.Contains(E.Id);
+            for(const auto& Pair:Impl->StreakControllers)if(Pair.Value.Effect==E.Id){Sustained=true;break;}
+            if(Sustained)
+                Impl->BehaviorEffects.FindOrAdd(E.SourceAction).ActiveKeys.Add(E.Id);
         }
     };
     DispatchAnimationFX(CreatureIdleEffects,true);
     DispatchAnimationFX(AnimationEffects,false);
-    Impl->ReleaseEndedStreakControllers();
+    Impl->ReleaseEndedEffects(*this);
     // Snapshot due events before dispatch: an FX node may schedule another script.
     TArray<TPair<FAC2Animation::FEffect,int32>> ScriptTriggers;
     for(int32 I=Impl->ScriptEffects.Num()-1;I>=0;--I)
     {
-        auto& Track=Impl->ScriptEffects[I];const float From=Track.Phase;
+        auto& Track=Impl->ScriptEffects[I];
+        if(Track.OwnerAction && !Impl->Actions.ContainsByPredicate([&](const auto& A){return A.Instance==Track.OwnerAction;}))
+        {Impl->ScriptEffects.RemoveAt(I);continue;}
+        const float From=Track.Phase;
         Track.Phase=FMath::Min(1.f,From+Delta/Track.Script.Period);
-        for(const auto& E:Track.Script.EffectsBetween(From,Track.Phase))ScriptTriggers.Add({E,Track.Depth+1});
+        for(const auto& Cue:Track.Script.Impulses)
+            if(Cue.Crossed(From,Track.Phase))Impl->DueImpulses.Add({Track.OwnerAction,Cue});
+        for(auto E:Track.Script.EffectsBetween(From,Track.Phase))
+        {
+            E.SourceAction=Track.OwnerAction;
+            ScriptTriggers.Add({E,Track.Depth+1});
+        }
         if(Track.Phase>=1)Impl->ScriptEffects.RemoveAt(I);
     }
     for(const auto& Trigger:ScriptTriggers)
     {
-        const auto& E=Trigger.Key;const int32 Depth=Impl->EffectDepth;Impl->EffectDepth=Trigger.Value;
-        if(E.Stop)StopEffect(E.Id);
-        if(E.Play && FMath::FRand()<=FMath::Clamp(E.Probability,0.f,1.f))PlayEffect(E.Id,FMath::Max(0.f,E.Intensity+FMath::FRandRange(-E.Variation,E.Variation)));
-        Impl->EffectDepth=Depth;
+        TGuardValue<int32> Depth(Impl->EffectDepth,Trigger.Value);
+        DispatchAnimationFX(MakeArrayView(&Trigger.Key,1),false);
     }
     if (!Impl->Repulsors.IsEmpty())
     {
@@ -4158,7 +4623,7 @@ void FAC2AssetLibrary::Animate(float Time, float Speed,
     {
         auto& E=Impl->VisualEffects[I];E.Age+=Delta;
         if(!E.Actor.IsValid() || E.Age>=E.Life)
-        {E.Model.Reset();if(E.Actor.IsValid())E.Actor->Destroy();Impl->VisualEffects.RemoveAt(I);continue;}
+        {Impl->RemoveVisual(I);continue;}
         if(E.Attachment.Node.Parent || E.Attachment.Node.Holding || E.Attachment.Node.Bone)
         {
             const auto& N=E.Attachment.Node;FTransform At=Impl->EffectFrame(N);
@@ -4173,7 +4638,7 @@ bool FAC2AssetLibrary::PlayEffectScript(uint32 Script)
     if(Impl->EffectDepth>=4 || Impl->ScriptEffects.Num()>=16)return false;
     TArray<uint8> Bytes;FString Error;FAC2FXScript Decoded;
     if(!Impl->Portal.Read(Script,Bytes,Error) || !Decoded.Decode(Script,Bytes))return false;
-    Impl->ScriptEffects.Add({MoveTemp(Decoded),0,Impl->EffectDepth});return true;
+    Impl->ScriptEffects.Add({MoveTemp(Decoded),0,Impl->EffectDepth,Impl->StreakAction});return true;
 }
 void FAC2AssetLibrary::SetEffectChannel(uint32 Channel,uint32 Value)
 {
@@ -4292,6 +4757,20 @@ bool FAC2AssetLibrary::PlayModelEffect(uint32 Effect,float Strength,USceneCompon
         if(HasAppearance)Impl->RefreshAppearanceFX();
         return true;
     }
+    uint64 OwnerAction=Impl->StreakAction;
+    // A standalone follow-up can name the current clone. Only infer its
+    // owner when exactly one live behavior supplied a clone descriptor.
+    if(!OwnerAction)
+    {
+        for(const auto& Pair:Impl->BehaviorEffects)if(Pair.Value.Target.CloneVisual)
+        {
+            if(OwnerAction){OwnerAction=0;break;}
+            OwnerAction=Pair.Key;
+        }
+    }
+    const auto* Attached=Impl->BehaviorEffects.Find(OwnerAction);
+    const auto* Context=Attached?&Attached->Target:nullptr;
+    if(!Target && Context)Target=Context->Root.Get();
     for(const auto& Node:ActiveNodes)
     {
         FAC2FXScalar Initial;Initial.Start(Strength,Node.RampTime);
@@ -4300,36 +4779,98 @@ bool FAC2AssetLibrary::PlayModelEffect(uint32 Effect,float Strength,USceneCompon
             Impl->ApplyAppearanceNode(Effect,Node,Initial.Current);
             Played=true;
         }
+        Played|=Impl->StartCameraFX(Node,Initial.Current);
+        Played|=Impl->StartSliderFX(Node,Effect);
         Played|=Impl->StartSound(Node,Effect,Strength,false,CreatureIdle);
         Played |= Impl->StartRepulsor(Node);
         Played |= Impl->ApplyStreak(Node, Effect);
         UE_LOG(LogTemp,Verbose,TEXT("AC2 FX node descriptor=%08X holding=%08X bone=%08X"),Node.Descriptors.IsEmpty()?0:Node.Descriptors[0],Node.Holding,Node.Bone);
-        if(Impl->NetworkEffects.Num()>=64)continue;
-        if(Node.Script)Played|=PlayEffectScript(Node.Script);
+        if(Node.Script)
+        {
+            TGuardValue<uint64> ScriptOwner(Impl->StreakAction,OwnerAction);
+            Played|=PlayEffectScript(Node.Script);
+        }
         if(Node.Decal.Material && !Impl->PreviewMode && Game)
             Played|=Game->GroundDecal(Node.Decal,Impl->ModelRoot->GetComponentTransform(),Impl->ModelRoot->GetOwner());
         FTransform Source=Impl->EffectFrame(Node);
+        // FireParticleFX / DoCreateObjectFX consult the cell water plane
+        // for root emissions only. Bone and holding transforms take priority.
+        if(Node.Water && !Node.Holding && !Node.Bone && (Node.Visual || Node.FireAndForget)
+            && Game && !Impl->PreviewMode)
+        {
+            FVector Point=Source.GetLocation();
+            double Height;
+            if(Game->WaterAt(Point,Height)){Point.Z=Height;Source.SetLocation(Point);}
+        }
         Played|=Impl->StartLight(Node,Effect);
         if(Node.RemoveRotation)Source.SetRotation(FQuat::Identity);
-        if(Node.Visual && Impl->VisualEffects.Num()<16)
+        // 8100028A releases a held copy and 8100028C destroys a temporary
+        // target. Neither operation may detach or delete a replicated actor.
+        const bool Clone=Node.Retarget && !Node.Conditional;
+        bool Reused=false,HasTemporaryTarget=false;
+        if(!Node.Visual && OwnerAction && (Node.Unparent || Node.DestroyTarget || Node.TargetFX || Node.Parent))
+        {
+            for(int32 I=Impl->VisualEffects.Num()-1;I>=0;--I)
+            {
+                auto& Copy=Impl->VisualEffects[I];
+                if(Copy.CloneOwner!=OwnerAction || !Copy.Actor.IsValid())continue;
+                // Clone_and_Retarget followed by Target_Parent_Drink addresses
+                // the temporary model already selected by this action.
+                if(Clone && !Node.Parent)break;
+                HasTemporaryTarget=true;
+                if(Node.Parent && Node.Holding)
+                {
+                    Copy.Attachment.Node=Node;
+                    Copy.Actor->SetActorTransform(Source);
+                    Reused=true;
+                }
+                if(Node.TargetFX)Copy.Model->PlayEffect(Node.TargetFX,Strength);
+                if(Node.Unparent)
+                {
+                    auto& Anchor=Copy.Attachment.Node;
+                    Anchor.Parent=false;Anchor.Holding=0;Anchor.Bone=0;
+                }
+                if(Node.DestroyTarget)Impl->RemoveVisual(I);
+                Played=true;break;
+            }
+        }
+        // Target_Fade_Out/In can also address a live target without
+        // cloning it. Only the temporary branch may reparent or destroy.
+        if(!HasTemporaryTarget && !Clone && !Node.Visual && Node.TargetFX && Target
+            && Game && Game->Network && Target->GetOwner()!=Impl->ModelRoot->GetOwner())
+            Played|=Game->Network->PlayTargetEffect(Target,Node.TargetFX,Strength);
+        const uint32 Visual=Clone?(Context && !Reused?Context->CloneVisual:0):Node.Visual;
+        if(Visual && Impl->VisualEffects.Num()<16)
         {
             auto* World=Impl->ModelRoot->GetWorld();auto* Actor=World->SpawnActor<AActor>();
+            if(!Actor)continue;
+            Actor->SetActorEnableCollision(false);
             auto* Root=NewObject<USceneComponent>(Actor);Actor->SetRootComponent(Root);Root->RegisterComponent();Actor->SetActorTransform(Source);
             auto Model=MakeShared<FAC2AssetLibrary>();FString Error;
             Model->Impl->EffectDepth=Impl->EffectDepth+1;
             if(Impl->PreviewMode)Model->SetPreviewLighting(Impl->PreviewLighting,Impl->PreviewToWorld);
-            if(Model->Open(Impl->Directory,Error) && Model->DrawModel(Node.Visual,Actor,Root))
+            if(Model->Open(Impl->Directory,Error) && Model->DrawModel(Visual,Actor,Root,
+                Clone?Context->CloneAppearance:FAC2Appearance{}))
             {
                 if(auto* Capture=Impl->ModelRoot->GetOwner()->FindComponentByClass<USceneCaptureComponent2D>())
                     Capture->ShowOnlyActors.Add(Actor);
                 if(Node.Behavior)Model->PlayBehavior(Node.Behavior);
                 if(Node.TargetFX)Model->PlayEffect(Node.TargetFX,Strength,Target);
                 const float Life=FMath::IsFinite(Node.Lifetime)&&Node.Lifetime>0?FMath::Clamp(Node.Lifetime,.05f,30.f):FMath::Clamp(Model->BehaviorDuration(Node.Behavior),.5f,30.f);
-                Impl->VisualEffects.Add({{-1,Node,0,0},Effect,0,Life,Actor,Model,Target});Played=true;
+                TSharedPtr<FImpl::FHiddenTarget> Hidden;
+                if(Clone && Node.HideTarget && Target)
+                {
+                    for(const auto& Previous:Impl->VisualEffects)
+                        if(Previous.Target.Get()==Target && Previous.Hidden){Hidden=Previous.Hidden;break;}
+                    if(!Hidden)Hidden=MakeShared<FImpl::FHiddenTarget>(Target);
+                }
+                Impl->VisualEffects.Add({{-1,Node,0,0},Effect,0,Life,Actor,Model,Target,
+                    Clone?OwnerAction:0,MoveTemp(Hidden)});
+                Played=true;
             }
             else Actor->Destroy();
         }
-        if(Node.Descriptors.IsEmpty())continue;
+        if(Node.Descriptors.IsEmpty() || Impl->NetworkEffects.Num()>=64)continue;
         if(!Impl->AttachedEffects)
         {
             Impl->AttachedEffects=MakeUnique<FAC2Effects>();
@@ -4348,7 +4889,7 @@ bool FAC2AssetLibrary::PlayModelEffect(uint32 Effect,float Strength,USceneCompon
         }
         if(Group!=INDEX_NONE || (!Node.Holding && !Node.Bone))
         {
-            const uint32 Descriptor=Node.Descriptors[FMath::RandRange(0,Node.Descriptors.Num()-1)];if(Descriptor>>24!=0x39)continue;
+            const uint32 Descriptor=ChooseFXParticle(Node.Descriptors);if(Descriptor>>24!=0x39)continue;
             const uint64 Key=++Impl->EffectSerial;
             // CPartArray::CreateParticleSystem does not scale geometry by the FX
             // scalar. QueueParticleSystems supplies the visual's particle scale.
@@ -4371,6 +4912,9 @@ void FAC2AssetLibrary::StopEffect(uint32 Effect)
     // StopFX ignores startup keys unless the model itself is being destroyed.
     // Destruction releases the owned emitters/components directly.
     if(Impl->StartupEffects.Contains(Effect))return;
+    for(auto& Entry:Impl->SliderOwners)
+        if(Entry.Value.Effect==Effect && Entry.Value.Restore && !Entry.Value.Returning)
+            Impl->RestoreSlider(Entry.Key,Entry.Value);
     for (auto It=Impl->StreakControllers.CreateIterator(); It; ++It)
         if (It.Value().Effect == Effect)
         {
@@ -4394,7 +4938,7 @@ void FAC2AssetLibrary::StopEffect(uint32 Effect)
         Impl->ScalarEffects.Remove(Effect);
     }
     for(int32 I=Impl->VisualEffects.Num()-1;I>=0;--I)if(Impl->VisualEffects[I].Effect==Effect)
-    {auto& E=Impl->VisualEffects[I];E.Model.Reset();if(E.Actor.IsValid())E.Actor->Destroy();Impl->VisualEffects.RemoveAt(I);}
+        Impl->RemoveVisual(I);
     for(int32 I=Impl->NetworkEffects.Num()-1;I>=0;--I)if(Impl->NetworkEffects[I].Effect==Effect)
     {if(Impl->AttachedEffects)Impl->AttachedEffects->StopSource(Impl->NetworkEffects[I].Attachment.Key);Impl->NetworkEffects.RemoveAt(I);}
 }
@@ -4506,7 +5050,9 @@ bool FAC2AssetLibrary::UploadTiledTerrain(UProceduralMeshComponent& Terrain, con
             Batch->Indices.Add(Start + Offset/17 + (Offset%17)*2);
         }
     }
-    int32 Section = 1;
+    // Standalone runtime surfaces start at zero. Inspection can append
+    // the tiled draws to an existing collision section.
+    int32 Section = Terrain.GetNumSections();
     for (const auto& Batch : Batches)
     {
         auto* Material = UMaterialInstanceDynamic::Create(Impl->TiledGround, GetTransientPackage());
@@ -4766,6 +5312,24 @@ UTexture2D *FAC2AssetLibrary::Texture(uint32 Id, bool InterfaceArt)
     auto I = Impl->Image(Id);
     return I ? Impl->Texture(*I,false,0,0,false,InterfaceArt) : nullptr;
 }
+void FAC2AssetLibrary::SetMotionTerrain(uint32 Terrain)
+{
+    Impl->MotionTerrain = Terrain;
+}
+uint32 FAC2AssetLibrary::InteriorPhysicsMaterial(uint32 Cell) const
+{
+    return Impl->InteriorPhysics.FindRef(Cell);
+}
+uint32 FAC2AssetLibrary::SurfacePhysicsMaterial(uint32 TerrainIndex, uint32 Road, float Pitch) const
+{
+    const auto* Surface = Impl->TerrainSurfaces.Find(TerrainIndex);
+    const auto* Bands = Road ? Impl->Roads.Find(Road) : Impl->Surfaces.Find(Surface ? *Surface : Impl->DefaultSurface);
+    if (Bands)
+        for (const auto& Band : *Bands)
+            if (Band.Min*Band.Min <= Pitch && Pitch <= Band.Max*Band.Max)
+                return Band.PhysicsMaterial;
+    return 0;
+}
 FAC2BlockWater FAC2AssetLibrary::Water() const
 {
     return Impl->BlockWater;
@@ -4868,6 +5432,7 @@ bool FAC2AssetLibrary::Open(const FString &Directory, FString &Error)
     if (!Impl->Portal.Open(FPaths::Combine(Directory, TEXT("portal.dat")), 1, Error))
         return false;
     Impl->ShoreMaterials.Reset();
+    Impl->SoundPlaybackCache.Reset();
     Impl->DamageDecalsLoaded=false;
     Impl->DamageDecals.Reset();
     FString OptionalError;
@@ -5214,6 +5779,22 @@ void FAC2AssetLibrary::AddScenery(FAC2DatArchive &Cell, const FAC2LandscapeDefs 
                 Impl->DrawEntity(E, Owner, Root, Offset, false);
             }
         }
+        // EntityGroupDesc::StreamPack (00617580) ends with an array of
+        // links. Both archives store a zero count. Leave unknown link layouts
+        // alone instead of treating link bytes as room properties.
+        if ((Flags & 2) && R.Word() != 0) R.Good = false;
+        if (R.Good && (Flags & 4))
+        {
+            // CEnvCell::ApplyPropertyCollection accepts the cell property
+            // group. The material belongs to the room instance, not its mesh.
+            TMap<uint32,TArray<uint8>> Props;
+            Impl->SkipProperties(R,&Props,0x40000010);
+            if (const auto* Data=Props.Find(0x4000005f); R.Good && Data && Data->Num()==4)
+            {
+                const uint32 Material=AC2::U32(Data->GetData());
+                if ((Material>>24)==0x37) Impl->InteriorPhysics.Add(CellId,Material);
+            }
+        }
         for (int32 J = FirstDraw; J < Impl->Draws.Num(); ++J) Impl->Draws[J].Cell = CellId;
         for (int32 J = FirstSource; J < Impl->Sources.Num(); ++J) Impl->Sources[J].Cell = CellId;
         for (int32 J = FirstSound; J < Impl->Sounds.Num(); ++J) Impl->Sounds[J].Cell = CellId;
@@ -5381,6 +5962,81 @@ bool FAC2AssetLibrary::ReadBodySetup(uint32 VisualId, FAC2Setup& Setup, uint32& 
     return false;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2MillRepairTest,"AC2.Data.MillRepair",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAC2MillRepairTest::RunTest(const FString&)
+{
+    const FString Directory = AC2::ResolveDatDirectory(TEXT("../Asheron's Call 2 - Legions"));
+    FString Error;
+    FAC2AssetLibrary Assets;
+    if (!TestTrue(TEXT("Windmill DAT"), Assets.Open(Directory, Error))) return false;
+    FAC2DecodedVisual Mill;
+    const bool Patched = Assets.Impl->Visual(0x1f000770, Mill) &&
+        Mill.FX.Appearance.ContainsByPredicate([](const auto& Key){return Key.Table == 0x200001b0;});
+    const uint32 Parent = Patched ? 0x1f000770 : 0x1f000d95;
+    const uint32 Table = Patched ? 0x200001b0 : 0x2000025f;
+    const uint32 Broken = Patched ? 0x060009c6 : 0x06000cb6;
+    const auto Init = UWorld::InitializationValues().AllowAudioPlayback(false).RequiresHitProxies(false)
+        .CreateNavigation(false).CreateAISystem(false).ShouldSimulatePhysics(false).CreateFXSystem(false);
+    auto* World = UWorld::CreateWorld(EWorldType::Game,false,NAME_None,nullptr,true,ERHIFeatureLevel::Num,&Init);
+    GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);
+    auto MakeActor = [&](){
+        auto* Actor = World->SpawnActor<AActor>();
+        auto* Root = NewObject<USceneComponent>(Actor);
+        Actor->SetRootComponent(Root);
+        Root->RegisterComponent();
+        return Actor;
+    };
+    // The appearance delta swaps the gear assembly. The rotor is a
+    // separate placed model and must keep animating across both swaps.
+    {
+        FAC2AssetLibrary Rotor;
+        auto* Blades = MakeActor();
+        if (TestTrue(TEXT("Native rotor"), Rotor.Open(Directory, Error) &&
+            Rotor.DrawModel(0x1f000346, Blades, Blades->GetRootComponent())))
+        {
+            TArray<FMatrix> Previous;
+            double Time = 0;
+            for (float Value : {0.f,1.f,0.f})
+            {
+                FAC2AssetLibrary Model;
+                auto* Actor = MakeActor();
+                if (TestTrue(TEXT("Gear model"), Model.Open(Directory, Error) &&
+                    Model.DrawModel(Parent,Actor,Actor->GetRootComponent(),{{Table,0x4100000c,Value}})))
+                {
+                    TArray<uint32> Meshes;
+                    for (const auto& Group : Model.Impl->Animated) Meshes.Append(Group.Setup.Meshes);
+                    const uint32 First = Value > 0 ? 0x060005e4u : Broken;
+                    const int32 Count = Value > 0 ? 5 : 2;
+                    TestEqual(TEXT("Only one gear assembly"), Meshes.Num(), Count);
+                    for (int32 I=0; I<Count; ++I)
+                        TestTrue(TEXT("Native gear setup meshes"), Meshes.Contains(First+I));
+                    TestFalse(TEXT("Previous gear assembly removed"), Meshes.Contains(Value > 0 ? Broken : 0x060005e4u));
+                    TestTrue(TEXT("Gear has geometry"), Model.ModelBounds().IsValid != 0);
+                    AddInfo(FString::Printf(TEXT("Mill %08X table %08X value %.0f, %d meshes"),Parent,Table,Value,Meshes.Num()));
+                }
+                Actor->Destroy();
+                for (int32 Frame=0; Frame<12; ++Frame) Rotor.Animate(Time+=1./60.,0);
+                if (!Rotor.Impl->Animated.IsEmpty())
+                {
+                    const auto& Bones=Rotor.Impl->Animated[0].Bones;
+                    if (!Previous.IsEmpty() && Previous.Num()==Bones.Num())
+                    {
+                        bool Moved=false;
+                        for (int32 I=0; I<Bones.Num(); ++I) Moved |= !Previous[I].Equals(Bones[I],.0001);
+                        TestTrue(TEXT("Rotor keeps moving"), Moved);
+                    }
+                    Previous=Bones;
+                }
+            }
+            TestFalse(TEXT("Windmill rotor has a pose"), Previous.IsEmpty());
+        }
+    }
+    World->DestroyWorld(false);
+    GEngine->DestroyWorldContext(World);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2AttachmentStreakTest,"AC2.Data.AttachmentStreaks",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FAC2AttachmentStreakTest::RunTest(const FString&)
@@ -5473,6 +6129,147 @@ bool FAC2AttachmentStreakTest::RunTest(const FString&)
                 Holder.StopBehavior(AC2Motion::Attack);
                 TestFalse(TEXT("Interrupting the swing releases its wielded blade"),Holder.HoldingStreakActive(1));
             }
+            FAC2BehaviorTarget CopyTarget;
+            CopyTarget.Root=Grip;
+            CopyTarget.CloneVisual=0x1f000056;
+            if(TestTrue(TEXT("Native clone and attach key starts"),Holder.PlayBehavior(
+                AC2Motion::Attack,BladeMode,1,false,0x81000289,0,CopyTarget)))
+            {
+                auto& Copies=Holder.Impl->VisualEffects;
+                if(TestEqual(TEXT("One temporary copy"),Copies.Num(),1))
+                {
+                    const auto Copy=Copies[0].Actor;
+                    TestTrue(TEXT("Attached copy hides only original presentation"),
+                        Grip->bHiddenInGame && Copies[0].Attachment.Node.Holding==2 &&
+                        Copy.IsValid() && !Copy->GetActorEnableCollision());
+                    TestTrue(TEXT("Detach callback"),Holder.PlayEffect(0x8100028a));
+                    TestTrue(TEXT("Released copy keeps its last world transform"),
+                        !Copies[0].Attachment.Node.Parent && !Copies[0].Attachment.Node.Holding);
+                    TestTrue(TEXT("Temporary destroy callback"),Holder.PlayEffect(0x8100028c));
+                    TestTrue(TEXT("Original survives copy and is visible again"),Copies.IsEmpty() &&
+                        !Grip->bHiddenInGame && IsValid(Grip->GetOwner()) && !Copy.IsValid());
+                }
+                Holder.StopBehavior(AC2Motion::Attack);
+                Holder.PlayBehavior(AC2Motion::Attack,BladeMode,1,false,0x81000289,0,CopyTarget);
+                Holder.PlayBehavior(AC2Motion::Attack,BladeMode);
+                TestTrue(TEXT("Layer replacement restores target and clears temporary objects"),
+                    !Grip->bHiddenInGame && Copies.IsEmpty());
+                Holder.StopBehavior(AC2Motion::Attack);
+            }
+            // The four native drinking callbacks in 05000031 should leave
+            // only one visible object and restore it on the destroy cue.
+            if(TestTrue(TEXT("Drink clone starts"),Holder.PlayBehavior(
+                AC2Motion::Attack,BladeMode,1,false,0x8100028b,0,CopyTarget)))
+            {
+                auto& Copies=Holder.Impl->VisualEffects;
+                TestTrue(TEXT("Drink parent targets the active temporary"),Holder.PlayEffect(0x81000330));
+                TestTrue(TEXT("One drink, correct holding slot"),Copies.Num()==1 &&
+                    Copies[0].Attachment.Node.Holding==0x13 && !Copies[0].Actor->GetActorEnableCollision());
+                TestTrue(TEXT("Drink callbacks release and retire the model"),
+                    Holder.PlayEffect(0x8100028a) && Holder.PlayEffect(0x8100028c) &&
+                    Copies.IsEmpty() && !Grip->bHiddenInGame);
+                Holder.StopBehavior(AC2Motion::Attack);
+            }
+            if(TestTrue(TEXT("Nested effect script starts"),Holder.PlayBehavior(
+                AC2Motion::Attack,BladeMode,1,false,0,0,CopyTarget)))
+            {
+                const auto Owner=Holder.BehaviorInstance(AC2Motion::Attack);
+                TGuardValue<uint64> TrackScope(Holder.Impl->StreakAction,Owner);
+                TestTrue(TEXT("Native target FX script"),Holder.PlayEffectScript(0x57000005));
+                Holder.StopBehavior(AC2Motion::Attack);
+                Holder.Animate(Holder.Impl->PreviousAnimationTime+.05f,0);
+                TestTrue(TEXT("Interrupted script cannot retarget the next action"),
+                    !Holder.Impl->ScriptEffects.ContainsByPredicate([&](const auto& S){return S.OwnerAction==Owner;}) &&
+                    Holder.Impl->VisualEffects.IsEmpty() && !Grip->bHiddenInGame);
+            }
+            // Drive the real pickup and putdown clips without manually
+            // injecting either callback. Only a ground pickup has an actor.
+            for(const uint32 Motion:{AC2Motion::Pickup,AC2Motion::Putdown})
+            {
+                const bool Pickup=Motion==AC2Motion::Pickup;
+                FAC2BehaviorTarget Item;
+                Item.CloneVisual=CopyTarget.CloneVisual;
+                if(Pickup)Item.Root=Grip;
+                if(!TestTrue(TEXT("Reach starts with a native visual descriptor"),
+                    Holder.PlayBehavior(Motion,AC2Motion::Peace,1,false,0,0,Item)))continue;
+                const uint64 Instance=Holder.BehaviorInstance(Motion);
+                bool Held=false,Released=false;
+                for(int32 I=0;I<100 && Holder.BehaviorInstance(Motion);++I)
+                {
+                    Holder.Animate(Holder.Impl->PreviousAnimationTime+.033f,0);
+                    for(const auto& Copy:Holder.Impl->VisualEffects)if(Copy.CloneOwner==Instance)
+                    {
+                        if(Copy.Attachment.Node.Holding==2)Held=true;
+                        if(Held && !Copy.Attachment.Node.Parent && !Copy.Attachment.Node.Holding)Released=true;
+                        TestTrue(TEXT("Only the published ground item is hidden"),Grip->bHiddenInGame==Pickup);
+                    }
+                }
+                TestTrue(TEXT("Clip attaches then releases the item"),Held && Released);
+                TestTrue(TEXT("Natural completion restores the source and retires its copy"),
+                    !Holder.BehaviorInstance(Motion) && !Grip->bHiddenInGame &&
+                    !Holder.Impl->VisualEffects.ContainsByPredicate([&](const auto& E){return E.CloneOwner==Instance;}));
+                Holder.StopBehavior(Motion);
+            }
+            if(Holder.PlayBehavior(AC2Motion::Attack,BladeMode))
+            {
+                const uint64 Instance=Holder.BehaviorInstance(AC2Motion::Attack);
+                auto* Track=Holder.Impl->Actions.FindByPredicate([&](const auto& Entry){return Entry.Instance==Instance;});
+                if(Track)
+                {
+                    Track->Impulses={{false,FVector(1,2,3),7,.01f},{true,FVector::ZeroVector,0,.015f}};
+                    Holder.Impl->BehaviorEffects.FindOrAdd(Instance).Script.Impulses={
+                        {false,FVector(1.0001,2,3),42,.01f},
+                        {false,FVector(-1,2,3),7,.02f}};
+                    const float T=Holder.Impl->PreviousAnimationTime;
+                    int32 Count=0;
+                    auto Collect=[&](uint64 Id,bool Jump,const FVector& V){
+                        TestTrue(TEXT("Impulse is attached to its driver"),Id==Instance && (Jump || V==FVector(1,2,3) || V==FVector(-1,2,3)));
+                        ++Count;
+                    };
+                    Holder.Animate(T+.15f,0);
+                    Holder.ConsumeAnimationImpulses(Collect);
+                    Holder.ConsumeAnimationImpulses(Collect);
+                    Holder.Animate(T+.16f,0);
+                    Holder.ConsumeAnimationImpulses(Collect);
+                    TestEqual(TEXT("Clip and script share only equivalent track markers"),Count,3);
+                    Holder.StopBehavior(AC2Motion::Attack);
+                }
+            }
+            if(TestTrue(TEXT("Behavior accepts an attached native effect"),
+                Holder.PlayBehavior(AC2Motion::Attack,BladeMode,1,false,Start)))
+            {
+                TestTrue(TEXT("Attached effect starts at activation"),Holder.HoldingStreakActive(1));
+                Holder.StopBehavior(AC2Motion::Attack);
+                TestFalse(TEXT("Stopping the behavior stops its attachment"),Holder.HoldingStreakActive(1));
+                TestTrue(TEXT("No stale attachment after stop"),Holder.Impl->BehaviorEffects.IsEmpty());
+                // A script on the action follows its phase, even if the standalone
+                // script period would make the cue fire much later.
+                if(Holder.PlayBehavior(AC2Motion::Attack,BladeMode,1,false,0,0x5700000c))
+                {
+                    const auto Instance=Holder.BehaviorInstance(AC2Motion::Attack);
+                    auto& Script=Holder.Impl->BehaviorEffects.FindChecked(Instance).Script;
+                    Script.Period=100;
+                    Script.Effects={{Start,0.f},{Start,.95f,1,1,0,true,false}};
+                    Holder.Animate(Holder.Impl->PreviousAnimationTime+.01f,0);
+                    TestTrue(TEXT("Attached script follows its action clock"),Holder.HoldingStreakActive(1));
+                    Holder.StopBehavior();
+                    TestFalse(TEXT("Interruption cannot strand a timed effect"),Holder.HoldingStreakActive(1));
+                }
+                // No paired stop key. Track termination itself owns the release.
+                if(Holder.PlayBehavior(AC2Motion::Attack,BladeMode,1,false,0,0x5700000c))
+                {
+                    const auto Instance=Holder.BehaviorInstance(AC2Motion::Attack);
+                    Holder.Impl->BehaviorEffects.FindChecked(Instance).Script.Effects={{Start,0.f}};
+                    Holder.Animate(Holder.Impl->PreviousAnimationTime+.01f,0);
+                    TestTrue(TEXT("Sustained cue has no explicit stop"),Holder.HoldingStreakActive(1));
+                    Holder.StopBehavior();
+                    TestFalse(TEXT("Track termination releases a sustained cue"),Holder.HoldingStreakActive(1));
+                }
+                Holder.PlayBehavior(AC2Motion::Attack,BladeMode,2,false,Start);
+                Holder.PlayBehavior(AC2Motion::Attack,BladeMode);
+                TestFalse(TEXT("Layer replacement releases the old effect"),Holder.HoldingStreakActive(1));
+                Holder.StopBehavior();
+            }
             FAC2AssetLibrary DoubleBlade;
             auto* DoubleGrip=MakeModelRoot();
             TestTrue(TEXT("Double blade imports both independent native startup ribbons"),
@@ -5484,6 +6281,141 @@ bool FAC2AttachmentStreakTest::RunTest(const FString&)
     GEngine->DestroyWorldContext(World);
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2EffectResourceTest,"AC2.Data.EffectResourceSelection",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2EffectResourceTest::RunTest(const FString&)
+{
+    FAC2AssetLibrary Assets;
+    FString Error;
+    if (!TestTrue(TEXT("Open native effects"), Assets.Open(AC2::ResolveDatDirectory(TEXT("")), Error))) return false;
+
+    // FXNode::StreamPack writes intensity, controller, stop flag, color,
+    // propagation and lifetime in stream order, not bit-number order.
+    const uint32 SliderData[]={0x1e060,0x20,0x3e800000,0x3f000000,0x40000007,1,
+        1,0x3e800000,0x3f000000,0x3f400000,0x3f800000,1,0x3fc00000};
+    FAC2AssetReader SliderReader(MakeArrayView(reinterpret_cast<const uint8*>(SliderData),sizeof(SliderData)));
+    const auto SliderNode=Assets.Impl->FXNode(SliderReader);
+    TestTrue(TEXT("Native color and slider callbacks retain independent values"),
+        SliderReader.End() && SliderNode.Slider==0x40000007 && SliderNode.RampTime==.25f &&
+        SliderNode.Intensity==.5f && SliderNode.ColorLifetime==1.5f && SliderNode.HasColor &&
+        SliderNode.Restore && SliderNode.Propagate && SliderNode.Color==FLinearColor(.25f,.5f,.75f,1.f));
+    TArray<FAC2DatEntry> Index;
+    int32 Tints=0,Controls=0,Propagated=0,TargetCallbacks=0;
+    if(!Assets.Impl->Portal.Enumerate(Index,Error))return false;
+    for(const auto& Info:Index)if(Info.Id>>24==0x1e)
+    {
+        TArray<uint8> Data;
+        if(!Assets.Impl->Portal.Read(Info.Id,Data,Error))return false;
+        FAC2AssetReader Table(MoveTemp(Data));
+        if(Table.Word()!=Info.Id)continue;
+        const auto Keys=Assets.Impl->FXMap(Table);
+        if(!Table.Good)continue;
+        for(const auto& Pair:Keys)for(const auto& Entry:Pair.Value)
+        {
+            if(Entry.Retarget || Entry.Unparent || Entry.DestroyTarget || Entry.HideTarget || Entry.Conditional)
+            {
+                ++TargetCallbacks;
+                TestTrue(TEXT("Target lifecycle is scoped to the shared character table"),Info.Id==0x1e000057);
+            }
+            Tints+=Entry.HasColor;
+            Controls+=Entry.Slider!=0;
+            Propagated+=Entry.Propagate && (Entry.HasColor || Entry.Slider);
+        }
+    }
+    AddInfo(FString::Printf(TEXT("FX table nodes with color=%d slider=%d propagated=%d"),Tints,Controls,Propagated));
+
+    TestEqual(TEXT("Installed target clone lifecycle callbacks"),TargetCallbacks,6);
+    TestTrue(TEXT("Installed native color and slider callbacks"),Tints>=9 && Controls>=27);
+    // Resolve the tint by its action key. The record numbers for green
+    // and blue differ between Icefire and Legions.
+    TArray<FAC2FXNode> FlashNodes;
+    Assets.Impl->TableFX(0x1e000057,0x81000370,FlashNodes);
+    TestTrue(TEXT("Camera-only nodes survive table filtering"),
+        FlashNodes.ContainsByPredicate([](const FAC2FXNode& FX){return FX.Camera!=0;}));
+    int32 ShakeCount=0,FlashCount=0;
+    for(const auto& Info:Index)if(Info.Id>>24==0x55)
+    {
+        TArray<uint8> Data;FAC2CameraCue Cue;
+        if(!Assets.Impl->Portal.Read(Info.Id,Data,Error) || !Cue.Decode(Info.Id,MoveTemp(Data)))
+        {
+            AddError(FString::Printf(TEXT("Camera FX decode failed: %08x"),Info.Id));
+            continue;
+        }
+        ShakeCount+=Cue.Shake;
+        FlashCount+=Cue.Flash;
+        if(Info.Id==0x55000000)
+        {
+            TestTrue(TEXT("Shake uses native intensity and envelope"),
+                Cue.Shake && FMath::IsNearlyEqual(Cue.Intensity,.3f) && Cue.Period==.5f &&
+                FMath::IsNearlyEqual(Cue.Weight(.475f),.5f,1.e-5f));
+            auto* Source=NewObject<USceneComponent>();
+            FAC2CameraEffects NearFX,FarFX;
+            NearFX.Seeds=FarFX.Seeds=FVector3f(.17f,.51f,.09f);
+            NearFX.Start(Cue,Source,false,1);FarFX.Start(Cue,Source,false,1);
+            NearFX.Advance(.123f,FVector::ZeroVector);FarFX.Advance(.123f,FVector(1000,0,0));
+            TestTrue(TEXT("Shake attenuation uses distance in metres"),
+                !NearFX.Offset.IsNearlyZero() && NearFX.Offset.Equals(FarFX.Offset*10,1.e-4));
+        }
+        if(Info.Id==0x55000007)
+        {
+            FAC2CameraEffects Track;auto* Source=NewObject<USceneComponent>();
+            TestFalse(TEXT("A bystander cannot flash the local camera"),Track.Start(Cue,Source,false,1));
+            TestTrue(TEXT("Player flash starts"),Track.Start(Cue,Source,true,1));
+            Track.Advance(2.5f,FVector::ZeroVector);
+            TestTrue(TEXT("Red flash at half ramp"),
+                Track.Flash.Equals(FLinearColor(.5f,0,0,38.f/255)));
+            Track.Advance(8.f,FVector::ZeroVector);
+            TestTrue(TEXT("Expired flash clears"),Track.Flash==FLinearColor::Transparent && Track.Tracks.IsEmpty());
+        }
+    }
+    TestEqual(TEXT("Native camera shakes"),ShakeCount,1);
+    TestEqual(TEXT("Native screen flashes"),FlashCount,6);
+    TArray<uint8> GeneratorBytes;
+    if(TestTrue(TEXT("Read native generator template"),Assets.Impl->Portal.Read(0x47000091,GeneratorBytes,Error)))
+    {
+        FAC2AssetReader Template(MoveTemp(GeneratorBytes));
+        auto Marker=Assets.Impl->Entity(Template);
+        TestTrue(TEXT("Generator profile is not a missing mesh"),Template.End() && Marker.GeneratorProfile().Get(0)==0x56);
+        Marker.Properties.Reset();
+        TestFalse(TEXT("Bare class number cannot hide an unknown visual"),Marker.GeneratorProfile().IsSet());
+    }
+    // Both archives contain the one-shot cue and the two particle descriptors. The Legions
+    // table 1E000057 also names an absent sound. Decoding the list must keep all
+    // alternatives without opening that absent record or substituting a cue.
+    constexpr uint32 Missing = 0x2a0008be, OneShotId = 0x2a00066a;
+    const uint32 Words[] = {3,0, 3,0,Missing,OneShotId, 2,0x39000000,0x39000001};
+    FAC2AssetReader Reader(MakeArrayView(reinterpret_cast<const uint8*>(Words),sizeof(Words)));
+    const auto Node = Assets.Impl->FXNode(Reader);
+    TestTrue(TEXT("Read both native choice lists"), Reader.End() && Node.Sounds.Num()==3 && Node.Descriptors.Num()==2);
+    TestTrue(TEXT("Alternatives retain order and silence"), Node.Sounds==TArray<uint32>{0,Missing,OneShotId});
+    TestFalse(TEXT("Decoding alternatives does not open unplayed sounds"), Assets.Impl->SoundPlaybackCache.Contains(OneShotId) || Assets.Impl->Warnings.Contains(Missing));
+    TestEqual(TEXT("Empty list is silent"), ChooseFXResource({}), 0u);
+    TestEqual(TEXT("Single entry uses its native ID"), ChooseFXResource({OneShotId}), OneShotId);
+    TestEqual(TEXT("The first native choice can be silent"), ChooseFXResource(Node.Sounds, [](int32){ return 0; }), 0u);
+    TestEqual(TEXT("The last sound remains selectable"), ChooseFXResource(Node.Sounds, [](int32 Count){ return Count-1; }), OneShotId);
+    TestEqual(TEXT("Particles also honor the selected variant"), ChooseFXResource(Node.Descriptors, [](int32 Count){ return Count-1; }), 0x39000001u);
+    int32 Rolls = 0;
+    const TArray<uint32> Particles{0, 0x39000000, 0x39000001};
+    TestEqual(TEXT("An eligible particle rolls again for its emitter"), ChooseFXParticle(Particles, [&Rolls](int32){ return ++Rolls; }), 0x39000001u);
+    TestEqual(TEXT("Both particle draws occurred"), Rolls, 2);
+    Rolls = 0;
+    TestEqual(TEXT("A silent first draw skips the emitter"), ChooseFXParticle(Particles, [&Rolls](int32){ ++Rolls; return 0; }), 0u);
+    TestEqual(TEXT("A skipped emitter consumes no second draw"), Rolls, 1);
+    TestFalse(TEXT("Silent choice creates no playback"), Assets.Impl->SoundPlayback(0).Available);
+
+    const auto OneShot = Assets.Impl->SoundPlayback(OneShotId);
+    const auto PlayerTrack = Assets.Impl->SoundPlayback(0x2c000073);
+    const auto MusicTrack = Assets.Impl->SoundPlayback(0x2c000133);
+    TestTrue(TEXT("Chosen SoundInfo plays once on Main"), OneShot.Available && !OneShot.Looping && OneShot.Channel==0);
+    TestTrue(TEXT("Looping MusicInfo uses Player"), PlayerTrack.Available && PlayerTrack.Looping && PlayerTrack.Channel==2);
+    TestTrue(TEXT("Default-channel MusicInfo uses Music"), MusicTrack.Available && !MusicTrack.Looping && MusicTrack.Channel==1);
+    TestFalse(TEXT("Other variants stay unloaded after the chosen cue resolves"), Assets.Impl->SoundPlaybackCache.Contains(Missing));
+    AddExpectedMessagePlain(TEXT("AC2 resource 2A0008BE: record unavailable"), ELogVerbosity::Warning);
+    TestFalse(TEXT("Selecting the absent cue skips playback"), Assets.Impl->SoundPlayback(Missing).Available);
+    TestFalse(TEXT("Repeated playback remembers the absent cue"), Assets.Impl->SoundPlayback(Missing).Available);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2AppearanceRampTest,"AC2.Data.AppearanceEffectRamps",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2AppearanceRampTest::RunTest(const FString&)
@@ -5540,6 +6472,46 @@ bool FAC2AppearanceRampTest::RunTest(const FString&)
             Model.PlayEffect(FX,.4f);Opacity(.4f);
             Model.PlayEffect(FX,0);Opacity(1);
             Model.StopEffect(FX);
+            auto Sliders=MakeShared<FAC2NetworkSliders>();
+            Sliders->Move(0x40000015,.5,0);
+            Sliders->Move(0x40000016,.75,0);
+            Sliders->Move(0x40000017,3,0);
+            Model.SetNetworkSliders(Sliders);Opacity(.5f);
+            TestTrue(TEXT("Incoming color is clamped before material modulation"),
+                Model.Impl->SliderTint.Equals(FLinearColor(.75f,1,1,1)) && !Model.Impl->BaseSliderTints.IsEmpty());
+            Model.PlayEffect(FX,.4f);Opacity(.2f);
+            Model.StopEffect(FX);Opacity(.5f);
+            constexpr uint32 TintFX=0x81fffffc,Replacement=0x81fffffb;
+            FAC2FXNode TintNode;
+            TintNode.HasColor=true;TintNode.Color=FLinearColor(.25f,.5f,.75f,1);
+            TintNode.Restore=true;TintNode.Propagate=true;TintNode.RampTime=.1f;
+            TintNode.Slider=0x40000007;TintNode.Intensity=.5f;
+            Model.Impl->AppearanceEffects.Add(TintFX,{TintNode});
+            TestTrue(TEXT("Color-only callbacks are playable"),Model.PlayEffect(TintFX));
+            auto AdvanceColor=[&](float Dt){Model.Impl->AdvanceSliderFX(Dt);Model.Impl->UpdateSliderAppearance();};
+            AdvanceColor(.05f);
+            FAC2AnimatorInput Pose;Pose.State=&Model.Impl->AnimatorState;
+            TestTrue(TEXT("Tint, attached model and animator advance without changing replicated channels"),
+                Model.Impl->SliderTint.Equals(FLinearColor(.5f,1,.875f,1)) &&
+                Model.ChildEffectSliders() && Model.ChildEffectSliders()->Value(0x40000016,0)==.5f &&
+                Pose.Slider(0x40000007)==.25f && Sliders->Value(0x40000016,0)==.75f);
+            AdvanceColor(.06f);Model.StopEffect(TintFX);AdvanceColor(.11f);
+            TestTrue(TEXT("Stop restores the underlying replicated tint"),
+                Model.Impl->SliderTint.Equals(FLinearColor(.75f,1,1,1)) &&
+                !Model.ChildEffectSliders()->Tracks.Contains(0x40000016));
+            Model.PlayEffect(TintFX);
+            TintNode.Color=FLinearColor::Blue;TintNode.ColorLifetime=.2f;
+            TintNode.Propagate=false;TintNode.Slider=0;
+            Model.Impl->AppearanceEffects.Add(Replacement,{TintNode});
+            Model.PlayEffect(Replacement);Model.StopEffect(TintFX);AdvanceColor(.11f);
+            TestTrue(TEXT("An old key cannot restore over its replacement"),
+                Model.Impl->SliderTint.Equals(FLinearColor::Blue) &&
+                !Model.ChildEffectSliders()->Tracks.Contains(0x40000016));
+            AdvanceColor(.1f);AdvanceColor(.11f);
+            TestTrue(TEXT("Color lifetime releases temporary state"),
+                Model.Impl->SliderTint.Equals(FLinearColor(.75f,1,1,1)));
+            Model.SetNetworkSliders(nullptr);Opacity(1);
+            TestTrue(TEXT("Releasing replicated color restores the model"),Model.Impl->SliderTint==FLinearColor::White);
             // Startup keys are protected in native DoTargettedFX/StopFX.
             Model.PlayEffect(FX,.6f);Model.Impl->StartupEffects.Add(FX,{Node});
             TestFalse(TEXT("Updates cannot replace startup FX"),Model.PlayEffect(FX,.1f));

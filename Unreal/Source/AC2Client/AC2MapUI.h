@@ -39,9 +39,13 @@ class FAC2MapUI
 
   private:
     friend class SAC2GameUI;
+#if WITH_EDITOR
+    friend class FAC2VR;
+#endif
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FAC2OptionsTest;
 #endif
+    FString PlacementSection=TEXT("AC2.Windows");
     FAC2MapData Data;
     FAC2RadarData RadarData;
     uint32 RadarMask=AC2Radar::DefaultMask;
@@ -63,7 +67,7 @@ class FAC2MapUI
     TOptional<FVector2D> OverviewOrigin;
     FVector2D OverviewDragOrigin;
     uint32 Overview = 0, Pressed = 0;
-    uint32 HeadingImage = 0;
+    uint32 HeadingImage = 0, MapBackgroundImage = 0;
     float Heading = 0;
     FVector2D RadarCenter=FVector2D(71,69);
     float RadarRadius=60;

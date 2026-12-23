@@ -48,8 +48,8 @@ pub(super) fn begin(
     // Prepare the independent portal visual first; if the target disappeared,
     // publishing nothing leaves the avatar and its visual stamp untouched.
     let activation = scene.content_effect(target, ACTIVATE)?;
-    if crate::starters::shard_route(target).is_some() {
-        // All three recorded shards play Activate for ten seconds before Act starts.
+    if crate::starters::shard_route(target).is_some() || matches!(target,crate::sundering::SHARD | crate::warder_missions::SHARD) {
+        // Recorded shards play Activate for ten seconds before Act starts.
         peer.portal = Some(Transit::ActivatingShard { character, instance, target, passage, due: now.saturating_add(10_000) });
         return Ok(activation);
     }
@@ -58,17 +58,88 @@ pub(super) fn begin(
     Ok(events)
 }
 
+// January 16 #15846–15881. The Miller returns the map inside portal
+// space. There is no Activate on the NPC, no shard cutscene and no
+// change of durable ownership. Only the character position changes.
+pub(super) fn miller_survey(
+    peer: &mut Peer, gift: &crate::inventory_request::GiveRequest,
+    metadata: crate::inventory_request::Metadata, store: &mut Store, scene: &mut Scene,
+    encounters: &mut Option<crate::encounters::Encounters>,
+    bootstrap: &mut Option<crate::bootstrap::Bootstrap>, now: u64,
+) -> io::Result<Vec<Delivery>> {
+    if peer.portal.is_some() || peer.recall.is_some() || peer.pending_skill.is_some() || peer.item_motion.is_some() {
+        return Err(invalid("Finish your current action before using the Miller's portal."));
+    }
+    let character = gift.owner;
+    let saved = &store.characters[&character];
+    let instance = saved.instance;
+    let destination = Placement {
+        cell: 0x8fb40015, coordinates: [40.4, 81., 108.54505], heading: 0x86,
+    };
+    let geometry = bootstrap.as_mut().and_then(|b| b.geometry.as_mut())
+        .ok_or_else(|| invalid("The survey route needs world geometry."))?;
+    if !geometry.dry_ground(destination) || !geometry.body_fits(destination, 0.3, 1.8) {
+        return Err(invalid("The survey landing is blocked. Use the map to travel on foot."));
+    }
+    let prepared = prepare_forced_move(peer, character, destination, scene, bootstrap)?;
+    let line = if crate::data_profile::unconverted_7230() && saved.creation.is_some() {
+        crate::exploration_quests::tell(saved, gift.recipient, 0x250016aa, 0xe3800d93)?
+    } else {
+        crate::interaction::speech(gift.recipient, "Miller of Kehan", "I'll send you toward the quarry. Keep your map.").map_err(other)?
+    };
+    let (next, stamp) = peer.emotes.next_visual(instance).map_err(other)?;
+    let mut events = vec![
+        gift.completion(crate::windmill::MAP, metadata).map_err(other)?, line,
+        flag(TRANSIT_FLAG, true)?, flag(MOVEMENT_LOCK, true)?, space(ENTER_SPACE)?,
+        crate::combat_visual::effect(character, instance, stamp, ENTER_WORLD_FX).map_err(other)?,
+        gift.returned_map(metadata).map_err(other)?,
+    ];
+    events.extend(exit_space()?);
+    events.push(prepared.wire);
+    peer.validate_scene_batch(&events)?;
+    store.relocate(&peer.session.account, character, destination)?;
+    if let Some(runtime) = encounters { runtime.stop(character); }
+    scene.save_visual_stamp(character, stamp).map_err(other)?;
+    peer.emotes = next;
+    let updates = scene.update(character, prepared.motion.position_stamp, &prepared.update).map_err(other)?;
+    peer.motion = Some(prepared.motion);
+    peer.target = None;
+    peer.last_world_use_ms = Some(now);
+    peer.entering_world_fx = false;
+    peer.portal = Some(Transit::AwaitingScene { character, instance });
+    peer.queue_ordered_batch(events)?;
+    Ok(updates)
+}
+
+pub(super) fn award_scene(id: u32) -> io::Result<Vec<u8>> {
+    let mut act = script::integer(0);
+    act.extend(script::integer(1));
+    act.extend(script::integer(id));
+    script::private_call(0x82130023, &act).map_err(other)
+}
+
 fn depart(peer: &mut Peer, character: u64, instance: u16, target: u64, passage: Passage,
           scene: &mut Scene, now: u64, shard: bool) -> io::Result<Vec<Delivery>> {
     let mut notices = Vec::new();
     if shard {
-        let mut act = script::integer(0);
-        act.extend(script::integer(1));
-        act.extend(script::integer(0x40000021));
-        notices.push(script::private_call(0x82130023, &act).map_err(other)?);
+        let menhir;
+        let (scene_id, story) = if target == crate::sundering::SHARD {
+            (crate::sundering::SCENE, peer.sundering_story.as_deref().ok_or_else(|| other("missing Sundering scene"))?)
+        } else if target == crate::warder_missions::SHARD {
+            (crate::warder_missions::SCENE, peer.esper_story.as_deref().ok_or_else(|| other("missing Esper scene"))?)
+        } else {
+            menhir = crate::ui::menhir_story();
+            (0x40000021, menhir.as_slice())
+        };
+        notices.push(award_scene(scene_id)?);
         notices.push(flag(MOVEMENT_LOCK, true)?);
         notices.push(flag(TRANSIT_FLAG, true)?);
-        notices.push(script::private_call(0x82130021, &crate::ui::menhir_story()).map_err(other)?);
+        notices.push(script::private_call(0x82130021, story).map_err(other)?);
+    }
+    if shard || matches!(target, crate::sundering::SECURITY | crate::sundering::RETURN) {
+        let mut args = script::localized(0x25000014, 0xade9426f).map_err(other)?;
+        args.extend(script::integer(8));
+        notices.push(script::private_call(script::CHAT_STRING, &args).map_err(other)?);
     }
     notices.extend([flag(TRANSIT_FLAG, true)?, flag(MOVEMENT_LOCK, true)?, space(ENTER_SPACE)?]);
     peer.queue_ordered_batch(notices)?;

@@ -53,7 +53,7 @@ bool SAC2GameUI::SmokeCooldownInput(int32 Step,FString& Error)
     const auto* Skill=Net->Skills.FindByPredicate([](const auto& S){return S.Id==0x55;});
     const auto Now=Net->ServerTime();
     if(!Skill || Skill->ResetStarted<0 || !Now.IsSet())return Fail(TEXT("Server did not deliver native skill reset timestamp"));
-    const auto Reset=Net->SkillCooldown(0x55,SkillData.Get(0x55).ResetSeconds,Now.GetValue());
+    const auto Reset=Net->SkillCooldown(0x55,SkillData.Get(0x55),Now.GetValue());
     auto Height=[&](int32 Slot){const auto R=Buttons.FindRef(FName(*FString::Printf(TEXT("ShortcutSlot%d"),Slot)));
         for(const auto& N:Native.Nodes)if(N.Id==FAC2UILayout::Token(TEXT("bottom_fill")) &&
             N.Clip.Min.X>=R.Left && N.Clip.Max.X<=R.Right && N.Clip.Min.Y>=R.Top && N.Clip.Max.Y<=R.Bottom)

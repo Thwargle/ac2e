@@ -126,6 +126,7 @@ class FStarterFloorCommand : public IAutomationLatentCommand {
   AActor *ShardActor = nullptr;
   float Radius = 24, HalfHeight = 24;
   TArray<TSharedPtr<FJsonValue>> Areas, Results;
+  TArray<int32> AreaRaces;
   int32 Area = 0;
   double Started = 0;
   bool Probe = FParse::Param(FCommandLine::Get(), TEXT("AC2StarterProbe"));
@@ -152,14 +153,19 @@ public:
                                      Root) &&
         Root) {
       Areas = Root->GetArrayField(TEXT("areas"));
+      Areas.Add(MakeShared<FJsonValueObject>(Root->GetObjectField(TEXT("empyrean"))));
       FString AreaFilter;
       if (FParse::Value(FCommandLine::Get(), TEXT("AC2StarterArea="), AreaFilter))
         Areas.RemoveAll([&](const auto &A){return A->AsObject()->GetStringField(TEXT("name")) != AreaFilter;});
+      for (const auto &A : Areas)
+        AreaRaces.Add(A->AsObject()->GetIntegerField(TEXT("race")));
       const auto Main = Areas;
       for (const auto &A : Main)
-        if (A->AsObject()->HasField(TEXT("vault")))
-          Areas.Add(MakeShared<FJsonValueObject>(
-              A->AsObject()->GetObjectField(TEXT("vault"))));
+        for (const FString Room : {TEXT("upper"), TEXT("vault")})
+          if (A->AsObject()->HasField(Room)) {
+            Areas.Add(MakeShared<FJsonValueObject>(A->AsObject()->GetObjectField(Room)));
+            AreaRaces.Add(A->AsObject()->GetIntegerField(TEXT("race")));
+          }
     } else
       Test->AddError(TEXT("Starter-area fixture missing"));
   }
@@ -196,8 +202,7 @@ public:
         return true;
       Radius = 24;
       HalfHeight = 24;
-      const int32 Race =
-          Areas[Area % (Areas.Num() / 2)]->AsObject()->GetIntegerField(TEXT("race"));
+      const int32 Race = AreaRaces[Area];
       for (const auto &Avatar : Catalog.Avatars)
         if (Avatar.Race == Race) {
           auto *Actor = World->SpawnActor<AActor>();
@@ -347,11 +352,14 @@ public:
                FVector(V[0]->AsNumber(), V[1]->AsNumber(), V[2]->AsNumber()) *
                    100;
       };
+      TOptional<FVector> Warning;
       FVector ShortcutFrom = Position(Start);
       for (const FString Role : {TEXT("exit-warning"), TEXT("warning-skull"), TEXT("shortcut-portal")}) {
         for (const auto &Entry : Data->GetArrayField(TEXT("actors"))) {
           const auto Actor = Entry->AsObject();
           if (Actor->GetStringField(TEXT("role")) != Role) continue;
+          if (Role == TEXT("exit-warning"))
+            Warning = Position(Actor);
           TArray<FVector> Path;
           const bool Found = WalkStarterRoute(World, ShortcutFrom, Position(Actor), Path, Radius, HalfHeight, 250);
           Test->TestTrue(*(Data->GetStringField(TEXT("name")) + TEXT(" walking route to ") + Role), Found);
@@ -361,10 +369,14 @@ public:
       FVector From = Position(Start);
       TArray<TSharedPtr<FJsonValue>> Walk;
       bool ContinueWalk = true;
-      for (const FString Role :
-           {TEXT("guard"), TEXT("lieutenant"), TEXT("sentry"), TEXT("digger"),
-            TEXT("scout"), TEXT("sentinel"), TEXT("menhir-portal"),
-            TEXT("advance"), TEXT("shard")}) {
+      const TArray<FString> Route = AreaRaces[Area] == 16
+          ? TArray<FString>{TEXT("servitor"), TEXT("bester"), TEXT("calatin"), TEXT("grub"),
+                            TEXT("security-portal"), TEXT("devlin"), TEXT("worker"), TEXT("devlin"),
+                            TEXT("return-portal"), TEXT("sundering-portal"), TEXT("exodus"), TEXT("shard")}
+          : TArray<FString>{TEXT("guard"), TEXT("lieutenant"), TEXT("sentry"), TEXT("digger"),
+                            TEXT("scout"), TEXT("sentinel"), TEXT("menhir-portal"),
+                            TEXT("advance"), TEXT("shard")};
+      for (const FString &Role : Route) {
         if (!ContinueWalk)
           break;
         for (const auto &Actor : Data->GetArrayField(TEXT("actors")))
@@ -393,6 +405,12 @@ public:
               break;
             }
             From = Path.Last();
+            if (Role == TEXT("servitor")) {
+              TArray<FVector> Back;
+              Test->TestTrue(TEXT("Aleax to Quick Exit warning"),
+                             Warning.IsSet() && WalkStarterRoute(
+                                 World, From, Warning.GetValue(), Back, Radius, HalfHeight));
+            }
           }
       }
       auto Row = MakeShared<FJsonObject>();

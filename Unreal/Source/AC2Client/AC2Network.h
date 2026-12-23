@@ -3,6 +3,7 @@
 #include "AC2CharacterData.h"
 #include "AC2GameTime.h"
 #include "AC2RemoteMotion.h"
+#include "AC2PhysicsActions.h"
 #include "AC2SkillCooldown.h"
 #include "AC2ShortcutData.h"
 #include "AC2GameOptions.h"
@@ -51,6 +52,7 @@ class FAC2Network
     void Recall();
     void Chat(FString Text);
     void TargetNext();
+    void SelectRememberedTarget(bool Attacker);
     bool AutoTarget=true;
     struct FRadarContact
     {
@@ -70,6 +72,7 @@ class FAC2Network
     bool SelectTarget(const FString &Id);
     void SelectFellow(const FString& Id);
     void ClearTarget();
+    bool PlayTargetEffect(USceneComponent* Root,uint32 Effect,float Strength);
     FVector PlayerLook(float Delta);
     void ReportPlayerLook(const FVector& Pose);
     FString PlayerLookTarget,LookSelection;
@@ -112,12 +115,13 @@ class FAC2Network
     struct FExaminationRow {
         FString Text; uint32 Appearance=0, Image=0, Kind=0, Tabs=0;
         TArray<FAC2IconLayer> Layers;
+        double CountdownEnd=-1;
     };
     FString ExaminationId, ExaminationError;
     TArray<FExaminationRow> ExaminationRows;
     bool ExaminationPending=false;
     bool SelectWorldRay(const FVector &Origin, const FVector &Direction);
-    FString WorldTargetAtRay(const FVector& Origin,const FVector& Direction,double* WallFraction=nullptr) const;
+    FString WorldTargetAtRay(const FVector& Origin,const FVector& Direction,double* WallFraction=nullptr,double Distance=15000.) const;
     FString WorldTargetAtPoint(const FVector2D& Point,const FSceneViewProjectionData& Projection,bool IncludeSelf) const;
     void Attack();
     void SetCombat(bool Enabled);
@@ -178,7 +182,7 @@ class FAC2Network
     bool CanCraft() const;
     struct FSkill {uint32 Id=0;bool Trained=false;FString Xp;double ResetStarted=-1;};
     FAC2SkillCooldown SharedSkillReset;
-    FAC2SkillCooldown SkillCooldown(uint32 Skill,double Duration,double ServerNow) const;
+    FAC2SkillCooldown SkillCooldown(uint32 Skill,const struct FAC2SkillInfo& Info,double ServerNow) const;
     // gmShortcutUI's pending table is keyed by attack counter, not skill ID:
     // a rejected repeat must not clear an earlier request for the same skill.
     TMap<uint32,uint32> PendingSkills;
@@ -204,11 +208,28 @@ class FAC2Network
         double Bestowal=-1,Received=0,Remaining=0,Retry=0;
         bool Expires=false,MaxedOut=false,Changed=false;
         bool ShelterHold=false;
+        uint32 UpdateEffect(uint32 Reason) const
+        {
+            // Obelisk Search updates include the new phase in the low bits.
+            // Match it before selecting the WLib's advancement effect.
+            if (Status == 0x10000000 && Phase > 0 && Phase < 0x10000000 && Reason == (0x20000000u | Phase))
+                return 0x410004e0;
+            switch (Reason)
+            {
+                case 0x10000000: return 0x410004de;
+                case 0x20000000: return 0x410004e0;
+                case 0x30000000: return 0x410004e1;
+                case 0x40000000: return 0x410004df;
+                default: return 0;
+            }
+        }
         double Seconds(double Now) const {return FMath::Max(0.,(Status==0x10000000?Remaining:Retry)-FMath::Max(0.,Now-Received));}
         uint32 DisplayStatus(double Now) const {return Status==0x10000000 && Expires && Seconds(Now)<=0?0x20000000:Status;}
     };
     TArray<FSkill> Skills;
     TArray<FQuest> Quests;
+    uint32 PendingQuestId=0;
+    bool JournalReset=false;
     int32 SkillCredits=0;
     uint32 UntrainingSkill=0;
     FString LootContainer;
@@ -345,6 +366,8 @@ class FAC2Network
         uint32 Holding=0;
         FVector Scale = FVector::OneVector, Goal = FVector::ZeroVector;
         FAC2RemoteMotion PresentationMotion;
+        TSharedPtr<FAC2NetworkSliders> Sliders;
+        float HoverOverride=-1;
         float Yaw = 0;
         FQuat Rotation = FQuat::Identity;
         uint32 AnimMode=AC2Motion::Peace;
@@ -367,6 +390,7 @@ class FAC2Network
         FBox PresentationBounds = FBox(ForceInit);
         bool Content=false, TeachingStone=false, GroundedBody=false, Solid=false, GroundItem=false;
         bool NativeGroundNPC=false;
+        bool ImpulseFlight=false;
         bool FollowsGround() const
         {
             // Icefire can send the summoner quality after the object itself.
@@ -399,17 +423,17 @@ class FAC2Network
     TArray<uint8> Incoming;
     TMap<FString, TUniquePtr<FObject>> Objects;
     TMap<FString, TPair<double,TSharedPtr<FJsonObject>>> PendingMissiles;
-    struct FStoryMissile {
+    struct FStoryHook {
         FString Owner,Attacker,Target,Weapon;
-        int32 Instance=0;
-        uint32 Skill=0,Hook=0,Behavior=0;
+        int32 Instance=0,SourceInstance=0;
+        TOptional<int32> TargetInstance,WeaponInstance;
+        uint32 Skill=0,Hook=0,Behavior=0,Kind=0,Trigger=0,Result=0;
         uint64 Animation=0;
-        double Due=0;
     };
-    TArray<FStoryMissile> StoryMissiles;
+    TArray<FStoryHook> StoryHooks;
     uint64 NextLocalMissile=0;
-    void ReceiveStoryMissiles(const TSharedPtr<FJsonObject>& Event);
-    void LaunchStoryMissiles();
+    void ReceiveStoryHooks(const TSharedPtr<FJsonObject>& Event);
+    void DispatchStoryHooks(const FString& FinishingOwner=FString());
     TArray<FString> RecentActions;
     struct FShelterAction
     {
@@ -423,11 +447,19 @@ class FAC2Network
     void WriteShelterLog(const FString& Line);
     void TraceShelterRequest(const TSharedRef<FJsonObject>& Request, const TCHAR* LocalRefusal = nullptr);
     void TraceShelterReply(const TSharedPtr<FJsonObject>& Reply, const FString& Event);
-    FString LastAttackerId;
+    FString LastAttackerId, PreviousTargetId;
+    void SetSelection(const FString& Id);
+    TSharedPtr<FJsonObject> PlayerDescription;
+    TMap<uint32,uint32> PlayerPackages;
+    void ApplyPlayerDescription(FObject& Object, bool FillMissing);
     TSet<FString> PendingPickupSounds;
     FString ApproachTarget;
-    float ApproachDistance=0, ApproachSpeed=0;
-    bool ApproachTurn=false, CancelApproachPending=false;
+    TArray<FVector> ApproachPath;
+    int32 ApproachIndex=0;
+    FVector ApproachOffset=FVector::ZeroVector;
+    double ApproachDistance=0, ApproachSpeed=0, ApproachMaximum=0, ApproachFail=0, ApproachYaw=0;
+    bool ApproachTurn=false, ApproachMove=false, ApproachCylinders=false, CancelApproachPending=false;
+    void ClearApproach() {ApproachTarget.Reset();ApproachPath.Reset();ApproachIndex=0;}
     void TickInteractionApproach(class AAC2Explorer* Player,float Delta);
     TSet<FString> AcquisitionSounds;
     double LastPickupAnimation=-10,PickupFallbackTime=-10;
@@ -488,6 +520,16 @@ class FAC2Network
     void Handle(const TSharedPtr<FJsonObject> &Event);
     void ReceiveGameOptions(const TSharedPtr<FJsonObject>& Event);
     void ReceiveShortcuts(const TSharedPtr<FJsonObject>& Event);
+    friend class FAC2VR;
+    bool MotionCombat=false;
+    void SendMovement();
+    void SendAttack();
+    // Private IPC handoff, then the bridge's native special-attack counter.
+    uint32 MotionSkill=0;
+    TOptional<uint32> MotionRequest;
+    FString MotionTarget;
+    double MotionDeadline=0;
+    void StopMotionAttack();
     void ClearWorld();
     bool Targetable(const FString &Id, const FObject &Object) const;
     FBox ObjectPresentationBounds(const FString& Id) const;

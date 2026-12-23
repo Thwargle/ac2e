@@ -46,6 +46,12 @@ bool FStaticPhysicsPayloadTest::RunTest(const FString&)
     TestEqual(TEXT("Failed read does not publish partial collision"),Triangles[0],17);
     Data.Add(0);FAC2AssetReader InvalidVertex(Data);
     TestFalse(TEXT("Out-of-range vertex rejected"),ReadAC2StaticCollision(InvalidVertex,3,Triangles));
+    Data.Reset();Word(0);Word(1);Short(9);Short(6);
+    for (uint16 V : {0,1,1,2,3,0}) Short(V);
+    Word(0);
+    FAC2AssetReader ClosedFan(Data);
+    TestTrue(TEXT("Repeated corners preserve the source face"),ReadAC2StaticCollision(ClosedFan,4,Triangles));
+    TestTrue(TEXT("Only the two nondegenerate triangles survive"),Triangles==TArray<int32>({0,2,1,0,3,2}));
     // The cell wrapper adds its own BSP and portal polygon references. Those
     // polygons are room boundaries, not walls across traversable doorways.
     Data.Reset();Word(0);Word(2);

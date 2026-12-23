@@ -1,6 +1,19 @@
 #include "AC2CharacterMovement.h"
 #include "AC2Locomotion.h"
 #include "GameFramework/Character.h"
+// CPhysicsObj::UpdateAnimation (004E9700) calls set_velocity (004E4430)
+// after switching to air. This path never calls AddImpulseLocal.
+void UAC2CharacterMovement::ApplyAnimationImpulse(const FVector& MetresPerSecond, const FAC2MotionValues& Air)
+{
+    if(MetresPerSecond.ContainsNaN() || !FMath::IsFinite(Air.Terminal) || Air.Terminal<=0)return;
+    Native=Air;
+    SetMovementMode(MOVE_Falling);
+    const FVector Requested=MetresPerSecond*100.;
+    if(!Velocity.Equals(Requested,.02))
+        Velocity=Requested.GetClampedToMaxSize(Air.Terminal*100.);
+    UpdateComponentVelocity();
+}
+
 void UAC2CharacterMovement::CalcVelocity(float Dt,float Friction,bool Fluid,float Braking)
 {
     if(!IsMovingOnGround()||!CharacterOwner){Super::CalcVelocity(Dt,Friction,Fluid,Braking);return;}

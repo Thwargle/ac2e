@@ -12,7 +12,9 @@ bool FAC2FontTest::RunTest(const FString &)
     if (!TestTrue(TEXT("font source"), Portal.Open(FPaths::Combine(Dir, TEXT("portal.dat")), 1, Error)))
         return false;
     TArray<FAC2DatEntry> Entries;
-    Portal.Enumerate(Entries, Error);
+    if (!TestTrue(TEXT("enumerate installed fonts"), Portal.Enumerate(Entries, Error))) return false;
+    // Icefire includes a separate high-ID font family beginning at 4200010E.
+    const bool IcefireFonts = Entries.ContainsByPredicate([](const FAC2DatEntry& E){ return E.Id == 0x4200010e; });
     int32 Count = 0;
     for (const auto &E : Entries)
         if (E.Id >> 24 == 0x42)
@@ -38,17 +40,18 @@ bool FAC2FontTest::RunTest(const FString &)
             Bytes.Pop();
             TestFalse(TEXT("truncated font rejected"), Font.Decode(E.Id, Bytes));
         }
-    TestTrue(TEXT("all installed font families examined"), Count >= 50);
+    TestTrue(TEXT("all installed font families examined"), Count >= (IcefireFonts ? 39 : 55));
     TArray<uint8> Bytes;
     FAC2UILayout Layout;
     TestTrue(TEXT("native creator layout"),
              Local.Open(FPaths::Combine(Dir, TEXT("local_English.dat")), 3, Error) &&
                  Local.Read(0x22000007, Bytes, Error) && Layout.Decode(0x22000007, Bytes));
-    TestEqual(TEXT("creator button resolves referenced native font"), Layout.Font(TEXT("RandomizeAllButton")),
-              0x4200001du);
+    TestEqual(TEXT("creator button resolves referenced native font"), Layout.Font(TEXT("RandomizeAllButton"), 0),
+              IcefireFonts ? 0x42000011u : 0x4200001du);
     TestTrue(TEXT("native naming layout"),
              Local.Read(0x22000008, Bytes, Error) && Layout.Decode(0x22000008, Bytes));
-    TestEqual(TEXT("name entry has distinct native font"), Layout.Font(TEXT("NameEntry")), 0x42000024u);
+    TestEqual(TEXT("name entry has distinct native font"), Layout.Font(TEXT("NameEntry"), 0),
+              IcefireFonts ? 0x4200001bu : 0x42000024u);
     return true;
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2NameInputTest, "AC2.Data.NativeNameEntry",

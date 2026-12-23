@@ -52,6 +52,20 @@ pub fn item(definition: u32, id: u64, slot: u16) -> io::Result<Item> {
               equipment_mask: 0, location: Location::Bag(slot), roll: None })
 }
 impl State {
+    pub(crate) fn complete(&mut self, time: u64, rewards: &mut Vec<crate::progression::Command>) {
+        self.last_action = time;
+        rewards.push(crate::progression::Command::AwardXp(800));
+        rewards.extend(crate::quest_points::award(QUEST));
+        self.phase = 4;
+        self.completed = time;
+        if self.captain_started == 0
+            || self.captain_completed > 0 && time.saturating_sub(self.captain_completed) >= REPEAT
+            || self.captain_completed == 0 && time.saturating_sub(self.captain_started) >= REFERRAL_LIMIT
+        {
+            self.captain_started = time;
+            self.captain_completed = 0;
+        }
+    }
     pub fn active(&self, time: u64) -> bool {
         (1..=3).contains(&self.phase) && time>=self.started && time-self.started<LIMIT
     }
@@ -79,7 +93,7 @@ impl State {
         if self.phase>0 { entries.push((QUEST,"The Warder Scout's Notebook",self.guidance(),self.phase,self.started,self.completed,LIMIT)); }
         if self.captain_started>0 {
             entries.push((REFERRAL,"Seek the Warder Captain",if self.captain_completed>0 {
-                "You found the Warder Captain. Earned 2,500 experience. Drudge Potion Raid is not playable yet.".into()
+                "You found the Warder Captain. Earned 2,500 experience.".into()
             } else { "Seek the Warder Captain inside the Warder's Hideout at 20.6N, 14.0E within 48 hours. Stay left through the Lasher caves and take the circular ramp up.".into() },
                 1,self.captain_started,self.captain_completed,REFERRAL_LIMIT));
         }
@@ -138,13 +152,8 @@ pub fn plan(book: &Book, bag: &Inventory, level: u16, action: Action, first: u64
             }
             apply(&mut bag,&mut items,Command::ConsumeDense{item})?;
             for definition in REWARDS { grant(&mut bag,&mut items,definition)?; }
-            rewards.push(crate::progression::Command::AwardXp(800));
-            rewards.extend(crate::quest_points::award(QUEST));
-            next.notebook.phase=4;next.notebook.completed=time;
-            if next.notebook.captain_started==0 || next.notebook.captain_completed>0 && time.saturating_sub(next.notebook.captain_completed)>=REPEAT
-                || next.notebook.captain_completed==0 && time.saturating_sub(next.notebook.captain_started)>=REFERRAL_LIMIT {
-                next.notebook.captain_started=time;next.notebook.captain_completed=0;
-            }
+            next.notebook.complete(time,&mut rewards);
+            next.missions.offer_reward(crate::warder_missions::SCOUT_REWARD,time,true);
             speech.push_str(" Thank you for recovering my notebook! Take these rewards, and seek my Captain in the Warder's Hideout.");
         }
         Action::Captain => {
@@ -154,9 +163,9 @@ pub fn plan(book: &Book, bag: &Inventory, level: u16, action: Action, first: u64
                     speech="Your introduction has expired. Speak to the Warder Scout to renew it.".into();
                 } else {
                     next.notebook.captain_completed=time;rewards.extend(crate::quest_points::completion_rewards(REFERRAL,2500));
-                    speech="You found the Warder Captain. Earned 2,500 experience. Drudge Potion Raid is not playable yet.".into();
+                    speech="You found the Warder Captain. Earned 2,500 experience.".into();
                 }
-            } else { speech="Your introduction is complete. Drudge Potion Raid is not playable yet.".into(); }
+            } else { speech="Your introduction is complete.".into(); }
         }
     }
     if !matches!(action,Action::Captain) { speech.push(' ');speech.push_str(&next.notebook.guidance()); }

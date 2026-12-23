@@ -34,6 +34,15 @@ class SkillPresentation(unittest.TestCase):
         self.assertEqual(presentation(graph([hook(flags=0x40)]))['release_fx'], 0)
         self.assertEqual(presentation(graph([hook(flags=0x2000)]))['cast_fx'], 0)
 
+    def test_missile_speed_is_a_float_on_the_projectile_hook(self):
+        first, second = hook(), hook()
+        first[23] = 0x420c0000
+        self.assertEqual(presentation(graph([first]))['missile_speed'], 35)
+        self.assertNotIn('missile_speed', presentation(graph([first, second])))
+        second[23] = 0x7fc00000
+        with self.assertRaises(ValueError):
+            presentation(graph([second]))
+
     def test_repeated_cues_deduplicate_but_distinct_hooks_are_not_guessed(self):
         self.assertEqual(presentation(graph([hook(), hook()])), presentation(graph([hook()])))
         with self.assertRaisesRegex(ValueError, 'multiple distinct'):

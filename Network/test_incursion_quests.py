@@ -41,6 +41,8 @@ def policies():
         quests[update['id']]['level'] = update['level']
     slimelord = catalog('slimelord-hunt-v1')
     quests[slimelord['id']].update(slimelord)
+    for qid in (0x4000008f,0x4000009d,0x400000e6,0x400000eb):
+        quests[qid].update(repeat_seconds=72000,limit_seconds=3600 if qid < 0x400000e6 else 7200)
     return quests
 
 
@@ -112,7 +114,11 @@ def testcase(q, homes, visuals, fixture_unplaced, backup_homes, natural_start):
     return {'steps': steps, 'missing': missing, 'substitutes':substitutes, 'elixir': elixir, 'natural_start':source}
 
 
-def play(run, port, q, case, award):
+def play(run, port, q, case, award, later, client):
+    def local_elixir(did):
+        if not DAT_DIRECTORY.samefile(Path(client)):
+            return {0x47000f42:0x47001ce4, 0x47000f43:0x47001ce5}.get(did, did)
+        return did
     directory = run / f"{q['id']:08x}"
     directory.mkdir()
     store = directory / 'world'
@@ -128,7 +134,7 @@ def play(run, port, q, case, award):
     rules.write_text('pyrealium-encounters-v1\nplayer\t1000\t1\t500\t30\nregen\t1000\t1000\t1000\n'+
                      ''.join(f'npc\t{did}\t1\t1\t60000\t3\t300000\t0\t0\n'
                              for did in sorted({r[1] for action,r in steps if action in ('kill','loot_elixir')})))
-    env = dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='1', AC2_TEST_LOOT_SEED='7' if case['natural_start'] else '17')
+    env = dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='0' if later else '1', AC2_TEST_LOOT_SEED='7' if case['natural_start'] else '17')
     def seed(args):
         subprocess.run([str(SERVER), *args, '--data', str(store), '--account', 'local'],
                        env=env, capture_output=True, check=True)
@@ -139,9 +145,20 @@ def play(run, port, q, case, award):
         seed(['inventory-grant', '--character-id', '1', '--game-data', str(DAT_DIRECTORY),
               '--id', f'{did:08x}', '--visual-did', f'{visual:08x}'])
 
+    transitions = []
     def journal(p, mark, status):
         event = until(p, mark, 'quests', lambda e:any(i['id']==q['id'] and i['status']==status for i in e['items']))
-        return next(i for i in event['items'] if i['id']==q['id'])
+        item = next(i for i in event['items'] if i['id']==q['id'])
+        levels = {0x40000009:3,0x4000000a:6,0x4000008f:8,0x4000009d:1,0x400000e6:7,0x400000eb:8}
+        if q['id'] in levels:
+            assert item['level']==levels[q['id']], item
+            if not event['replace']:
+                transitions.append([item['id'],item['phase'],item['status'],item['level'],item['expires'],item['changed'],event['update']])
+                assert event['update']==(0x20000000 | item['phase'] if item['phase']>1 else status), event
+                if status==COMPLETE:
+                    receipt = until(p,mark,'chat',lambda e:e['text'].get('key')==0xdaa117f4)
+                    assert f" {q['xp']} " in receipt['text']['resolved'], receipt
+        return item
 
     def balance(p, mark, key, value):
         until(p, mark, 'quality', lambda e:e.get('id') is None and e['key']==key and int(e['value'])==value)
@@ -149,7 +166,7 @@ def play(run, port, q, case, award):
     def login():
         p = Peer()
         try:
-            p.send('connect', host='127.0.0.1', port=port, account='local')
+            p.send('connect', host='127.0.0.1', port=port, account='local', version='7230' if later else '7148', dat_directory=client)
             p.wait('characters')
             p.send('enter', id='1')
             p.wait('player')
@@ -186,7 +203,7 @@ def play(run, port, q, case, award):
             p = login()
             count = -1
             if case['elixir']:
-                did = case['elixir'][0][0]
+                did = local_elixir(case['elixir'][0][0])
                 item = until(p, 0, 'object', lambda e:e.get('container')=='1' and e['entity']==did)['id']
                 mark = len(p.events)
                 p.send('use', item=item, target='0')
@@ -208,7 +225,7 @@ def play(run, port, q, case, award):
                     p.send('combat', enabled=False)
                     until(p, mark, 'combat', lambda e:not e['enabled'])
                     if action == 'loot_elixir':
-                        did = case['natural_start']['item']
+                        did = local_elixir(case['natural_start']['item'])
                         mark = len(p.events)
                         p.send('open_container', id=iid)
                         corpse = until(p, mark, 'container_state', lambda e:e['id'] == iid and e['open'])
@@ -229,7 +246,8 @@ def play(run, port, q, case, award):
                 count += 1
                 entry = journal(p, mark, COMPLETE if count == q['goal'] else ACTIVE)
                 if count < q['goal']:
-                    assert entry['phase']==1 and 0 < entry['remaining'] <= q['limit_seconds'], entry
+                    phase = count+1 if q['id'] in (0x40000009,0x4000000a,0x4000008f,0x4000009d) else 1
+                    assert entry['phase']==phase and 0 < entry['remaining'] <= q['limit_seconds'], entry
                     assert f"Progress: {count} / {q['goal']}." in entry['journal']['literal'], entry
                 else:
                     assert entry['phase']==0 and 0 <= q['repeat_seconds'] - entry['retry'] <= 5, entry
@@ -250,7 +268,7 @@ def play(run, port, q, case, award):
             return {'title':q['title'], 'status':'fixture-passed' if case['missing'] else 'passed',
                     'missing':case['missing'], 'substitute_encounters':case['substitutes'], 'kills':q['goal'], 'xp':xp,
                     'quest_points':award, 'restarted':True, 'pregranted_elixir':bool(case['elixir']),
-                    'natural_start': case['natural_start']}
+                    'natural_start': case['natural_start'], 'transitions': transitions}
         except Exception:
             if p:
                 events = [e for e in p.events if e['event'] in ('chat','error','attack','combat','notice','message','position','movement_error','status')]
@@ -264,6 +282,8 @@ def play(run, port, q, case, award):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--later', action='store_true')
+    parser.add_argument('--client-data', default=str(DAT_DIRECTORY))
     parser.add_argument('--prepared', type=Path)
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--base-port', type=int, default=19640)
@@ -318,7 +338,7 @@ def main():
         for qid in list(cases)[slot::args.workers]:
             key = f'{qid:08x}'
             try:
-                result = play(run, args.base_port+2*slot, quests[qid], cases[qid], points.get(key,{}).get('points',0))
+                result = play(run, args.base_port+2*slot, quests[qid], cases[qid], points.get(key,{}).get('points',0), args.later, args.client_data)
             except Exception:
                 result = {'title':quests[qid]['title'], 'status':'failed', 'error':traceback.format_exc()}
             (run/key/'result.json').write_text(json.dumps(result,indent=2), encoding='utf-8')

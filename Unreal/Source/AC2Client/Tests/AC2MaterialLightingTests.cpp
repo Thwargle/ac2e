@@ -1,6 +1,7 @@
 #include "AC2Assets.h"
 #include "AC2Appearance.h"
 #include "AC2NativeMaterial.h"
+#include "AC2FoliageMeshComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/PointLightComponent.h"
@@ -32,7 +33,7 @@ bool FAC2FoliageContactRenderTest::RunTest(const FString&)
     auto* World=UWorld::CreateWorld(EWorldType::Game,false,NAME_None,nullptr,true,ERHIFeatureLevel::Num,&Init);
     GEngine->CreateNewWorldContext(EWorldType::Game).SetCurrentWorld(World);World->InitializeActorsForPlay(FURL());
     auto* Actor=World->SpawnActor<AActor>();
-    auto* Mesh=NewObject<UProceduralMeshComponent>(Actor);Actor->SetRootComponent(Mesh);Mesh->RegisterComponent();Mesh->BoundsScale=3;
+    auto* Mesh=NewObject<UAC2FoliageMeshComponent>(Actor);Actor->SetRootComponent(Mesh);Mesh->RegisterComponent();
     TArray<FVector> Vertices,Normals;TArray<FVector2D> UV,Weights;TArray<int32> Indices;
     for(int32 I=0;I<=8;++I){
         Vertices.Add(FVector(-5,0,I*10));Vertices.Add(FVector(5,0,I*10));
@@ -42,6 +43,12 @@ bool FAC2FoliageContactRenderTest::RunTest(const FString&)
         if(I<8)Indices.Append({I*2,I*2+1,I*2+3,I*2,I*2+3,I*2+2});
     }
     Mesh->CreateMeshSection(0,Vertices,Indices,Normals,UV,UV,UV,Weights,{}, {},false);
+    const auto Bounds=Mesh->CalcBounds(FTransform::Identity);
+    TestTrue(TEXT("A flat card has room to bend across its zero-width axis"),
+             Bounds.BoxExtent.Equals(FVector(80,75,55),.01));
+    const FTransform Wide(FQuat::Identity,FVector::ZeroVector,FVector(200,1,1));
+    TestTrue(TEXT("A 20 m batch pads by world displacement without multiplying its width"),
+             Mesh->CalcBounds(Wide).BoxExtent.Equals(FVector(1075,75,55),.01));
     auto* Material=UMaterialInstanceDynamic::Create(LoadObject<UMaterialInterface>(nullptr,TEXT("/Game/AC2/Materials/M_AC2Grass.M_AC2Grass")),Mesh);
     if(!TestNotNull(TEXT("Grass template"),Material))return false;
     Mesh->SetMaterial(0,Material);RegisterAC2FoliageMaterial(Material,Mesh,true);

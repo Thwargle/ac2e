@@ -10,6 +10,38 @@ bool SAC2GameUI::AllowsPanelButton(FName Name,FVector2D Point) const
 
 }
 
+void SAC2GameUI::PrepareJournal()
+{
+    auto* Net=Mode->Network.Get();
+    if(!Net)return;
+    if(Net->JournalReset)
+    {
+        ExpandedQuests.Reset();
+        AutoExpandedQuest=0;
+        QuestTab=0;
+        Net->JournalReset=false;
+    }
+    // gmJournalQuestsUI::Show releases only the row expanded by an update.
+    if(AutoExpandedQuest && (!ShowQuests || Net->PendingQuestId))
+    {
+        ExpandedQuests.Remove(AutoExpandedQuest);
+        if(!ShowQuests && AutoExpandedQuest!=Net->PendingQuestId)
+            if(auto* Old=Net->Quests.FindByPredicate([&](const auto& Q){return Q.Id==AutoExpandedQuest;}))
+                Old->Changed=false;
+        AutoExpandedQuest=0;
+    }
+    const auto T=[](const TCHAR* Name){return FAC2UILayout::Token(Name);};
+    Native.States.Add(T(TEXT("QuestButton")),T(!ShowQuests && Net->PendingQuestId?TEXT("changed"):TEXT("unchanged")));
+    if(!ShowQuests || !Net->PendingQuestId)return;
+
+    const auto* Updated=Net->Quests.FindByPredicate([&](const auto& Q){return Q.Id==Net->PendingQuestId;});
+    if(!Updated){Net->PendingQuestId=0;return;}
+    const uint32 Status=Updated->DisplayStatus(FPlatformTime::Seconds());
+    QuestTab=Status==0x10000000?0:1;
+    AutoExpandedQuest=Updated->Id;
+    ExpandedQuests.Add(AutoExpandedQuest);
+}
+
 void SAC2GameUI::BuildJournal()
 {
     JournalBar=JournalThumb=FIntRect();JournalMaxScroll=0;
@@ -45,7 +77,13 @@ void SAC2GameUI::BuildJournal()
     if(Net && QuestTab!=2)for(auto& Q:Net->Quests){
         const uint32 Status=Q.DisplayStatus(Now);
         const bool Done=Status==0x20000000 || Status==0x30000000;
-        if((QuestTab==0 && Done)||(QuestTab==1 && !Done))continue;
+        if((QuestTab==0 && Status!=0x10000000)||(QuestTab==1 && !Done))continue;
+        // Scroll once to the updated row. Rebuilds after a manual scroll must leave it alone.
+        if(Net->PendingQuestId && Q.Id==Net->PendingQuestId)
+        {
+            JournalScroll=Total;
+            Net->PendingQuestId=0;
+        }
         Row R{&Q,FString(),0};
         if(ExpandedQuests.Contains(Q.Id)){
             if(Done)R.Extra=Native.Localized(Status==0x30000000?TEXT("ID_Quest_Completed"):TEXT("ID_Quest_Failed"));
@@ -70,9 +108,11 @@ void SAC2GameUI::BuildJournal()
             for(const TCHAR* Name:{TEXT("QuestName"),TEXT("QuestTime")}){
                 if(Q.Changed)Native.States.Add(T(Name),T(TEXT("changed")));else Native.States.Remove(T(Name));}
             Native.Text.Add(T(TEXT("QuestName")),Q.Name);
-            const int64 Seconds=FMath::CeilToDouble(Q.Seconds(Now));
-            FString Time=Native.Localized(Q.MaxedOut?TEXT("ID_Quest_QuestMaxed"):TEXT("ID_Quest_TimeNone"));
-            if(!Q.MaxedOut && Seconds>0)Time=FString::Printf(TEXT("%lld:%02lld:%02lld"),Seconds/3600,(Seconds/60)%60,Seconds%60);
+            const double Seconds=Q.Seconds(Now);
+            FString Time;
+            if(Q.Status!=0x10000000 && Q.MaxedOut)Time=Native.Localized(TEXT("ID_Quest_QuestMaxed"));
+            else if((Q.Status==0x10000000?Q.Remaining:Q.Retry)>=1)Time=Native.Countdown(Seconds);
+            else Time=Native.Localized(TEXT("ID_Quest_TimeNone"));
             Native.Text.Add(T(TEXT("QuestTime")),Time);
             const uint32 Hovered=Native.Hovered,Pressed=Native.Pressed;Native.Hovered=Native.Pressed=0;
             const int32 First=Native.Nodes.Num();Native.Template(0x22000001,TEXT("QuestTemplate"),Rect,Area,Lists[QuestTab]);
@@ -124,7 +164,7 @@ bool SAC2GameUI::JournalAction(FName Name)
         const uint32 Id=FCString::Strtoui64(*Key.Mid(8),nullptr,10);
         if(auto* Q=Mode->Network->Quests.FindByPredicate([&](const auto& V){return V.Id==Id;})){
             if(ExpandedQuests.Contains(Id))ExpandedQuests.Remove(Id);else ExpandedQuests.Add(Id);
-            Q->Changed=false;SelectedQuest=Id;
+            Q->Changed=false;AutoExpandedQuest=0;
         }return true;
     }
     if(Name==TEXT("TrainButton") || Name==TEXT("RaiseButton") || Name==TEXT("UntrainButton") || Name==TEXT("CancelUntrainButton")){
@@ -234,7 +274,7 @@ bool SAC2GameUI::SmokeJournalInput(int32 Step,FString& Error)
             Error=FString::Printf(TEXT("Window header did not drag (root %08X, action %s, offset %s, start %s)"),CapturedRoot,*CapturedAction.ToString(),*SavedOffset.ToString(),*Before.Min.ToString());return false;}
         // The acceptance test must not gradually push the user's saved panel off screen.
         Native.RootOffsets.Add(Root,SavedOffset);
-        GConfig->SetVector2D(TEXT("AC2.Windows"),RightPanelRoot(),FVector2D(SavedOffset),GGameUserSettingsIni);
+        GConfig->SetVector2D(WindowPositions(),RightPanelRoot(),FVector2D(SavedOffset),GGameUserSettingsIni);
         GConfig->Flush(false,GGameUserSettingsIni);Rebuild();
         if(!SmokeShortcuts(Error))return false;
         if(JournalMaxScroll>0){
@@ -260,9 +300,9 @@ bool SAC2GameUI::SmokeJournalInput(int32 Step,FString& Error)
         const FString ResizeDiagnostic=FString::Printf(TEXT("Native chat resize failed (candidate %d %08X/%u, root %08X, edges %u, frame %d to %d, log %d to %d, origin %s, mouse %s)"),
             Candidate,CandidateRoot,CandidateEdges,CapturedResize,CapturedEdges,Frame.Width(),Native.Bounds(TEXT("ChatWindow1")).Width(),LogBefore.Width(),Native.Bounds(TEXT("ChatLog")).Width(),*Frame.Min.ToString(),*Mouse.ToString());
         Native.RootOffsets.Add(Chat,ChatOffset);
-        if(HadSize){Native.RootSizes.Add(Chat,ChatSize);GConfig->SetVector2D(TEXT("AC2.WindowSizes"),TEXT("ChatWindow1"),FVector2D(ChatSize),GGameUserSettingsIni);}
-        else{Native.RootSizes.Remove(Chat);GConfig->RemoveKey(TEXT("AC2.WindowSizes"),TEXT("ChatWindow1"),GGameUserSettingsIni);}
-        GConfig->SetVector2D(TEXT("AC2.Windows"),TEXT("ChatWindow1"),FVector2D(ChatOffset),GGameUserSettingsIni);
+        if(HadSize){Native.RootSizes.Add(Chat,ChatSize);GConfig->SetVector2D(WindowSizes(),TEXT("ChatWindow1"),FVector2D(ChatSize),GGameUserSettingsIni);}
+        else{Native.RootSizes.Remove(Chat);GConfig->RemoveKey(WindowSizes(),TEXT("ChatWindow1"),GGameUserSettingsIni);}
+        GConfig->SetVector2D(WindowPositions(),TEXT("ChatWindow1"),FVector2D(ChatOffset),GGameUserSettingsIni);
         GConfig->Flush(false,GGameUserSettingsIni);Rebuild();
         if(!Resized){Error=ResizeDiagnostic;return false;}
     }
@@ -279,7 +319,7 @@ bool SAC2GameUI::SmokeJournalInput(int32 Step,FString& Error)
         Click(TEXT("Native715BDFF7"));Rebuild();
         for(auto& Q:Mode->Network->Quests)if(Q.Status==0x10000000){
             JournalScroll=0;Rebuild();const FName Key(*FString::Printf(TEXT("QuestRow%u"),Q.Id));
-            if(Buttons.Contains(Key)){if(!Click(Key) || !ExpandedQuests.Contains(Q.Id))return Fail(TEXT("Quest row did not expand"));Rebuild();}
+            if(Buttons.Contains(Key) && !ExpandedQuests.Contains(Q.Id)){if(!Click(Key) || !ExpandedQuests.Contains(Q.Id))return Fail(TEXT("Quest row did not expand"));Rebuild();}
         }
         if(JournalMaxScroll<=0 || JournalThumb.IsEmpty())return Fail(TEXT("Expanded quest details did not create a scrollable list"));
         if(!Native.Nodes.ContainsByPredicate([](const auto& N){return N.Text.Contains(TEXT("Intended Level:"));}))return Fail(TEXT("Native quest detail template was not formatted"));
@@ -302,7 +342,7 @@ bool SAC2GameUI::SmokeJournalInput(int32 Step,FString& Error)
         App.RoutePointerUpEvent(DragPath,FPointerEvent(0,Release,Release,{},EKeys::LeftMouseButton,0,FModifierKeysState()));
         if(Native.Bounds(TEXT("QuestField")).Min.X!=Bounds.Min.X+int32(Shift.X))return Fail(TEXT("Journal did not reach its release position"));
         Native.RootOffsets.Add(Root,OriginalOffset);
-        GConfig->SetVector2D(TEXT("AC2.Windows"),*FString::Printf(TEXT("%08X"),Root),FVector2D(OriginalOffset),GGameUserSettingsIni);
+        GConfig->SetVector2D(WindowPositions(),*FString::Printf(TEXT("%08X"),Root),FVector2D(OriginalOffset),GGameUserSettingsIni);
         GConfig->Flush(false,GGameUserSettingsIni);Rebuild();
         const auto StartThumb=JournalThumb;const auto BeforeScroll=JournalScroll;
         const auto P=GetCachedGeometry().LocalToAbsolute(FVector2D(JournalThumb.Min+JournalThumb.Size()/2)*Scale);

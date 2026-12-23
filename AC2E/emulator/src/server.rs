@@ -8,6 +8,7 @@ use crate::{
     wire::{self, Header},
     world,
 };
+use crate::lessons::islands;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
@@ -59,6 +60,9 @@ struct Peer {
     ordered_stamp: u16,
     motion: Option<Motion>,
     entering_world_fx: bool,
+    esper_story: Option<Arc<[u8]>>,
+    sundering_story: Option<Arc<[u8]>>,
+    drudge_intro: Option<(u64, Arc<[u8]>)>,
     portal: Option<portal::Transit>,
     target: Option<u64>,
     combat: bool,
@@ -70,6 +74,10 @@ struct Peer {
     offensive_area: bool,
     binding_target: Option<u64>,
     last_inventory_ms: Option<u64>,
+    warder_credit: Vec<(u64,crate::warder_missions::Credit)>,
+    book_view: Option<(u64,u64)>,
+    potion_view: Option<(u64,u64)>,
+    mill_bearing: Option<crate::windmill::Bearing>,
     item_motion: Option<item_motion::Pending>,
     last_examine_ms: Option<u64>,
     last_world_use_ms: Option<u64>,
@@ -103,6 +111,23 @@ fn other(e: impl std::fmt::Debug) -> io::Error {
 }
 
 impl Peer {
+    fn expansion_story(&self, args: &[u8]) -> Option<&[u8]> {
+        if args.get(28..32) == Some(&crate::warder_missions::SCENE.to_le_bytes()) {
+            return self.esper_story.as_deref();
+        }
+        self.drudge_intro.as_ref().map(|(_, story)| story.as_ref()).or(self.sundering_story.as_deref())
+    }
+
+    // Only called after checking the whole A4 receipt. A skip can race
+    // logout because the native scene graph spans several datagrams.
+    fn finish_story(&mut self, store: &mut Store, character: u64, arguments: &[u8]) -> io::Result<()> {
+        if self.drudge_intro.is_some() && arguments.get(28..32) == Some(&crate::drudge::SCENE.to_le_bytes()) {
+            store.finish_drudge_intro(&self.session.account, character)?;
+            self.drudge_intro = None;
+        }
+        Ok(())
+    }
+
     /// Admit the completion before forgetting its request counter. A full
     /// outbox must not strand the client with an unfinishable pending skill.
     fn cancel_attack(&mut self, character: u64, encounters: &mut Option<crate::encounters::Encounters>) -> io::Result<()> {
@@ -364,19 +389,24 @@ fn use_portal(
     let portal = scene
         .examination_content(character, target)
         .ok_or_else(|| invalid("Portal is not visible."))?;
-    let distance: f64 = player
-        .coordinates
-        .into_iter()
-        .zip(portal.placement.coordinates)
-        .map(|(a, b)| (f64::from(a) - f64::from(b)).powi(2))
-        .sum();
-    let radius = f64::from(crate::starters::use_radius(target));
-    if player.cell != portal.placement.cell || distance > radius * radius {
+    // Outdoor subcell edges can run through the Ringway activation radius.
+    // Preserve the same-room check for interiors and compare world distances.
+    let same_room = player.cell == portal.placement.cell ||
+        (player.cell & 0xffff <= 64 && portal.placement.cell & 0xffff <= 64);
+    let radius = crate::starters::use_radius(target);
+    let distance = player.distance(portal.placement).unwrap_or(f32::INFINITY);
+    if !same_room || distance > radius {
         return Err(invalid(if radius == 5.0 { "Move within five meters of the Menhir Shard." }
             else { "Move within four meters of the portal." }));
     }
-    if target == crate::shelter::HUMAN_QUICK_EXIT {
-        crate::shelter::quick_exit(&saved.quests, &saved.progression)?;
+    saved.quests.missions.gate(target,&saved.inventory,crate::recovered_quests::now())?;
+    if target == crate::sundering::PORTAL {
+        return Err(invalid("Use the Sundering Glyph on this portal."));
+    }
+    if target == crate::sundering::SHARD {
+        crate::sundering::exit(&saved.quests,&saved.progression,false)?;
+    } else if matches!(target, crate::shelter::HUMAN_QUICK_EXIT | crate::shelter::EMPYREAN_QUICK_EXIT) {
+        crate::shelter::check_quick_exit(&saved.quests)?;
     } else if crate::starters::shard_route(target).is_some() {
         crate::shelter::shard_exit(&saved.quests, &saved.progression)?;
     }
@@ -387,7 +417,7 @@ fn use_portal(
         return Err(invalid("Wait a few seconds before using a portal."));
     }
     portal::begin(peer, character, saved.instance, target,
-        portal::Passage::Route { route, distance: distance.sqrt() as f32 }, scene, now_ms)
+        portal::Passage::Route { route, distance }, scene, now_ms)
 }
 
 fn finish_portal(
@@ -407,10 +437,24 @@ fn finish_portal(
     ]);
     let mut updates = Vec::new();
     let mut exit_stats = None;
-    let reward = if target == crate::shelter::HUMAN_QUICK_EXIT {
+    let mut retired = None;
+    if target == crate::shelter::EMPYREAN_QUICK_EXIT {
+        if let Some((item, _)) = crate::sundering::abandoned_item(&saved.quests, &saved.inventory)? {
+            let instance = scene.inventory_instance(character, item).map_err(other)?;
+            events.push(crate::item_services::removed(item).map_err(other)?);
+            events.push(world::destroy_inventory_item(item, instance));
+            retired = Some(item);
+        }
+    }
+    let arrival_time = crate::recovered_quests::now();
+    let reward = if target == crate::sundering::SHARD {
+        Some(crate::sundering::arrive(&saved.quests, &saved.progression, arrival_time)?)
+    } else if target == crate::shelter::EMPYREAN_QUICK_EXIT {
+        Some(crate::sundering::exit(&saved.quests, &saved.progression, true)?)
+    } else if target == crate::shelter::HUMAN_QUICK_EXIT {
         Some(crate::shelter::quick_exit(&saved.quests, &saved.progression)?)
     } else if crate::starters::shard_route(target).is_some() {
-        Some(crate::shelter::shard_exit(&saved.quests, &saved.progression)?)
+        Some(crate::shelter::arrive(&saved.quests, &saved.progression, target, arrival_time)?)
     } else { None };
     if let Some((quests, stats)) = reward {
         events.extend(quests.updates_since(&saved.quests).map_err(other)?);
@@ -424,7 +468,8 @@ fn finish_portal(
         events.extend(saved.quests.apply(&crate::quests::Command::Travelled).map_err(other)?.updates_since(&saved.quests).map_err(other)?);
     }
     peer.validate_scene_batch(&events)?;
-    store.relocate_training_portal(&peer.session.account, character, route.destination, target)?;
+    store.relocate_training_portal_at(&peer.session.account, character, route.destination, target, arrival_time)?;
+    if let Some(item) = retired { scene.inventory_removed(character, item).map_err(other)?; }
     if let Some(stats) = exit_stats { updates.extend(scene.player_stats(character, &stats)); }
     if let Some(runtime) = encounters {
         runtime.stop(character);
@@ -572,19 +617,19 @@ fn inventory_spawn(
     parent_instance: u16,
     metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
 ) -> io::Result<Vec<u8>> {
-    if matches!(item.location, crate::inventory::Location::Equipped(_)) {
+    if let crate::inventory::Location::Equipped(slot) = item.location {
         if let Some(hand) = metadata
             .get(&item.definition)
             .and_then(|entry| *entry)
             .and_then(|entry| entry.equipment)
         {
-            if hand.hand_slot(item).is_some() {
+            if let Some(socket) = hand.socket(item, slot) {
                 return world::create_hand_item(
                     item,
                     owner,
                     instance,
                     parent_instance,
-                    hand.primary,
+                    socket,
                 )
                 .map_err(other);
             }
@@ -631,6 +676,8 @@ fn examine_target(
                 format!("Available experience: {}", state.available_xp),
                 format!("Gold: {}", state.gold),
             ]);
+            let protection=crate::order_cache::magic_defense(&player.inventory);
+            if protection>0 {lines.push(format!("Preservation: +{protection} magic defense."));}
             if player.binding.is_some() {
                 lines.push("Bound to a lifestone.".to_owned());
             }
@@ -651,6 +698,10 @@ fn examine_target(
             Location::Bag(_) => "In your inventory.",
         };
         let mut lines=names.item_lines(item,location);
+        let saved = &store.characters[&character];
+        crate::armor_magic::describe_stacking(
+            &saved.inventory, saved.creation.as_ref().map_or(1, |c| c.race), item, &mut lines,
+        );
         if item.equipment_mask != 0 || crate::apparel::recovered_slot(item.definition,item.visual).is_some() {
             lines.push(match item.location {
                 Location::Equipped(_) => "Double-click to remove.",
@@ -660,24 +711,24 @@ fn examine_target(
         let profession=&store.characters[&character].professions;
         if let Some(job)=profession.1.jobs.get(&item.id){lines.push(job.guidance());}
         if let Some(tool)=crate::harvesting::tool(item.definition){lines.push(format!("Tool durability: {} / {}. Select a resource or corpse and double-click the tool.",tool.durability.saturating_sub(crate::harvesting::wear(profession,item)),tool.durability));}
-        return names.item_response(target, item.definition, &lines).map_err(other);
+        return names.instance_response(item, &lines).map_err(other);
     }
     let stored=scene.viewed_chest(character).and_then(|chest|store.chests.get(&chest))
         .and_then(|items|items.iter().find(|item|item.id==target));
     if let Some(item)=stored.or_else(||loot.inspect_item(target,character,now,|container|scene.can_observe(character,container)&&scene.combat_distance(character,container).is_some_and(|d|d<=4.))) {
         let mut lines=names.item_lines(item,"In the loot container.");
         lines.push("Double-click to pick up.".into());
-        return names.item_response(target,item.definition,&lines).map_err(other);
+        return names.instance_response(item,&lines).map_err(other);
     }
     if let Some(drop)=store.drops.get(&target).filter(|_|scene.can_observe(character,target)) {
-        return names.item_response(target,drop.item.definition,&names.item_lines(&drop.item,"On the ground. Double-click nearby to pick up.")).map_err(other);
+        return names.instance_response(&drop.item,&names.item_lines(&drop.item,"On the ground. Double-click nearby to pick up.")).map_err(other);
     }
     if let Some(item) = scene.visible_hand_owner(character, target)
         .and_then(|owner| store.characters.get(&owner))
         .and_then(|owner| owner.inventory.items().find(|item| item.id == target))
     {
         let lines = names.item_lines(item, "Equipped.");
-        return names.item_response(target, item.definition, &lines).map_err(other);
+        return names.instance_response(item, &lines).map_err(other);
     }
     if let Some(object) = scene.examination_content(character, target) {
         let mut lines = Vec::new();
@@ -852,6 +903,19 @@ fn training_combat_visual(
     swing: bool,
     skill: bool,
 ) -> io::Result<Vec<crate::scene::Delivery>> {
+    combat_presentation(peer,character,store,scene,fighting,swing,skill,None)
+}
+
+fn combat_presentation(
+    peer: &mut Peer,
+    character: u64,
+    store: &Store,
+    scene: &mut crate::scene::Scene,
+    fighting: bool,
+    swing: bool,
+    skill: bool,
+    auto: Option<(u32,u32,f32)>,
+) -> io::Result<Vec<crate::scene::Delivery>> {
     let saved = &store.characters[&character];
     let mode = if fighting { crate::starter_gear::combat_mode(&saved.inventory) }
         else { crate::combat_visual::PEACE };
@@ -864,23 +928,26 @@ fn training_combat_visual(
         let (after, stamp) = next.next_visual(saved.instance).map_err(other)?;
         next = after;
         last_stamp = stamp;
-        let attack=if skill && peer.pending_skill.is_some() {
-            let (request,maneuver)=peer.pending_skill.unwrap();
-            let behavior=match mode {
-                crate::combat_visual::MAGIC=>if saved.creation.as_ref().is_some_and(|r|r.race==4){0x410000bc}else{0x410000b9},
-                crate::combat_visual::MISSILE|crate::combat_visual::BOULDER=>crate::combat_visual::MISSILE_AUTO,
-                _=>crate::combat_visual::MELEE_AUTO,
-            };
+        let pending = peer.pending_skill.filter(|_| skill);
+        let attack=if let Some((id, behavior, rate)) = auto {
+            crate::combat_visual::basic_story(character,saved.instance,stamp,behavior,Some((id,rate)))
+        } else if let Some((request, maneuver)) = pending {
+            let behavior = crate::combat_timing::starter_behavior(maneuver)
+                .unwrap_or_else(|| crate::combat_visual::auto_behavior(mode));
             crate::combat_visual::skill_attack(character,saved.instance,stamp,behavior,request,maneuver)
         } else if skill && mode==crate::combat_visual::MAGIC {
             crate::combat_visual::attack_behavior(character,saved.instance,stamp,if saved.creation.as_ref().is_some_and(|r|r.race==4){0x410000bc}else{0x410000b9})
         } else {crate::combat_visual::weapon_attack(character,saved.instance,stamp,mode)};
         events.push(attack.map_err(other)?);
-        if mode==crate::combat_visual::MAGIC {
-            if let Some((fx,_))=saved.creation.as_ref().and_then(|r|crate::combat_visual::magic_effects(r.race)) {
-                let (after,stamp)=next.next_visual(saved.instance).map_err(other)?;next=after;last_stamp=stamp;
-                events.push(crate::combat_visual::effect(character,saved.instance,stamp,fx).map_err(other)?);
-            }
+        let cast_fx = match pending {
+            Some((_, maneuver @ (0x621 | 0x5e9))) => crate::skill_presentation::profile(maneuver).cast_fx,
+            _ if mode == crate::combat_visual::MAGIC => saved.creation.as_ref()
+                .and_then(|r| crate::combat_visual::magic_effects(r.race)).map_or(0, |(fx, _)| fx),
+            _ => 0,
+        };
+        if cast_fx != 0 {
+            let (after,stamp)=next.next_visual(saved.instance).map_err(other)?;next=after;last_stamp=stamp;
+            events.push(crate::combat_visual::effect(character,saved.instance,stamp,cast_fx).map_err(other)?);
         }
     }
     peer.validate_scene_batch(&events)?;
@@ -960,10 +1027,10 @@ fn use_recovered_elixir(peer:&mut Peer,character:u64,item:u64,store:&mut Store,s
     scene.inventory_removed(character,item).map_err(other)?;peer.queue_ordered_batch(events)?;Ok(())
 }
 
-fn arwic_exchange(peer:&mut Peer,character:u64,action:crate::arwic_mines::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
+fn arwic_exchange(peer:&mut Peer,character:u64,speaker:Option<u64>,action:crate::arwic_mines::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
     let saved=&store.characters[&character];let time=crate::recovered_quests::now();
-    let plan=crate::arwic_mines::plan(&saved.quests,&saved.inventory,action,store.next_item_id()?,time)?;
-    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,Some((action,time)),None,None,None,None)
+    let plan=crate::arwic_mines::current_plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
+    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,Some((action,time,speaker)),None,None,None,None)
 }
 
 fn use_exploration_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,scene:&mut crate::scene::Scene,now:u64)
@@ -978,12 +1045,39 @@ fn use_exploration_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,
     let time=crate::recovered_quests::now();
     let conversation=saved.quests.exploration.converse(entity,saved.progression.level().number,time)?;
     let state=conversation.settle(&saved.progression)?;
-    let mut quests=saved.quests.clone();quests.exploration=conversation.book;
-    let speaker=crate::exploration_quests::speaker(entity);
-    let mut events=vec![completion,crate::interaction::speech(target,speaker,&conversation.text).map_err(other)?,
-        crate::interaction::dialogue(speaker,&conversation.text).map_err(other)?];
-    events.extend(quests.updates_since(&saved.quests).map_err(other)?);
-    events.extend(state.private_changes(&saved.progression));
+    let mut quests=saved.quests.clone();quests.set_exploration(conversation.book);
+    use crate::exploration_quests::{catalog, tables, tell};
+    let mut events = vec![completion];
+    let mut journal = quests.updates_since(&saved.quests).map_err(other)?.into_iter();
+    // In quest.completed.and.restart.elog (11, 19, 20) the introduction
+    // finishes before the Explorer speaks and bestows the actual search.
+    if quests.explorer_intro != saved.quests.explorer_intro {
+        events.push(journal.next().ok_or_else(|| invalid("Missing Explorer introduction"))?);
+    }
+    let changed = quests.exploration != saved.quests.exploration;
+    let referral = catalog().referral.id;
+    let mut referral_tell = None;
+    if let Some((speaker, title)) = tables(entity).filter(|_| changed && saved.creation.is_some()) {
+        let line = if conversation.completed_quest.is_some() { 0xa3033c8e }
+            else if catalog().quests.iter().any(|q| q.npc == entity) { 0x2ae6122c }
+            else { 0x9aa212db };
+        events.push(tell(saved, target, speaker, line)?);
+        if conversation.completed_quest.is_some() {
+            events.extend(state.private_changes(&saved.progression));
+            events.push(script::quest_xp(title, conversation.xp));
+            if quests.exploration.0.get(&referral) != saved.quests.exploration.0.get(&referral) {
+                referral_tell = Some(tell(saved, target, speaker, 0xa3030c8e)?);
+            }
+        }
+    } else {
+        let speaker = crate::exploration_quests::speaker(entity);
+        events.push(crate::interaction::speech(target, speaker, &conversation.text).map_err(other)?);
+        events.extend(state.private_changes(&saved.progression));
+    }
+    // The search precedes the optional Overseer referral in the ordered journal.
+    if let Some(update) = journal.next() { events.push(update); }
+    events.extend(referral_tell);
+    events.extend(journal);
     if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression) {
         events.push(crate::ui::skill_counters(&saved.skills,&state).map_err(other)?);
     }
@@ -1043,6 +1137,10 @@ fn use_hunting_npc(peer:&mut Peer,character:u64,target:u64,store:&mut Store,scen
         events.push(crate::item_services::acquired(character,&item,info).map_err(other)?);
         Some((item.id,instance))
     } else {None};
+    if let Some(n) = crate::hunting_quests::arwic_index(conversation.quest).filter(|_| conversation.xp > 0) {
+        let key = [0xd4ffffdb, 0xe5f2d01a, 0x3c76afd9, 0x0569009e][n];
+        events.push(script::quest_xp_title(0x250015d0 + n as u32, key, conversation.xp));
+    }
     events.extend(quests.updates_since(&saved.quests).map_err(other)?);
     events.extend(state.private_changes(&saved.progression));
     if saved.skills.available_credits(&state)!=saved.skills.available_credits(&saved.progression) {
@@ -1092,6 +1190,9 @@ fn recovered_item_exchange(peer:&mut Peer,character:u64,npc:u32,offered:Option<u
         },_=>return Err(invalid("Unsupported delivery inventory transition"))
     }}
     events.extend(state.private_changes(&saved.progression));
+    if slavetaker && state.xp>saved.progression.xp {
+        events.push(script::quest_xp(if npc==crate::slavetaker::DANTRY {0x250016e2} else {0x25000f8e},state.xp-saved.progression.xp));
+    }
     events.extend(quests.updates_since(&saved.quests).map_err(other)?);
     let reply = if slavetaker {
         let quest = if npc == crate::slavetaker::DANTRY {crate::slavetaker::SEEK} else {crate::slavetaker::HEAD_QUEST};
@@ -1191,9 +1292,33 @@ fn store_ratings(
     let runtime = runtime.as_mut().ok_or_else(|| invalid("Lasting skill effects require combat rules on this server."))?;
     runtime.add_ratings(cast.player(), cast.skill(), cast.caster_ratings(), now)?;
     if let Some((who, effects)) = cast.other_ratings().filter(|_|!matches!(cast.outcome(),crate::abilities::Outcome::Strike{..})) {
-        runtime.add_ratings(who, cast.skill(), effects, now)?;
+        runtime.add_ratings_from(cast.player(), who, cast.skill(), effects, now)?;
     }
     Ok(())
+}
+
+fn use_cache_potion(
+    peer:&mut Peer, character:u64, item:u64, potion:crate::order_cache::Potion, store:&mut Store,
+    scene:&mut crate::scene::Scene, encounters:Option<&mut crate::encounters::Encounters>, now:u64
+)->io::Result<()> {
+    let saved=&store.characters[&character];
+    let runtime=encounters.ok_or_else(||invalid("Potion effects are unavailable."))?;
+    if !saved.progression.alive() || !scene.can_observe(character,character) {
+        return Err(invalid("Potion use requires a ready living character."));
+    }
+    if peer.last_world_use_ms.is_some_and(|last| now.saturating_sub(last)<crate::item_services::POTION_COOLDOWN_MS) {
+        return Err(invalid("Wait five seconds before using another potion."));
+    }
+    let instance=scene.inventory_instance(character,item).map_err(other)?;
+    let events=vec![crate::item_services::removed(item).map_err(other)?,world::destroy_inventory_item(item,instance)];
+    peer.validate_scene_batch(&events)?;
+    potion.check(runtime)?;
+    store.inventory_command(&peer.session.account,character,crate::inventory::Command::ConsumeDense{item})?;
+    potion.apply(runtime,character,now)?;
+    peer.effects.drank(character,item,potion);
+    scene.inventory_removed(character,item).map_err(other)?;
+    peer.last_world_use_ms=Some(now);
+    peer.queue_ordered_batch(events)
 }
 
 fn use_training_potion(
@@ -1221,7 +1346,8 @@ fn use_training_potion(
         .filter(|owned| {
             (owned.definition == crate::item_services::POTION_DEFINITION
                 && owned.visual == crate::item_services::POTION_VISUAL
-                || owned.definition == crate::crafting::VIGOR_OUTPUT && owned.visual == 0x1f000e40)
+                || owned.definition == crate::crafting::VIGOR_OUTPUT && owned.visual == 0x1f000e40
+                || owned.definition == islands::HONEY && owned.visual == 0x1f00002c && crate::data_profile::unconverted_7230())
                 && owned.quantity == 1
                 && owned.stack_limit == 1
                 && owned.equipment_mask == 0
@@ -1246,7 +1372,7 @@ fn use_training_potion(
     let changes = [if vigor {
         crate::progression::Command::RecoverVigor(25)
     } else {
-        crate::progression::Command::Heal(crate::item_services::POTION_HEALTH)
+        crate::progression::Command::Heal(if owned.definition==islands::HONEY {islands::HONEY_HEALTH} else {crate::item_services::POTION_HEALTH})
     }];
     let next = saved
         .progression
@@ -1306,6 +1432,15 @@ fn quest_action(
         return Err(invalid("Player is not ready."));
     }
     let saved = &store.characters[&character];
+    if action.trim().eq_ignore_ascii_case("shelter") && saved.is_drudge() {
+        peer.queue_ordered_batch(vec![crate::drudge::welcome().map_err(other)?])?;
+        return Ok(Vec::new());
+    }
+    if action.trim().eq_ignore_ascii_case("shelter") && saved.creation.as_ref().is_some_and(|r| r.race==crate::appearance::EMPYREAN)
+        && scene.player_placement(character).is_some_and(|p| p.cell>>16==0x03d8) {
+        peer.queue_ordered_batch(vec![script::chat(saved.quests.sundering.guidance(Some(&saved.inventory)),1).map_err(other)?])?;
+        return Ok(Vec::new());
+    }
     if action.trim().eq_ignore_ascii_case("shelter") {
         peer.queue_ordered_batch(vec![script::chat(crate::shelter::guidance(saved.quests.shelter_phase()),1).map_err(other)?])?;
         return Ok(Vec::new());
@@ -1419,7 +1554,10 @@ fn change_hand_item(
         .and_then(|entry| entry.equipment.or_else(|| apparel.map(|slot|crate::inventory_request::Equipment {
             valid:u32::from(slot), preferred:u32::from(slot), primary:0, secondary:0 })))
         .ok_or_else(|| invalid("This item-use profile is not available."))?;
-    let slot = apparel.or_else(||hand.hand_slot(item))
+    let slot = apparel.or_else(|| match action {
+        HandChange::Equip { slot, .. } => hand.socket(item, slot).map(|_| slot),
+        _ => hand.hand_slot(item),
+    })
         .ok_or_else(|| invalid("This item's equipment appearance is not supported."))?;
     if hand.primary == 3 && !saved.creation.as_ref().is_some_and(|request| request.race == 4) {
         return Err(invalid("This instrument requires a Tumerok holding location."));
@@ -1438,6 +1576,27 @@ fn change_hand_item(
         }
     }
     if equipped {
+        if islands::lasher_collar(item) && !saved.skills.usable(0xe6) {
+            return Err(invalid("The Lasher Collar requires Ranger's Adept."));
+        }
+        if islands::tachi(item) && (saved.progression.level().number<35 ||
+            !islands::earned_tachi(&saved.quests.osteth.lessons)) {
+            return Err(invalid("The Tachi requires level 35 and completion of The Ruins of Tou-Tou."));
+        }
+        if islands::claw(item) && (saved.progression.level().number<28 ||
+            !islands::earned_claws(&saved.quests.osteth.lessons)) {
+            return Err(invalid("Shenua's claws require level 28 and completion of Shenua the Cunning."));
+        }
+        if islands::sting(item) {
+            if saved.progression.level().number < 24 {
+                return Err(invalid("The Exultant Sting requires level 24."));
+            }
+            if saved.inventory.items().any(|i| i.location == crate::inventory::Location::Equipped(0x80)) {
+                return Err(invalid("The Exultant Sting requires both hands."));
+            }
+        } else if slot == 0x80 && islands::wielded(&saved.inventory) {
+            return Err(invalid("The Exultant Sting requires both hands."));
+        }
         crate::treasure_weapons::check_level(item,saved.progression.level().number)?;
         crate::esper_camp::check_equip(item,saved.creation.as_ref().map_or(1,|c|c.race),saved.progression.level().number)?;
         if crate::professions::creation_tool(item.definition).is_some()&&!crate::professions::creation_tool_usable(&saved.professions,item) {
@@ -1650,25 +1809,35 @@ fn item_service_transaction_quest(peer:&mut Peer,character:u64,items:&[crate::in
     item_service_transaction_profile(peer,character,items,changes,completion,store,scene,metadata,supplies,practice,None,None,None,None,None,None,None)
 }
 struct ServiceCompletion {
+    osteth: Option<(crate::osteth::Action, u64, crate::osteth::State, Option<u64>)>,
+    lost_wish: Option<(crate::lost_wish::Action, u64, crate::lost_wish::State)>,
+    mission: Option<(crate::warder_missions::Action,u64)>,
+    pump: Option<(crate::pumping_iron::Action,u64)>,
     events:Vec<Vec<u8>>,
     corpse:Option<crate::item_services::CorpseSource>,
     bulk:bool,
 }
 impl From<Vec<Vec<u8>>> for ServiceCompletion {
-    fn from(events:Vec<Vec<u8>>)->Self {Self{events,corpse:None,bulk:false}}
+    fn from(events:Vec<Vec<u8>>)->Self {Self{events,corpse:None,bulk:false,osteth:None,lost_wish:None,mission:None,pump:None}}
 }
 fn item_service_transaction_profile(
     peer: &mut Peer, character: u64,
     items: &[crate::inventory::Command], changes: &[crate::progression::Command],
     completion: impl Into<ServiceCompletion>, store: &mut Store, scene: &mut crate::scene::Scene,
-    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>, supplies: bool, practice: bool, shelter:Option<crate::quests::Command>, profession:Option<&crate::professions::Change>, arwic:Option<(crate::arwic_mines::Action,u64)>, nature:Option<(crate::nature_gathering::Action,u64)>,
-    windmill:Option<(crate::windmill::Action,u64)>,
-    esper:Option<(crate::esper_camp::Action,u64)>,
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>, supplies: bool, practice: bool, shelter:Option<crate::quests::Command>, profession:Option<&crate::professions::Change>, arwic:Option<(crate::arwic_mines::Action,u64,Option<u64>)>, nature:Option<(crate::nature_gathering::Action,u64)>,
+    windmill:Option<(crate::windmill::Action,u64,Option<u64>)>,
+    esper:Option<(crate::esper_camp::Action,u64,Option<u64>)>,
     notebook:Option<(crate::warder_notebook::Action,u64)>,
 ) -> io::Result<Vec<crate::scene::Delivery>> {
-    let ServiceCompletion {events:mut completion,corpse,bulk} = completion.into();
+    let ServiceCompletion {events:mut completion,corpse,bulk,pump,mission,lost_wish,osteth} = completion.into();
     let saved = &store.characters[&character];
-    if !scene.can_observe(character, character) || !saved.progression.alive() || peer.combat {
+    let shared=matches!(mission,Some((crate::warder_missions::Action::Assist(_),_)));
+    // The automatic kill award arrives before the attack stance ends.
+    // Manual container pickups and NPC exchanges still require peace.
+    let orders_award = corpse.is_none() && matches!(&osteth,
+        Some((crate::osteth::Action::Lesson(crate::lessons::Action::IslandTake(islands::NOTE)), _, _, None)));
+    if !scene.can_observe(character, character) || !saved.progression.alive() ||
+        (peer.combat && !shared && !orders_award && !matches!(lost_wish, Some((crate::lost_wish::Action::GrantHide, _, _)))) {
         return Err(invalid(
             "Item services require a ready living player out of combat.",
         ));
@@ -1678,7 +1847,7 @@ fn item_service_transaction_profile(
         .filter(|item| matches!(item, crate::inventory::Command::Grant(_)))
         .count()
         // A material exchange can return a partial input stack plus its reward.
-        > if profession.is_some() {17} else if nature.is_some() {8} else if shelter.is_some() || arwic.is_some() || windmill.is_some() || esper.is_some() || notebook.is_some() {3} else {2}
+        > if profession.is_some() {17} else if nature.is_some() {8} else if shelter.is_some() || arwic.is_some() || windmill.is_some() || esper.is_some() || notebook.is_some() || mission.is_some() {3} else {2}
     {
         return Err(invalid("Item service output limit exceeded."));
     }
@@ -1695,13 +1864,27 @@ fn item_service_transaction_profile(
         first,
     )?};
     // The recorded Scout acknowledgement precedes her potion grants.
-    let mut events = if shelter==Some(crate::quests::Command::ShelterTool) {
+    let mut events = if notebook.is_some_and(|(a,_)| matches!(a,crate::warder_notebook::Action::Return(_))) ||
+        osteth.is_some() || mission.is_some() || pump.is_some() || esper.is_some_and(|(_,_,npc)| npc.is_some()) || windmill.is_some_and(|(_,_,npc)| npc.is_some()) || arwic.is_some_and(|(_, _, npc)| npc.is_some()) ||
+        matches!(shelter, Some(crate::quests::Command::ShelterTool |
+        crate::quests::Command::Sundering(crate::sundering::Step::Heart | crate::sundering::Step::Eye))) {
         std::mem::take(&mut completion)
     } else { Vec::new() };
     let mut removed = Vec::new();
     let mut granted = Vec::new();
+    // The cauldron and shrine send their journal update before the item CREATE and NPC grant.
+    let mut deferred_grants = Vec::new();
+    let mut given_split = None;
     for command in items {
         match command {
+            crate::inventory::Command::Split { item, new_id, .. } if windmill.is_some() || pump.is_some() || mission.is_some() || osteth.is_some() => {
+                let stack = bag.items().find(|i| i.id == *item).ok_or_else(|| invalid("Missing remainder stack"))?;
+                let instance = scene.inventory_instance(character, *item).map_err(other)?;
+                events.push(world::visual_int(*item, instance, 0x106, stack.quantity));
+                given_split = Some(*new_id);
+            }
+            crate::inventory::Command::ConsumeDense { item }
+            | crate::inventory::Command::ConsumeStackDense { item, .. } if given_split == Some(*item) => {}
             crate::inventory::Command::ToolWear {..} if profession.is_some() => {},
             crate::inventory::Command::ConsumeDense { item }
             | crate::inventory::Command::ConsumeStackDense { item, .. } => {
@@ -1730,13 +1913,20 @@ fn item_service_transaction_profile(
                 let instance = scene
                     .admit_inventory_grant(character, item.id)
                     .map_err(other)?;
-                events
-                    .push(world::create_inventory_item(item, character, instance).map_err(other)?);
-                let receipt=match corpse {
-                    Some(source) if bulk => crate::item_services::bulk_move(character,item,info,source,crate::item_services::BulkMove::Take),
-                    source => crate::item_services::acquired_from(character,item,info,source),
+                let create=world::create_inventory_item(item,character,instance).map_err(other)?;
+                let grant_npc = windmill.and_then(|(_,_,speaker)| speaker)
+                    .filter(|_| matches!(item.definition, crate::windmill::GEAR | crate::windmill::GLYPH))
+                    .or_else(|| esper.and_then(|(_,_,npc)| npc).filter(|_| item.definition == crate::esper_camp::GLYPH))
+                    .or_else(||osteth.as_ref().and_then(|(_,_,_,source)| *source));
+                let receipt = match (corpse, arwic) {
+                    (None, _) if grant_npc.is_some() => crate::item_services::npc_grant(character, grant_npc.unwrap(), item),
+                    (None, Some((_, _, Some(npc)))) => crate::item_services::npc_grant(character, npc, item),
+                    (Some(source), _) if bulk => crate::item_services::bulk_move(character,item,info,source,crate::item_services::BulkMove::Take),
+                    (source, _) => crate::item_services::acquired_from(character,item,info,source),
                 };
-                events.push(receipt.map_err(other)?);
+                let grant_events=[create,receipt.map_err(other)?];
+                if osteth.is_some() && grant_npc.is_some() { deferred_grants.extend(grant_events); }
+                else { events.extend(grant_events); }
                 granted.push((item.id, instance));
             }
             _ => return Err(invalid("Unsupported item service transition.")),
@@ -1763,15 +1953,52 @@ fn item_service_transaction_profile(
         let (expected_items,expected_changes,next)=crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
         if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&expected_items) || crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&expected_changes) {return Err(invalid("Shelter exchange differs from canonical plan"));}
         events.extend(next.updates_with_inventory(&saved.quests,Some(&bag)).map_err(other)?);
-        events.push(script::chat(crate::shelter::guidance(next.shelter_phase()),1).map_err(other)?);
+        let guidance = if matches!(command,crate::quests::Command::Sundering(_)) {
+            if state.xp > saved.progression.xp {
+                events.push(script::quest_xp(0x250084f8, state.xp - saved.progression.xp));
+            }
+            next.sundering.guidance(Some(&bag))
+        } else {crate::shelter::guidance(next.shelter_phase())};
+        events.push(script::chat(guidance,1).map_err(other)?);
     }
-    if let Some((action,time))=arwic {
-        let plan=crate::arwic_mines::plan(&saved.quests,&saved.inventory,action,store.next_item_id()?,time)?;
+    if let Some((action,time,speaker))=arwic {
+        let plan=crate::arwic_mines::current_plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
         if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items) || crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards) {return Err(invalid("Lesson exchange differs from canonical plan"));}
-        events.extend(plan.quests.updates_since(&saved.quests).map_err(other)?);
-        if plan.quests.arwic.learned && !saved.quests.arwic.learned {events.push(crate::crafting::learned_recipe(crate::arwic_mines::RECIPE).map_err(other)?);}
-        let guidance=plan.quests.arwic.guidance().split_whitespace().collect::<Vec<_>>().join(" ");
-        events.push(crate::interaction::dialogue("Arwic Mines and Crafting Quest",&guidance).map_err(other)?);
+        let before = saved.quests.arwic.phase;
+        let after = plan.quests.arwic.phase;
+        let mut journal = plan.quests.updates_since(&saved.quests).map_err(other)?;
+        // The new Miller entry follows completion of the lesson in the same reply.
+        let referral = if saved.quests.windmill != plan.quests.windmill { journal.pop() } else { None };
+        if saved.quests.exploration != plan.quests.exploration {
+            // #30021: close the Explorer referral before the acceptance tell.
+            events.push(journal.pop().ok_or_else(|| invalid("Missing Overseer introduction"))?);
+        }
+        let teller = speaker.filter(|_| saved.creation.is_some() && before != after);
+        let line = |npc, key| crate::exploration_quests::tell(saved, npc, 0x2500169c, key);
+        if let Some(npc) = teller {
+            events.push(line(npc, match after { 3 => 0x8cf4023e, 5 => 0xa3033c8e, _ => 0x2ae6122c })?);
+        }
+        if before == 4 && after == 5 {
+            // January 16 #42104, the lesson recipe is withdrawn on hand-in.
+            events.push(script::private_call(0x82060018, &script::integer(crate::arwic_mines::RECIPE)).map_err(other)?);
+            events.push(script::quest_xp(0x25001698, state.xp - saved.progression.xp));
+        }
+        events.extend(journal);
+        if plan.quests.arwic.learned && !saved.quests.arwic.learned {
+            if let Some(npc) = teller { events.push(line(npc, 0x8cf40232)?); }
+            events.push(crate::crafting::learned_recipe(crate::arwic_mines::RECIPE).map_err(other)?);
+        }
+        if before == 4 && after == 5 {
+            if let Some(npc) = teller {
+                events.push(line(npc, 0xa3030c8e)?);
+                if referral.is_some() { events.push(line(npc, 0xa3031c8e)?); }
+            }
+        }
+        events.extend(referral);
+        if teller.is_none() {
+            let guidance=plan.quests.arwic.guidance().split_whitespace().collect::<Vec<_>>().join(" ");
+            events.push(crate::interaction::dialogue("Arwic Mines and Crafting Quest",&guidance).map_err(other)?);
+        }
     }
     if let Some((action,time))=nature {
         let plan=crate::nature_gathering::plan(&saved.quests,&saved.inventory,action,store.next_item_id()?,time)?;
@@ -1779,42 +2006,221 @@ fn item_service_transaction_profile(
         if plan.quests.nature.learned && !saved.quests.nature.learned {events.push(crate::crafting::learned_recipe(crate::nature_gathering::RECIPE).map_err(other)?);}
         events.push(crate::interaction::dialogue("Black Mother Earth",action.receipt()).map_err(other)?);
     }
-    if let Some((action,time))=windmill {
-        let plan=crate::windmill::plan(&saved.quests,&saved.inventory,&saved.professions,action,store.next_item_id()?,time)?;
+    if let Some((action,time,speaker))=windmill {
+        let plan=crate::windmill::current_plan(&saved.quests,&saved.inventory,&saved.professions,saved.progression.level().number,action,store.next_item_id()?,time)?;
         if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items)||crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards){return Err(invalid("Windmill exchange differs from canonical plan"));}
-        events.extend(plan.quests.updates_since(&saved.quests).map_err(other)?);
-        let text=match action {
-            crate::windmill::Action::Refer=>"My friend, the Miller of Kehan at 42.5N, 11.2E, needs help with her windmill. Speak to her within 48 hours.",
-            crate::windmill::Action::Warder=>"You found the Esper Warder. Ask about the Drudge Outcast Camp to begin its weapon lesson.",
-            _=>plan.quests.windmill.guidance(),
-        };
-        events.push(crate::interaction::dialogue("Warders of Osteth",text).map_err(other)?);
-    }
-    if let Some((action,time))=esper {
-        let plan=crate::esper_camp::plan(&saved.quests,&saved.inventory,action,store.next_item_id()?,time)?;
-        if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items)||crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards){return Err(invalid("Esper exchange differs from canonical plan"));}
-        events.extend(plan.quests.updates_since(&saved.quests).map_err(other)?);
-        // Refresh entitlement both on acceptance and removal, including expiry/reacceptance.
-        if matches!(action,crate::esper_camp::Action::Talk|crate::esper_camp::Action::Return(_)) {
-            events.extend(crate::crafting::initialization_with_quests(true,&saved.professions,&plan.quests).map_err(other)?);
+        use crate::windmill::{Action, MAP_RECIPE};
+        let before = &saved.quests.windmill;
+        let after = &plan.quests.windmill;
+        let mut journal = plan.quests.updates_since(&saved.quests).map_err(other)?.into_iter();
+        let teller = speaker.filter(|_| saved.creation.is_some());
+        let miller = |npc, key| crate::exploration_quests::tell(saved, npc, 0x250016aa, key);
+        if after.miller_completed > before.miller_completed {
+            events.push(script::quest_xp(0x25001699, 30));
+            events.extend(journal.next());
         }
-        events.push(crate::interaction::dialogue("Esper Warder",&plan.quests.esper.guidance()).map_err(other)?);
+        // Validate the owner's ordered delta before committing inventory.
+        if let (Action::Gear(_), Some(id)) = (action, speaker) {
+            events.push(scene.examination_content(character, id)
+                .ok_or_else(|| invalid("Missing windmill"))?.next_mill_update(true)?);
+        }
+        if let Some(npc) = teller {
+            match action {
+                Action::Warder if plan.quests.esper != saved.quests.esper => {
+                    events.extend(journal.next());
+                    events.push(crate::exploration_quests::tell(saved,npc,0x250016b9,0xad7154ad)?);
+                    events.extend(journal.next());
+                    let race = saved.creation.as_ref().map_or(1, |r| r.race);
+                    teach_cadre_recipes(&mut events,saved,npc,race)?;
+                }
+                Action::Stone(_) | Action::GiveStone { .. } => {
+                    if before.map_recipe {
+                        events.push(script::private_call(0x82060018, &script::integer(MAP_RECIPE)).map_err(other)?);
+                    }
+                    events.push(miller(npc,0x08e5983e)?);
+                    events.push(miller(npc,0x2b6bfc7c)?);
+                }
+                Action::Talk | Action::TeachMap if after.phase == 1 && before.started != after.started => {
+                    events.push(miller(npc,0x2ae6122c)?);
+                    if after.map_recipe { events.push(crate::crafting::learned_recipe(MAP_RECIPE).map_err(other)?); }
+                }
+                Action::Talk | Action::TeachMap if after.completed > before.completed => {
+                    events.push(miller(npc,0xa3033c8e)?);
+                    events.push(script::quest_xp(0x250016ad, after.repair_xp));
+                    events.extend(journal.next());
+                    if after.warder_started != before.warder_started { events.push(miller(npc,0xa3030c8e)?); }
+                }
+                Action::Talk | Action::TeachMap if after.phase == 2 => events.push(miller(npc,0xf2b69daa)?),
+                Action::Talk | Action::TeachMap if after.phase == 5 && after.warder_pending(time) =>
+                    events.push(miller(npc,0x0cecb6e5)?),
+                _ => {}
+            }
+        }
+        events.extend(journal);
+        if teller.is_none() || before.phase == after.phase || matches!(action,Action::Gear(_) | Action::Refer) {
+            let warder = plan.quests.esper.guidance();
+            let text=match action {
+                Action::Refer=>"The Miller of Kehan at 42.6N, 11.2E needs help with her windmill. Speak to her within 48 hours.",
+                Action::Warder=>warder.as_str(),
+                _=>after.guidance(),
+            };
+            events.push(crate::interaction::dialogue("Warders of Osteth",text).map_err(other)?);
+        }
     }
+    if let Some((action,time,speaker))=esper {
+        let plan=crate::esper_camp::current_plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
+        if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items)||crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards){return Err(invalid("Esper exchange differs from canonical plan"));}
+        let mut journal = plan.quests.updates_since(&saved.quests).map_err(other)?.into_iter();
+        let race = saved.creation.as_ref().map_or(1, |r| r.race);
+        let after = &plan.quests.esper;
+        if let Some(npc) = speaker.filter(|_| saved.creation.is_some()) {
+            let tell = |key| crate::exploration_quests::tell(saved,npc,0x250016b9,key);
+            if after.completed > saved.quests.esper.completed {
+                // 1485104940 #4175-4212 and 1484598119 #54675-54692.
+                events.push(tell(0xa3033c8e)?);
+                for recipe in (0x6f001f0f..=0x6f001f14).filter(|&id| crate::esper_camp::recipe_for_race(id,race)) {
+                    events.push(script::private_call(0x82060018,&script::integer(recipe)).map_err(other)?);
+                }
+                events.push(script::quest_xp(0x250016b7,after.camp_xp));
+                events.extend(journal.next());
+                events.push(tell(0xa3030c8e)?);
+                if plan.quests.warder != saved.quests.warder { events.push(tell(0xa3031c8e)?); }
+            } else if after.started != saved.quests.esper.started {
+                events.push(tell(0xad7154ad)?);
+                events.extend(journal.next());
+                teach_cadre_recipes(&mut events,saved,npc,race)?;
+            } else {
+                events.push(crate::interaction::dialogue("Esper Warder",&after.guidance()).map_err(other)?);
+            }
+        } else if speaker.is_some() {
+            events.extend(crate::crafting::initialization_with_quests(true,&saved.professions,&plan.quests,race).map_err(other)?);
+            events.push(crate::interaction::dialogue("Esper Warder",&after.guidance()).map_err(other)?);
+        }
+        events.extend(journal);
+    }
+    let mut returned_notebook=false;
+    let mut met_dantry=false;
     if let Some((action,time))=notebook {
         let plan=crate::warder_notebook::plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
         if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items)||crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards){return Err(invalid("Notebook exchange differs from canonical plan"));}
+        if plan.quests.notebook.completed > saved.quests.notebook.completed {
+            // Talking to the Scout with the Notebook can also finish this quest.
+            returned_notebook=true;
+            events.push(script::quest_xp(0x250016a8,800));
+        }
+        if plan.quests.notebook.captain_completed > saved.quests.notebook.captain_completed {
+            events.push(script::quest_xp(0x250016a6,2500));
+        }
         events.extend(plan.quests.updates_since(&saved.quests).map_err(other)?);
         events.push(crate::interaction::dialogue(if matches!(action,crate::warder_notebook::Action::Captain){"Warder Captain"}else{"Warder Scout"},&plan.text).map_err(other)?);
     }
+    if let Some((action,time))=mission {
+        use crate::warder_missions as m;
+        let plan=m::plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
+        if crate::player_transaction::encode_items(items)!=crate::player_transaction::encode_items(&plan.items) ||
+            crate::player_transaction::encode_changes(changes)!=crate::player_transaction::encode_changes(&plan.rewards){return Err(invalid("Warder exchange differs from canonical plan"));}
+        if plan.quests.notebook.captain_completed>saved.quests.notebook.captain_completed {
+            events.push(script::quest_xp(0x250016a6,2500));
+        }
+        if plan.quests.notebook.completed>saved.quests.notebook.completed {
+            events.push(script::quest_xp(0x250016a8,800));
+        }
+        for (id,table) in [(m::CRAG,0x250016d0),(m::FORT,0x250016d1),(m::RAID,0x250016a4),(m::SEEK,0x250016a7),(m::BOOK,0x250016df)] {
+            if plan.quests.missions.entries.get(&id).is_some_and(|s|s.done>0) && saved.quests.missions.entries.get(&id)!=plan.quests.missions.entries.get(&id) {
+                events.push(script::quest_xp(table,m::info(id).xp));
+            }
+        }
+        met_dantry=matches!(action,m::Action::Talk(m::DANTRY)) && plan.quests.missions.phase(m::BOOK,time)==1 &&
+            plan.quests.missions.entries.get(&m::BOOK)!=saved.quests.missions.entries.get(&m::BOOK);
+        let recipe=|book:&crate::quests::Book|book.missions.phase(m::CRAG,time)==2;
+        if recipe(&plan.quests)!=recipe(&saved.quests){
+            events.push(if recipe(&plan.quests){crate::crafting::learned_recipe(m::RECIPE).map_err(other)?}
+                else{script::private_call(0x82060018,&script::integer(m::RECIPE)).map_err(other)?});
+        }
+        events.extend(plan.quests.updates_since(&saved.quests).map_err(other)?);
+        if !plan.text.is_empty(){events.push(script::chat(&plan.text,1).map_err(other)?);}
+    }
+    if let Some((_, _, ref next, _)) = osteth {
+        let mut quests = saved.quests.clone();
+        quests.osteth = next.clone();
+        if next.lessons!=saved.quests.osteth.lessons {
+            let old=&saved.quests.osteth.lessons;
+            let known=old.recipes();
+            // 1484860325 #11015 and #12208 both announce Armor Practice.
+            // Notify for each tutor, while keeping only one registry entry.
+            let armor_lesson = [crate::lessons::HELM, crate::lessons::SPELL].iter()
+                .any(|id| next.lessons.0.contains_key(id) && !old.0.contains_key(id));
+            if islands::assembling(old) && !islands::assembling(&next.lessons) {
+                events.push(script::private_call(0x82060018,&script::integer(islands::ASSEMBLE)).map_err(other)?);
+            }
+            for recipe in next.lessons.recipes() {
+                if !known.contains(&recipe) || (armor_lesson && recipe == crate::lessons::ARMOR) {events.push(crate::crafting::learned_recipe(recipe).map_err(other)?);}
+            }
+            for (&id,run) in &next.lessons.0 {
+                if old.0.get(&id)==Some(run){continue;}
+                let job=crate::lessons::job(id);
+                if run.ended>0 && run.phase!=0 {
+                    if id==crate::lessons::STEALTH {events.push(crate::quests::recluse_advance(run).map_err(other)?);}
+                    events.push(script::quest_xp_title(job.table(),job.key,job.xp));
+                } else if run.ended==0 {
+                    events.push(script::chat(&job.guidance(run),1).map_err(other)?);
+                }
+            }
+        }
+        if next.brew.completed != 0 && saved.quests.osteth.brew.completed == 0 {
+            events.push(script::quest_xp(0x2500144e, crate::osteth::BROTH_XP));
+        }
+        if next.mist.phase == 3 && saved.quests.osteth.mist.phase != 3 {
+            events.push(script::quest_xp(0x250016c8, crate::osteth::MIST_XP));
+        }
+        events.extend(quests.updates_since(&saved.quests).map_err(other)?);
+    }
+    events.extend(deferred_grants);
+    if let Some((action, _, ref next)) = lost_wish {
+        let mut quests = saved.quests.clone();
+        quests.lost_wish = next.clone();
+        let before = saved.quests.lost_wish.recipes();
+        let after = next.recipes();
+        for &recipe in &after {
+            if !before.contains(&recipe) { events.push(crate::crafting::learned_recipe(recipe).map_err(other)?); }
+        }
+        for recipe in before {
+            if !after.contains(&recipe) {
+                events.push(script::private_call(0x82060018, &script::integer(recipe)).map_err(other)?);
+            }
+        }
+        if matches!(action, crate::lost_wish::Action::Learn(_)) {
+            events.push(script::quest_xp(0x2500141f, crate::lost_wish::XP));
+        }
+        events.extend(quests.updates_since(&saved.quests).map_err(other)?);
+    }
     peer.validate_scene_batch(&events)?;
-    if let Some((action,time))=notebook {store.notebook_transaction(&peer.session.account,character,action,time)?;}
-    else if let Some((action,time))=esper {store.esper_transaction(&peer.session.account,character,action,time)?;}
-    else if let Some((action,time))=windmill {store.windmill_transaction(&peer.session.account,character,action,time)?;}
+    if let Some((action,time,_,_)) = osteth {
+        store.osteth_transaction(&peer.session.account,character,action,time)?;
+    } else if let Some((action,time,_)) = lost_wish {
+        store.lost_wish_transaction(&peer.session.account,character,action,time)?;
+    }
+    else if let Some((action,time))=mission {store.mission_transaction(&peer.session.account,character,action,time)?;}
+    else if let Some((action,time))=pump {store.pump_transaction(&peer.session.account,character,action,time)?;}
+    else if let Some((action,time))=notebook {store.notebook_transaction(&peer.session.account,character,action,time)?;}
+    else if let Some((action,time,_))=esper {store.esper_transaction(&peer.session.account,character,action,time)?;}
+    else if let Some((action,time,_))=windmill {store.windmill_transaction(&peer.session.account,character,action,time)?;}
     else if let Some((action,time))=nature {store.nature_transaction(&peer.session.account,character,action,time)?;}
-    else if let Some((action,time))=arwic {store.arwic_transaction(&peer.session.account,character,action,time)?;}
+    else if let Some((action,time,_))=arwic {store.arwic_transaction(&peer.session.account,character,action,time)?;}
     else if let Some(command)=shelter {store.shelter_exchange(&peer.session.account,character,command)?;}
     else if let Some(change)=profession {store.profession_transaction(&peer.session.account,character,items,changes,change)?;}
     else {store.player_transaction_quest(&peer.session.account, character, items, changes, supplies, practice)?;}
+    // Publish only committed actions, never requests, replays or downstream credits.
+    use crate::warder_missions::{Action as WarderAction,Credit};
+    let credit=match (mission,notebook) {
+        _ if met_dantry=>Some(Credit::MeetDantry),
+        (Some((WarderAction::Take(crate::warder_missions::MANUSCRIPT),_)),_)=>Some(Credit::ReadManuscript),
+        (Some((WarderAction::Give(npc,_),_)),_)=>Some(Credit::HandIn(npc)),
+        (Some((WarderAction::Unlock(crate::warder_missions::LIBRARY,_),_)),_)=>Some(Credit::Library),
+        _ if returned_notebook=>Some(Credit::HandIn(crate::warder_notebook::SCOUT)),
+        _=>None,
+    };
+    if let Some(credit)=credit {peer.warder_credit.push((character,credit));}
     for item in removed {
         scene.inventory_removed(character, item).map_err(other)?;
     }
@@ -1823,7 +2229,10 @@ fn item_service_transaction_profile(
             .inventory_granted(character, item, instance)
             .map_err(other)?;
     }
-    let updates = scene.player_stats(character, &state);
+    let mut updates = scene.player_stats(character, &state);
+    if let Some((crate::windmill::Action::Gear(_), _, Some(id))) = windmill {
+        updates.extend(scene.repair_mill(id, character, Instant::now())?);
+    }
     peer.queue_ordered_batch(events)?;
     Ok(updates)
 }
@@ -1903,31 +2312,53 @@ fn use_shelter_guide(peer:&mut Peer,character:u64,target:u64,gift:Option<&crate:
     if peer.combat || !store.characters[&character].progression.alive() {return Err(invalid("Speak to the Shelter guides while alive and out of combat."));}
     let npc=scene.examination_content(character,target).ok_or_else(||invalid("Shelter guide is not visible."))?;
     let saved=&store.characters[&character];
+    if saved.is_drudge() && !matches!(npc.entity, 0x47001573..=0x4700157c) {
+        return Err(invalid("Drudges start outdoors and do not need Shelter training."));
+    }
+    let tower=crate::sundering::servitor(target,npc.entity);
+    let mut offering=None;
     if let Some(request)=gift {
         if request.owner!=character {return Err(invalid("This gift does not belong to your character."));}
         let offered=saved.inventory.items().find(|i|i.id==request.item)
             .ok_or_else(||invalid("The offered item is no longer in your backpack."))?;
-        if offered.definition!=crate::shelter::TOOL {
-            return Err(invalid("This recipient does not accept that item."));
+        if request.quantity != 1 || offered.location != crate::inventory::Location::Bag(request.slot) {
+            return Err(invalid("That quest item is no longer in the selected backpack slot."));
         }
-        if npc.entity!=crate::shelter::SCOUT {return Err(invalid("Give the Imbued Digging Tool to the Shelter Scout."));}
-        if saved.quests.shelter_phase()!=3 {return Err(invalid(crate::shelter::guidance(saved.quests.shelter_phase())));}
-        if request.quantity!=1 || crate::shelter::owned(&saved.inventory,crate::shelter::TOOL)!=Some(request.item)
-            || offered.location!=crate::inventory::Location::Bag(request.slot) {
-            return Err(invalid("The Imbued Digging Tool must be in the selected backpack slot."));
+        if !tower {
+            if offered.definition!=crate::shelter::TOOL {
+                return Err(invalid("This recipient does not accept that item."));
+            }
+            if npc.entity!=crate::shelter::SCOUT {
+                return Err(invalid("Give the Imbued Digging Tool to the Shelter Scout."));
+            }
+            if saved.quests.shelter_phase()!=3 {return Err(invalid(crate::shelter::guidance(saved.quests.shelter_phase())));}
         }
+        offering=Some(offered.definition);
     }
-    let (table,key,command)=if npc.entity==crate::shelter::SCOUT && saved.quests.shelter_phase()==3 && crate::shelter::owned(&saved.inventory,crate::shelter::TOOL).is_some() {
+    let (table,key,command)=if tower {
+        crate::sundering::dialogue(target,npc.entity,&saved.quests,&saved.inventory,offering)?
+    } else if npc.entity==crate::shelter::SCOUT && saved.quests.shelter_phase()==3 && crate::shelter::owned(&saved.inventory,crate::shelter::TOOL).is_some() {
         (0x2500164b,0x11ded2d4,Some(crate::quests::Command::ShelterTool))
     } else {crate::shelter::introduction(&saved.quests,npc.entity).ok_or_else(||invalid("Complete the previous Shelter objective first."))?};
     let mut events=Vec::new();
     let (player_placement,distance)=npc_use_reach(character,target,scene)?;
-    if let Some(request)=gift {
-        let profile=metadata.get(&crate::shelter::TOOL).copied().flatten().ok_or_else(||invalid("Missing digging tool metadata."))?;
-        events.push(request.completion(crate::shelter::TOOL,profile).map_err(other)?);
+    if let (Some(request),Some(did))=(gift,offering) {
+        // A refusal is dialogue only. A Give completion would move the item on the client.
+        if tower && command.is_none() {
+            peer.queue_ordered_batch(vec![crate::shelter::text(table,key,saved).map_err(other)?])?;
+            return Ok(Vec::new());
+        }
+        if crate::shelter::owned(&saved.inventory,did)!=Some(request.item) {
+            return Err(invalid("That quest item is no longer in the selected backpack slot."));
+        }
+        let profile=metadata.get(&did).copied().flatten().ok_or_else(||invalid("Missing quest item metadata."))?;
+        events.push(request.completion(did,profile).map_err(other)?);
     } else {
         peer.admit_npc_dialogue(now)?;
         events.push(crate::interaction::success(character,target,player_placement,distance).map_err(other)?);
+    }
+    if command==Some(crate::quests::Command::Sundering(crate::sundering::Step::Eye)) {
+        events.push(crate::shelter::text(table,0xd378968a,saved).map_err(other)?);
     }
     if npc.entity==crate::shelter::SCOUT {
         // HearTell carries the localized line, localized speaker name, and the actual NPC instance.
@@ -1936,7 +2367,7 @@ fn use_shelter_guide(peer:&mut Peer,character:u64,target:u64,gift:Option<&crate:
         args.extend(script::localized(table,0xa8607cec).map_err(other)?);
         args.extend(script::identity(target));
         events.push(script::private_call(crate::interaction::NPC_SPEECH,&args).map_err(other)?);
-    } else {events.push(crate::shelter::text(table,key).map_err(other)?);}
+    } else {events.push(crate::shelter::text(table,key,saved).map_err(other)?);}
     if let Some(command)=command.filter(|c|crate::shelter::exchange(*c)) {
         let (items,rewards,_)=crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
         return item_service_transaction_profile(peer,character,&items,&rewards,events,store,scene,metadata,false,false,Some(command),None,None,None,None,None,None);
@@ -1952,28 +2383,36 @@ fn use_shelter_guide(peer:&mut Peer,character:u64,target:u64,gift:Option<&crate:
     if let Some(c)=command {store.quest_command(&peer.session.account,character,c)?;}
     peer.queue_ordered_batch(events)?;Ok(Vec::new())
 }
+fn glyph_destination(saved:&crate::store::Character,item:u64,target:u64)
+    ->io::Result<(crate::movement::Placement,crate::quests::Command)> {
+    if crate::shelter::owned(&saved.inventory,crate::sundering::GLYPH)==Some(item) {
+        if target!=crate::sundering::PORTAL {return Err(invalid("Target the Vault of the Sundering portal."));}
+        return Ok((crate::sundering::VAULT,crate::quests::Command::Sundering(crate::sundering::Step::Vault)));
+    }
+    if let Some(destination)=crate::starters::vault(target) {
+        if crate::shelter::owned(&saved.inventory,crate::shelter::GLYPH)==Some(item) {
+            return Ok((destination,crate::quests::Command::ShelterGlyph));
+        }
+    }
+    Err(invalid("Target the Menhir Portal, then use your Menhir Glyph."))
+}
 fn use_shelter_glyph(peer:&mut Peer,character:u64,item:u64,target:u64,store:&Store,
     scene:&mut crate::scene::Scene,now:u64)->io::Result<Vec<crate::scene::Delivery>> {
     let saved = &store.characters[&character];
     if peer.combat || !saved.progression.alive() { return Err(invalid("Use a portal while alive and out of combat.")); }
-    if crate::starters::vault(target).is_none() || crate::shelter::owned(&saved.inventory,crate::shelter::GLYPH)!=Some(item) {
-        return Err(invalid("Target the Menhir Portal, then use your Menhir Glyph."));
-    }
+    let (_,command)=glyph_destination(saved,item,target)?;
     let completion = npc_use_completion(character,target,scene)?;
-    crate::shelter::plan(&saved.quests,&saved.inventory,crate::quests::Command::ShelterGlyph,store.next_item_id()?)?;
+    crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
     portal::begin(peer,character,saved.instance,target,portal::Passage::Glyph { item, completion },scene,now)
 }
 
 fn finish_shelter_glyph(peer:&mut Peer,character:u64,item:u64,target:u64,completion:Vec<u8>,store:&mut Store,
     scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,
     encounters:&mut Option<crate::encounters::Encounters>,bootstrap:&mut Option<crate::bootstrap::Bootstrap>,now:u64)->io::Result<Vec<crate::scene::Delivery>> {
-    let destination=crate::starters::vault(target);
-    if destination.is_none() || crate::shelter::owned(&store.characters[&character].inventory,crate::shelter::GLYPH)!=Some(item) {
-        return Err(invalid("Target the Menhir Portal, then use your Menhir Glyph."));
-    }
-    let prepared=prepare_forced_move(peer,character,destination.unwrap(),scene,bootstrap)?;
-    let command=crate::quests::Command::ShelterGlyph;
     let saved=&store.characters[&character];
+    let (destination,command)=glyph_destination(saved,item,target)?;
+    npc_use_reach(character,target,scene)?;
+    let prepared=prepare_forced_move(peer,character,destination,scene,bootstrap)?;
     let (items,rewards,_)=crate::shelter::plan(&saved.quests,&saved.inventory,command,store.next_item_id()?)?;
     let mut events=portal::exit_space()?;
     events.extend([completion,prepared.wire,script::private_call(script::COMBAT_STATE,&script::integer(0)).map_err(other)?]);
@@ -1990,9 +2429,11 @@ fn npc_use_reach(owner:u64,target:u64,scene:&crate::scene::Scene)->io::Result<(P
     let npc = scene
         .examination_content(owner, target)
         .ok_or_else(|| invalid("NPC is not visible."))?;
-    let distance = player.distance(npc.placement).filter(|d| *d <= 4.0);
+    let mill = npc.entity == crate::windmill::WINDMILL;
+    let reach = if mill { crate::windmill::MILL_REACH } else { 4.0 };
+    let distance = player.distance(npc.placement).filter(|d| *d <= reach);
     let Some(distance) = distance else {
-        return Err(invalid("Move within four metres of the NPC."));
+        return Err(invalid(if mill { "Move closer to the windmill." } else { "Move within four metres of the NPC." }));
     };
     Ok((player,distance))
 }
@@ -2023,6 +2464,95 @@ fn use_npc_dialogue(peer:&mut Peer, owner:u64,target:u64,store:&Store,scene:&cra
     Ok(())
 }
 
+// The quest credit range is distinct from combat XP. Quest credit
+// does not depend on XP sharing or on who has permission to loot the corpse.
+fn share_warder(player:u64,credit:crate::warder_missions::Credit,kill:Option<u64>,
+    groups:&crate::groups::Runtime,active:&BTreeMap<u64,SocketAddr>,peers:&mut BTreeMap<SocketAddr,Peer>,
+    store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,
+    updates:&mut Vec<crate::scene::Delivery>) {
+    use crate::warder_missions::Action;
+    let now=crate::recovered_quests::now();
+    let Some(origin)=scene.player_placement(player) else{return};
+    for member in groups.members(player) {
+        if member==player || !scene.can_observe(member,kill.unwrap_or(player)){continue;}
+        if !scene.player_placement(member).is_some_and(|p|crate::warder_missions::in_credit_range(origin,p)) ||
+            !store.characters.get(&member).is_some_and(|c|c.progression.alive() && credit.eligible(&c.quests,now)){continue;}
+        let Some(peer)=active.get(&member).and_then(|addr|peers.get_mut(addr)) else {continue};
+        if peer.portal.is_some(){continue;}
+        match mission_service(peer,member,Action::Assist(credit),Vec::new().into(),store,scene,metadata) {
+            Ok(events)=>updates.extend(events),
+            Err(e)=>eprintln!("Warder fellowship credit {credit:?} failed for {member}: {e}"),
+        }
+    }
+}
+fn osteth_service(peer:&mut Peer, character:u64, action:crate::osteth::Action, source:Option<u64>, mut service:ServiceCompletion,
+    store:&mut Store, scene:&mut crate::scene::Scene, metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)
+    ->io::Result<Vec<crate::scene::Delivery>> {
+    let saved=&store.characters[&character];
+    let time=crate::recovered_quests::now();
+    let p=crate::osteth::plan(&saved.quests.osteth, &saved.inventory, saved.progression.level().number,
+        saved.creation.as_ref().map_or(1, |r| r.race), action, store.next_item_id()?, time)?;
+    service.osteth=Some((action,time,p.state,source));
+    item_service_transaction_profile(peer,character,&p.items,&p.rewards,service,store,scene,metadata,false,false,None,None,None,None,None,None,None)
+}
+
+fn fail_mist(store:&mut Store, character:u64, now:u64, updates:&mut Vec<crate::scene::Delivery>) -> io::Result<()> {
+    let saved=&store.characters[&character];
+    if !saved.quests.osteth.mist.underway() { return Ok(()); }
+    let before=saved.quests.clone();
+    let account=saved.account.clone();
+    store.osteth_transaction(&account,character,crate::osteth::Action::Fail,now)?;
+    for data in store.characters[&character].quests.updates_since(&before).map_err(other)? {
+        updates.push(crate::scene::Delivery{recipient:character,data:data.into()});
+    }
+    Ok(())
+}
+
+fn lost_wish_service(
+    peer: &mut Peer, character: u64, action: crate::lost_wish::Action, events: Vec<Vec<u8>>,
+    store: &mut Store, scene: &mut crate::scene::Scene,
+    metadata: &BTreeMap<u32, Option<crate::inventory_request::Metadata>>,
+) -> io::Result<Vec<crate::scene::Delivery>> {
+    let saved = &store.characters[&character];
+    let time = crate::recovered_quests::now();
+    let plan = crate::lost_wish::plan(&saved.quests.lost_wish, &saved.inventory, action, store.next_item_id()?, time)?;
+    let service = ServiceCompletion { lost_wish: Some((action, time, plan.state)), ..events.into() };
+    item_service_transaction_profile(peer, character, &plan.items, &plan.rewards, service,
+        store, scene, metadata, false, false, None, None, None, None, None, None, None)
+}
+
+fn mission_service(peer:&mut Peer, character:u64, action:crate::warder_missions::Action, mut service:ServiceCompletion,
+    store:&mut Store, scene:&mut crate::scene::Scene, metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)
+    ->io::Result<Vec<crate::scene::Delivery>> {
+    let saved=&store.characters[&character];
+    let time=crate::recovered_quests::now();
+    let p=crate::warder_missions::plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
+    service.mission=Some((action,time));
+    item_service_transaction_profile(peer,character,&p.items,&p.rewards,service,store,scene,metadata,false,false,None,None,None,None,None,None,None)
+}
+fn mission_interaction(peer:&mut Peer, character:u64, target:u64, offered:Option<u64>, gift:Option<&crate::inventory_request::GiveRequest>,
+    store:&mut Store, scene:&mut crate::scene::Scene, metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>, now:u64)
+    ->io::Result<Vec<crate::scene::Delivery>> {
+    use crate::warder_missions::{self as m,Action};
+    let saved=&store.characters[&character];
+    let mut event=npc_use_completion(character,target,scene)?;
+    let entity=scene.examination_content(character,target).ok_or_else(||invalid("Quest target unavailable."))?.entity;
+    let action=if let Some(id)=offered {
+        if let Some(g)=gift {
+            let item=saved.inventory.items().find(|x|x.id==id && g.owner==character && g.quantity==1 && x.location==crate::inventory::Location::Bag(g.slot))
+                .ok_or_else(||invalid("Give one quest item from its current backpack slot."))?;
+            let info=metadata.get(&item.definition).copied().flatten().ok_or_else(||invalid("Missing quest item metadata."))?;
+            event=g.completion(item.definition,info).map_err(other)?;
+        }
+        if matches!(target,m::LIBRARY|m::ESPER|m::CHEST_INSTANCE){Action::Unlock(target,id)}
+        else {Action::Give(entity,id)}
+    }else if let Some(def)=m::pickup(target).filter(|def|*def==entity){
+        Action::Take(def)
+    }else if target==m::CHEST_INSTANCE && entity==m::CHEST {Action::Open}
+    else{Action::Talk(entity)};
+    peer.admit_npc_dialogue(now)?;
+    mission_service(peer,character,action,vec![event].into(),store,scene,metadata)
+}
 fn notebook_transaction(peer:&mut Peer,character:u64,action:crate::warder_notebook::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
     let saved=&store.characters[&character];let time=crate::recovered_quests::now();
     let plan=crate::warder_notebook::plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
@@ -2034,19 +2564,127 @@ fn use_notebook(peer:&mut Peer,character:u64,target:u64,item:Option<u64>,store:&
     peer.admit_npc_dialogue(now)?;
     let entity=scene.examination_content(character,target).ok_or_else(||invalid("Select the quest recipient."))?.entity;
     use crate::warder_notebook::{Action,SCOUT,CAPTAIN};
+    if entity==SCOUT && item.is_none() && store.characters[&character].quests.missions.claim_for(SCOUT,crate::recovered_quests::now()).is_some() {
+        return mission_service(peer,character,crate::warder_missions::Action::Talk(SCOUT),vec![event].into(),store,scene,metadata);
+    }
     let action=match(entity,item){(SCOUT,None)=>Action::Talk,(SCOUT,Some(i))=>Action::Return(i),(CAPTAIN,None)=>Action::Captain,_=>return Err(invalid("This recipient does not accept that item."))};
     notebook_transaction(peer,character,action,vec![event],store,scene,metadata)
 }
-fn esper_transaction(peer:&mut Peer,character:u64,action:crate::esper_camp::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
-    let saved=&store.characters[&character];let time=crate::recovered_quests::now();
-    let plan=crate::esper_camp::plan(&saved.quests,&saved.inventory,action,store.next_item_id()?,time)?;
-    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,None,None,None,Some((action,time)),None)
+fn teach_cadre_recipes(events: &mut Vec<Vec<u8>>, saved: &crate::store::Character, npc: u64, race: u32) -> io::Result<()> {
+    for recipe in (0x6f001f0f..=0x6f001f14).filter(|&id| crate::esper_camp::recipe_for_race(id,race)) {
+        events.push(crate::crafting::learned_recipe(recipe).map_err(other)?);
+    }
+    events.push(crate::exploration_quests::tell(saved,npc,0x250016b9,0xad7154cd)?);
+    if crate::data_profile::unconverted_7230() {
+        events.push(crate::exploration_quests::tell(saved,npc,0x250016b9,0xad7154ed)?);
+    }
+    Ok(())
 }
-fn windmill_transaction(peer:&mut Peer,character:u64,action:crate::windmill::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
+
+fn esper_transaction(peer:&mut Peer,character:u64,speaker:Option<u64>,action:crate::esper_camp::Action,events:impl Into<ServiceCompletion>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
     let saved=&store.characters[&character];let time=crate::recovered_quests::now();
-    let plan=crate::windmill::plan(&saved.quests,&saved.inventory,&saved.professions,action,store.next_item_id()?,time)?;
-    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,None,None,Some((action,time)),None,None)
+    let plan=crate::esper_camp::current_plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,store.next_item_id()?,time)?;
+    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,None,None,None,Some((action,time,speaker)),None)
 }
+fn windmill_transaction(peer:&mut Peer,character:u64,speaker:Option<u64>,action:crate::windmill::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
+    let saved=&store.characters[&character];let time=crate::recovered_quests::now();
+    let plan=crate::windmill::current_plan(&saved.quests,&saved.inventory,&saved.professions,saved.progression.level().number,action,store.next_item_id()?,time)?;
+    item_service_transaction_profile(peer,character,&plan.items,&plan.rewards,events,store,scene,metadata,false,false,None,None,None,None,Some((action,time,speaker)),None,None)
+}
+fn pump_exchange(peer: &mut Peer, owner: u64, target: u64, gift: Option<&crate::inventory_request::GiveRequest>,
+    store: &mut Store, scene: &mut crate::scene::Scene,
+    metadata: &BTreeMap<u32,Option<crate::inventory_request::Metadata>>, now: u64) -> io::Result<Vec<crate::scene::Delivery>> {
+    use crate::pumping_iron::{self as pump, Action};
+    let saved = &store.characters[&owner];
+    if !saved.progression.alive() || peer.combat { return Err(invalid("Leave combat before repairing the pump.")); }
+    let completion = npc_use_completion(owner,target,scene)?;
+    let recipient = scene.examination_content(owner,target).ok_or_else(||invalid("Pump target unavailable."))?.entity;
+    let time = crate::recovered_quests::now();
+    let first = store.next_item_id()?;
+    let (action,receipt) = if let Some(gift) = gift {
+        let i = saved.inventory.items().find(|i| gift.owner == owner && gift.quantity == 1 && i.id == gift.item &&
+            i.location == crate::inventory::Location::Bag(gift.slot)).ok_or_else(||invalid("Offer one pump quest item from its current slot."))?;
+        let info = metadata.get(&i.definition).copied().flatten().ok_or_else(||invalid("Missing pump gift metadata."))?;
+        (Action::Give {recipient,item:i.id}, gift.give_receipt(i.definition,info,(i.quantity > 1).then_some(first)).map_err(other)?)
+    } else {
+        let action=match recipient {
+            pump::JOMER => Action::Jomer,
+            pump::WELL => Action::Well,
+            pump::FERROUS if target==pump::SITE => Action::Gather,
+            _ => return Err(invalid("Unknown pump quest target.")),
+        };
+        (action,completion)
+    };
+    let p=pump::plan(&saved.quests,&saved.inventory,saved.progression.level().number,action,first,time)?;
+    peer.admit_npc_dialogue(now)?;
+    let mut events=vec![receipt];
+    let after=&p.quests.pump;
+    if matches!(action,Action::Gather) {
+        events.push(script::chat("You collect one Ferrous Pyreal. Return to the Miller of Kehan.",1).map_err(other)?);
+    } else {
+        let (table,key) = match after.phase {
+            1 => (0x250079ea,0x6103e404),
+            2 => (0x250079f0,0xc4ed468e),
+            3 => (0x250016aa,0x19202c96),
+            4 => (0x250016aa,0x658e310e),
+            5 => (0x250016aa,0x8913db98),
+            6 => (0x250079f0,0x60a44a29),
+            7 => (0x250079ea,0x645bab5b),
+            _ => return Err(invalid("Unknown pump quest phase.")),
+        };
+        if recipient == pump::WELL {
+            use ac2_net::protocol::{ScriptMessage,StringInfo};
+            events.push(ScriptMessage::DisplayStringInfo {
+                function:script::CHAT_STRING,kind:1,
+                text:StringInfo {table_id:table,string_id:key,..Default::default()}
+            }.to_broadcast());
+        } else if saved.creation.is_some() {
+            events.push(crate::exploration_quests::tell(saved,target,table,key)?);
+        } else {
+            events.push(script::chat(&after.guidance(),1).map_err(other)?);
+        }
+        if after.phase==7 {events.push(script::quest_xp(0x250079e0,after.xp));}
+        events.extend(p.quests.updates_since(&saved.quests).map_err(other)?);
+    }
+    item_service_transaction_profile(peer,owner,&p.items,&p.rewards,
+        ServiceCompletion {events,corpse:None,bulk:false,osteth:None,lost_wish:None,mission:None,pump:Some((action,time))},
+        store,scene,metadata,false,false,None,None,None,None,None,None,None)
+}
+
+fn give_windmill(peer:&mut Peer, owner:u64, gift:&crate::inventory_request::GiveRequest, store:&mut Store,
+    scene:&mut crate::scene::Scene, metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,
+    encounters:&mut Option<crate::encounters::Encounters>, bootstrap:&mut Option<crate::bootstrap::Bootstrap>,
+    now:u64) -> io::Result<Vec<crate::scene::Delivery>> {
+    use crate::windmill::{Action, MILLER, WINDMILL, STONE, GEAR};
+    let saved = &store.characters[&owner];
+    if gift.owner != owner || peer.combat || !saved.progression.alive() {
+        return Err(invalid("Give quest items while alive and out of combat."));
+    }
+    npc_use_completion(owner,gift.recipient,scene)?;
+    let target = scene.examination_content(owner,gift.recipient).ok_or_else(||invalid("Select the quest recipient."))?;
+    let quantity = u32::try_from(gift.quantity).map_err(|_| invalid("Invalid gift quantity."))?;
+    let item = saved.inventory.items().find(|i| i.id == gift.item && i.location == crate::inventory::Location::Bag(gift.slot)
+        && quantity > 0 && quantity <= i.quantity).ok_or_else(||invalid("The gift is no longer in the selected backpack slot."))?;
+    let data = metadata.get(&item.definition).copied().flatten().ok_or_else(||invalid("Missing windmill item metadata."))?;
+    let action = match (target.entity,item.definition) {
+        (MILLER,crate::windmill::MAP) if quantity == 1 => {
+            if saved.quests.windmill.phase != 1 || !saved.quests.windmill.active(crate::recovered_quests::now()) ||
+                !saved.professions.1.jobs.get(&item.id).is_some_and(|job| job.definition == crate::windmill::MAP && job.point.is_none()) {
+                return Err(invalid("Bring the Miller an unused map for the current survey."));
+            }
+            peer.admit_npc_dialogue(now)?;
+            return portal::miller_survey(peer, gift, data, store, scene, encounters, bootstrap, now);
+        }
+        (MILLER,STONE) => Action::GiveStone {item:item.id,quantity},
+        (WINDMILL,GEAR) if quantity==1 => Action::Gear(item.id),
+        _ => return Err(invalid("Give Stone to the Miller and the Massive Gear to the Windmill.")),
+    };
+    let split = if quantity < item.quantity { Some(store.next_item_id()?) } else { None };
+    let receipt = gift.give_receipt(item.definition,data,split).map_err(other)?;
+    peer.admit_npc_dialogue(now)?;
+    windmill_transaction(peer,owner,Some(gift.recipient),action,vec![receipt],store,scene,metadata)
+}
+
 fn use_windmill(peer:&mut Peer,owner:u64,target:u64,item:Option<u64>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,now:u64)->io::Result<Vec<crate::scene::Delivery>> {
     use crate::windmill::{Action,MILLER,WARDER,WINDMILL};
     if peer.combat || !store.characters[&owner].progression.alive() {return Err(invalid("Speak and exchange quest items while alive and out of combat."));}
@@ -2055,13 +2693,25 @@ fn use_windmill(peer:&mut Peer,owner:u64,target:u64,item:Option<u64>,store:&mut 
     let npc=scene.examination_content(owner,target).ok_or_else(||invalid("Select the quest recipient."))?;
     let action=match(npc.entity,item){
         (MILLER,Some(id))=>Action::Stone(id),
+        (MILLER,None) if crate::data_profile::unconverted_7230() => Action::TeachMap,
         (MILLER,None)=>Action::Talk,
         (WINDMILL,Some(id))=>Action::Gear(id),
         (WARDER,None)=>Action::Warder,
-        (WINDMILL,None)=>{peer.queue_ordered_batch(vec![event,crate::interaction::dialogue("Windmill","The drive gear is missing. Select this Windmill and use the Massive Gear supplied by the Miller of Kehan.").map_err(other)?])?;return Ok(vec![]);},
+        (WINDMILL,None)=>{
+            let quest = &store.characters[&owner].quests.windmill;
+            let text = if quest.phase == 4 && quest.active(crate::recovered_quests::now()) {
+                "The new gear is in place. Return to the Miller of Kehan."
+            } else if quest.phase == 5 {
+                "You repaired the windmill."
+            } else {
+                "The drive gear is missing. Give this Windmill the Massive Gear supplied by the Miller of Kehan."
+            };
+            peer.queue_ordered_batch(vec![event,crate::interaction::dialogue("Windmill",text).map_err(other)?])?;
+            return Ok(vec![]);
+        },
         _=>return Err(invalid("This recipient does not accept that item.")),
     };
-    windmill_transaction(peer,owner,action,vec![event],store,scene,metadata)
+    windmill_transaction(peer,owner,Some(target),action,vec![event],store,scene,metadata)
 }
 
 fn nature_material_transaction(peer:&mut Peer,character:u64,action:crate::nature_gathering::Action,events:Vec<Vec<u8>>,store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<Vec<crate::scene::Delivery>> {
@@ -2288,7 +2938,19 @@ fn use_gathering(peer:&mut Peer,character:u64,item:u64,target:u64,store:&mut Sto
         let j=saved.professions.1.jobs.get(&item).ok_or_else(||invalid("This map has no active survey. Create a new map from the Surveying profession."))?;
         let mut point=scene.player_placement(character).ok_or_else(||invalid("Enter the world before surveying."))?;
         let radius=h::map(map_item.definition).unwrap().radius as f32;
-        if !j.distance(point).is_some_and(|d|d<=radius){return Err(invalid(&j.guidance()))}
+        if map_item.definition == crate::windmill::MAP {
+            if !saved.quests.windmill.active(time) || saved.quests.windmill.phase != 1 || j.point.is_some() {
+                return Err(invalid("Return to the Miller for an active survey map."));
+            }
+            let distance = j.distance(point).ok_or_else(|| invalid("Use the Miller's Map outdoors."))?;
+            if distance > radius {
+                let bearing = crate::windmill::Bearing::new(item,point,distance);
+                peer.queue_ordered_batch(bearing.messages(peer.mill_bearing))?;
+                peer.mill_bearing = Some(bearing);
+                peer.last_inventory_ms = Some(now_ms);
+                return Ok(Vec::new());
+            }
+        } else if !j.distance(point).is_some_and(|d|d<=radius){return Err(invalid(&j.guidance()))}
         let geometry=geometry.ok_or_else(||invalid("Surveying requires native world geometry."))?;
         if !geometry.contact(point)||!geometry.dry_ground(point){return Err(invalid("Stand on dry, solid ground at the survey site."))}
         // Place beside the finder on reachable ground, never through the player.
@@ -2302,7 +2964,7 @@ fn use_gathering(peer:&mut Peer,character:u64,item:u64,target:u64,store:&mut Sto
         let change=p::Change{skill:h::SURVEY,xp:0,time,raise:false,activity:Some(h::Activity::Locate{item,point:[point.cell,point.coordinates[0].to_bits(),point.coordinates[1].to_bits(),point.coordinates[2].to_bits()]})};
         let events=vec![script::chat("Deposit found. Select it and use the appropriate gathering tool. It can be harvested three times.",1).map_err(other)?];
         let mut updates=if map_item.definition==crate::windmill::MAP {
-            windmill_transaction(peer,character,crate::windmill::Action::Locate{item,point:[point.cell,point.coordinates[0].to_bits(),point.coordinates[1].to_bits(),point.coordinates[2].to_bits()]},events,store,scene,metadata)?
+            windmill_transaction(peer,character,None,crate::windmill::Action::Locate{item,point:[point.cell,point.coordinates[0].to_bits(),point.coordinates[1].to_bits(),point.coordinates[2].to_bits()]},events,store,scene,metadata)?
         }else{item_service_transaction_profile(peer,character,&[Command::ConsumeDense{item}],&[],events,store,scene,metadata,false,false,None,Some(&change),None,None,None,None,None)?};
         updates.extend(scene.insert_content_live(object,true)?);peer.last_inventory_ms=Some(now_ms);return Ok(updates);
     }
@@ -2351,6 +3013,45 @@ fn craft_item(
     }
     let saved = &store.characters[&character];
     if !scene.can_observe(character,character)||!saved.progression.alive()||peer.combat{return Err(invalid("Crafting requires a ready living player in peace mode."))}
+    if crate::lessons::requires_lesson(request.recipe) && !saved.quests.osteth.lessons.recipes().contains(&request.recipe) {
+        return Err(invalid("Learn this recipe from a trainer in Shoushi."));
+    }
+    if matches!(request.recipe, crate::lost_wish::ANTIDOTE | crate::lost_wish::PATTERN)
+        || crate::lost_wish::SADDLES.contains(&request.recipe) {
+        let action = crate::lost_wish::Action::execute(request)?;
+        let events = vec![crate::crafting::completed(request.recipe, true).map_err(other)?];
+        let updates = lost_wish_service(peer, character, action, events, store, scene, metadata)?;
+        peer.last_inventory_ms = Some(now);
+        return Ok(updates);
+    }
+    if request.recipe == islands::ASSEMBLE {
+        if !crate::data_profile::unconverted_7230() || request.spinner!=0
+            || !request.ingredients.keys().copied().eq(1..=5) {
+            return Err(invalid("Ben Ten's Tachi requires all five relics."));
+        }
+        let ids=std::array::from_fn(|i|request.ingredients[&(i as u32+1)]);
+        let action=crate::osteth::Action::Lesson(crate::lessons::Action::AssembleTachi(ids));
+        let events=vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
+        let updates=osteth_service(peer,character,action,None,events.into(),store,scene,metadata)?;
+        peer.last_inventory_ms=Some(now);
+        return Ok(updates);
+    }
+    if request.recipe == crate::warder_missions::RECIPE {
+        if request.spinner!=0 || !request.ingredients.keys().copied().eq(1..=3) {return Err(invalid("Fuse exactly three different seal fragments."));}
+        let ids=[request.ingredients[&1],request.ingredients[&2],request.ingredients[&3]];
+        let events=vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
+        let updates=mission_service(peer,character,crate::warder_missions::Action::Fuse(ids),events.into(),store,scene,metadata)?;
+        peer.last_inventory_ms=Some(now);return Ok(updates);
+    }
+    if request.recipe == crate::windmill::MAP_RECIPE {
+        if request.primary != 0 || !request.ingredients.is_empty() || request.spinner != 0 {
+            return Err(invalid("The Miller's Map requires an empty recipe."));
+        }
+        let events = vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
+        let updates = windmill_transaction(peer,character,None,crate::windmill::Action::CraftMap,events,store,scene,metadata)?;
+        peer.last_inventory_ms=Some(now);
+        return Ok(updates);
+    }
     if request.recipe==crate::nature_gathering::RECIPE {
         let action=crate::nature_gathering::craft_action(request)?;
         let events=vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
@@ -2358,16 +3059,24 @@ fn craft_item(
         peer.last_inventory_ms=Some(now);return Ok(updates);
     }
     if crate::esper_camp::recipe(request.recipe) {
+        if !crate::esper_camp::recipe_for_race(request.recipe, saved.creation.as_ref().map_or(1, |r| r.race)) {
+            return Err(invalid("The Warder teaches only weapons for your race."));
+        }
         if request.spinner!=0||request.ingredients.len()!=1||request.ingredients.get(&1)!=Some(&request.primary){return Err(invalid("Cadre Slayer crafting needs one Bone ingredient slot and no quality override."));}
         let action=crate::esper_camp::Action::Craft{recipe:request.recipe,primary:request.primary};
         let events=vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
-        let updates=esper_transaction(peer,character,action,events,store,scene,metadata)?;
+        let updates=esper_transaction(peer,character,None,action,events,store,scene,metadata)?;
         peer.last_inventory_ms=Some(now);return Ok(updates);
     }
     if request.recipe==crate::arwic_mines::RECIPE {
-        if request.spinner!=0 || request.ingredients.len()!=1 || request.ingredients.get(&1)!=Some(&request.primary) {return Err(invalid("The Arwic Mines recipe needs one Iron ingredient slot and no quality override."));}
+        let iron = request.ingredients.get(&1).copied()
+            .filter(|_| request.spinner == 0 && request.ingredients.len() == 1)
+            .ok_or_else(|| invalid("The Arwic Mines recipe needs one Iron ingredient slot and no quality override."))?;
+        if request.primary != iron && crate::arwic_mines::owned(&saved.inventory, crate::arwic_mines::HAMMER) != Some(request.primary) {
+            return Err(invalid("The crafting helper must be your Crude Flat Hammer or the selected Iron."));
+        }
         let events=vec![crate::crafting::completed(request.recipe,true).map_err(other)?];
-        let updates=arwic_exchange(peer,character,crate::arwic_mines::Action::Craft(request.primary),events,store,scene,metadata)?;
+        let updates=arwic_exchange(peer,character,None,crate::arwic_mines::Action::Craft(iron),events,store,scene,metadata)?;
         peer.last_inventory_ms=Some(now);return Ok(updates);
     }
     if crate::crafting::recipe(request.recipe).is_none() {
@@ -2381,6 +3090,9 @@ fn craft_item(
         let next=saved.professions.apply(&plan.change)?;
         let gained=next.get(plan.change.skill).available.saturating_sub(saved.professions.get(plan.change.skill).available);
         let mut events=vec![crate::crafting::completed(request.recipe,plan.success).map_err(other)?,crate::crafting::skill_update(plan.change.skill,&next).map_err(other)?,script::chat(&format!("{} {}. Gained {gained} crafting XP.",if plan.success{"Crafted"}else{"Failed to craft"},plan.name),1).map_err(other)?];
+        if matches!(request.recipe, 0x6f005c64 | 0x6f005c65) {
+            events.insert(0,script::extraction_notice(request.recipe==0x6f005c65,plan.success).map_err(other)?);
+        }
         if let Some(crate::harvesting::Activity::Survey{item,..})=&plan.change.activity {events.push(script::chat(&next.1.jobs[item].guidance(),1).map_err(other)?);}
         let costs=if plan.gold==0{vec![]}else{vec![crate::progression::Command::SpendGold(plan.gold)]};
         let updates=item_service_transaction_profile(peer,character,&plan.items,&costs,events,store,scene,metadata,false,false,None,Some(&plan.change),None,None,None,None,None)?;
@@ -2410,18 +3122,109 @@ fn check_key_take(book: &crate::quests::Book, catalog: &crate::loot::Catalog, de
     }
 }
 
+fn open_order_cache(peer:&mut Peer,character:u64,site:&crate::order_cache::Site,key:u64,loot:&mut crate::loot::Loot,
+    store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,now:u64)
+    ->io::Result<Vec<crate::scene::Delivery>> {
+    use crate::warder_missions::Action;
+    let container=site.0;
+    if !scene.examination_content(character,container).is_some_and(|o|o.entity==site.2) {
+        return Err(invalid("Order Cache unavailable."));
+    }
+    let receipt=npc_use_completion(character,container,scene)?;
+    // A wrong key must not consume RNG or reserve a cache.
+    let saved=&store.characters[&character];
+    crate::warder_missions::plan(&saved.quests,&saved.inventory,saved.progression.level().number,
+        Action::Unlock(container,key),store.next_item_id()?,crate::recovered_quests::now())?;
+    let items=loot.prepare_order_cache(site,character,now)?;
+    let result=(|| {
+        let ids=items.iter().map(|i|i.id).collect::<Vec<_>>();
+        let mut events=vec![receipt,crate::loot::opened_items(container,&ids).map_err(other)?];
+        for item in items {events.push(world::create_inventory_item(&item,container,1).map_err(other)?);}
+        mission_service(peer,character,Action::Unlock(container,key),events.into(),store,scene,metadata)
+    })();
+    if result.is_err(){loot.remove(container);}
+    result
+}
 fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:&mut crate::loot::Loot,
     store:&mut Store,scene:&mut crate::scene::Scene,metadata:&BTreeMap<u32,Option<crate::inventory_request::Metadata>>,now:u64)
     ->io::Result<Vec<crate::scene::Delivery>> {
     use crate::loot::Request;
     let container=match request {Request::Open(id)|Request::Close(id)=>id,Request::Take{container,..}|Request::Transmute{container,..}=>container};
     if matches!(request,Request::Close(_)){
+        if container==crate::warder_missions::CHEST_INSTANCE {peer.potion_view=None;}
+        if container==islands::CHEST_INSTANCE {peer.book_view=None;}
+        if crate::order_cache::site(container).is_some() && loot.get(container,character,now).is_some(){loot.remove(container);}
         peer.queue_ordered_batch(vec![crate::loot::closed(container).map_err(other)?])?;return scene.close_chest(character,Some(container));
     }
     if !store.characters[&character].progression.alive() || !scene.combat_distance(character,container).is_some_and(|d|d<=4.) {
         return Err(invalid("Move within four meters of the defeated creature to loot it."));
     }
-    if let Some(crate::services::Service::Chest{locked,..})=scene.examination_content(character,container).and_then(|o|o.service) {
+    // The recorded chest has a separate unlock, Use and pickup. Each
+    // opener has their own temporary child and cannot withdraw another's.
+    if container == islands::CHEST_INSTANCE {
+        let saved = &store.characters[&character];
+        if !scene.examination_content(character,container).is_some_and(|o|o.entity==islands::CHEST)
+            || !islands::unlocked(&saved.quests.osteth.lessons,crate::recovered_quests::now()) {
+            return Err(invalid("Use the Battered Key on the Battered Chest first."));
+        }
+        match request {
+            Request::Open(_) => {
+                let id=peer.book_view.filter(|v|v.0==character).map_or_else(||loot.transient_id(),|v|v.1);
+                let book=islands::item(islands::BOOK,id,0);
+                peer.queue_ordered_batch(vec![crate::loot::opened_items(container,&[id]).map_err(other)?,
+                    world::create_inventory_item(&book,container,1).map_err(other)?])?;
+                peer.book_view=Some((character,id));
+                return Ok(Vec::new());
+            }
+            Request::Take{player,item,profile,..} if player==character => {
+                let (_,id)=peer.book_view.filter(|v|v.0==player && item.is_none_or(|i|i==v.1))
+                    .ok_or_else(||invalid("Open the Battered Chest first."))?;
+                let mut events=vec![world::destroy_inventory_item(id,1)];
+                if item.is_none(){events.push(crate::loot::bulk_done(profile,container,player,&[id],&[],None,Default::default()).map_err(other)?);}
+                events.push(crate::loot::closed(container).map_err(other)?);
+                let service=ServiceCompletion{events,corpse:Some(crate::item_services::CorpseSource{container,item:id,slot:0}),bulk:item.is_none(),osteth:None,lost_wish:None,mission:None,pump:None};
+                let action=crate::osteth::Action::Lesson(crate::lessons::Action::IslandTake(islands::BOOK));
+                let updates=osteth_service(peer,character,action,None,service,store,scene,metadata)?;
+                peer.book_view=None;
+                return Ok(updates);
+            }
+            _ => return Err(invalid("The Mysterious Book cannot be transmuted.")),
+        }
+    }
+    if container==crate::warder_missions::CHEST_INSTANCE {
+        use crate::warder_missions as m;
+        let saved=&store.characters[&character];
+        let t=crate::recovered_quests::now();
+        if !scene.examination_content(character,container).is_some_and(|o|o.entity==m::CHEST) ||
+            saved.quests.missions.phase(m::RAID,t)!=3 || saved.quests.missions.unlocked_until<=t {
+            return Err(invalid("Use the Drudge Potion Chest Key on this chest first."));
+        }
+        match request {
+            Request::Open(_) => {
+                let id=peer.potion_view.filter(|v|v.0==character).map_or_else(||loot.transient_id(),|v|v.1);
+                let item=m::item(m::POTION,id,0);
+                peer.queue_ordered_batch(vec![crate::loot::opened_items(container,&[id]).map_err(other)?,
+                    world::create_inventory_item(&item,container,1).map_err(other)?])?;
+                peer.potion_view=Some((character,id));
+                return Ok(Vec::new());
+            }
+            Request::Take{player,item,profile,..} if player==character=>{
+                let (_,id)=peer.potion_view.filter(|v|v.0==player && item.is_none_or(|i|i==v.1))
+                    .ok_or_else(||invalid("Open the Drudge Potion Chest before taking the potion."))?;
+                let mut events=vec![world::destroy_inventory_item(id,1)];
+                if item.is_none(){events.push(crate::loot::bulk_done(profile,container,player,&[id],&[],None,Default::default()).map_err(other)?);}
+                events.push(crate::loot::closed(container).map_err(other)?);
+                let service=ServiceCompletion{events,corpse:Some(crate::item_services::CorpseSource{container,item:id,slot:0}),bulk:item.is_none(),osteth:None,lost_wish:None,mission:None,pump:None};
+                let updates=mission_service(peer,character,m::Action::Open,service,store,scene,metadata)?;
+                peer.potion_view=None;
+                return Ok(updates);
+            }
+            _=>return Err(invalid("This chest contains a quest potion.")),
+        }
+    }
+    if crate::order_cache::site(container).is_some() {
+        if loot.get(container,character,now).is_none(){return Err(invalid("Use an Emblem of Order to open the Order Cache."));}
+    } else if let Some(crate::services::Service::Chest{locked,..})=scene.examination_content(character,container).and_then(|o|o.service) {
         if locked{return Err(invalid("This chest requires a key or quest condition."));}
         if matches!(request,Request::Open(_)) {
             let contents=store.chests.get(&container).map_or(&[][..],Vec::as_slice);
@@ -2447,14 +3250,14 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
         peer.queue_ordered_batch(events)?;
         return scene.close_chest(character,None);
     }
-    if let Request::Transmute{player,..}=request {
+    if let Request::Transmute{player,profile,..}=request {
         if player!=character{return Err(invalid("Loot request does not match this container."));}
         if pending.is_empty() {return Err(invalid("No items in this container can be transmuted."));}
-        let (sales,total,status)=loot.catalog.transmute_items(&pending)?;
+        let (sales,total,status)=loot.catalog.transmute_loot(&reward.prices,&pending)?;
         let taken:Vec<_>=sales.iter().map(|&(id,_)|id).collect();
         let remaining=pending.iter().filter(|i|!taken.contains(&i.id)).map(|i|i.id).collect::<Vec<_>>();
         let mut completion=transmute_events(character,container,&pending,&sales,&saved.progression,metadata)?;
-        completion.push(crate::loot::bulk_done(container,player,&taken,&remaining,Some(total),status).map_err(other)?);
+        completion.push(crate::loot::bulk_done(profile, container,player,&taken,&remaining,Some(total),status).map_err(other)?);
         completion.push(crate::ui::backpack_contents(&saved.inventory).map_err(other)?);
         peer.validate_scene_batch(&completion)?;
         if total>0 {store.progression_command(&peer.session.account,character,crate::progression::Command::AwardGold(total))?;}
@@ -2462,13 +3265,20 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
         peer.queue_ordered_batch(completion)?;
         return Ok(Vec::new());
     }
-    let Request::Take{player,item,..}=request else {unreachable!()};
+    let Request::Take{player,item,profile,..}=request else {unreachable!()};
     if player!=character || item.is_some_and(|id|!pending.iter().any(|i|i.id==id)){return Err(invalid("Loot request does not match this container."));}
     if pending.is_empty(){return Err(invalid("This container is empty."));}
     let quest_now = crate::recovered_quests::now();
     let mut take = Vec::new();
     let mut withheld = None;
     for candidate in pending.iter().filter(|i|item.is_none_or(|id|id==i.id)) {
+        if matches!(candidate.definition,crate::sundering::HEART | crate::sundering::EYE) {
+            let source=if candidate.definition==crate::sundering::HEART {crate::sundering::GRUB} else {crate::sundering::WORKER};
+            if crate::sundering::drop(&saved.quests,&saved.inventory,source)!=Some(candidate.definition) {
+                withheld=Some(invalid("You already hold that item or no longer need it."));
+                continue;
+            }
+        }
         if matches!(candidate.definition,crate::shelter::TOOL|crate::shelter::GLYPH) {
             let entity = if candidate.definition==crate::shelter::TOOL {crate::shelter::DIGGER} else {crate::shelter::SENTINEL};
             if crate::shelter::drop(&saved.quests,&saved.inventory,entity)!=Some(candidate.definition) {
@@ -2476,10 +3286,29 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
                 continue;
             }
         }
+        if crate::lessons::trophy(candidate.definition) && reward.quest_run.is_some() &&
+            (reward.owner!=character || reward.quest_run!=saved.quests.osteth.lessons.active_drop(candidate.definition,quest_now)) {
+            withheld=Some(invalid("That trophy belongs to a different assignment."));continue;
+        }
+        if crate::osteth::ingredient(candidate.definition) && reward.quest_run.is_some() &&
+            (reward.owner!=character || reward.quest_run!=Some(saved.quests.osteth.brew.started)
+                || !saved.quests.osteth.brew.can_claim(candidate.definition,quest_now)) {
+            withheld=Some(invalid("That ingredient is not needed for your current batch."));
+            continue;
+        }
+        if candidate.definition == crate::esper_camp::BONE &&
+            (reward.quest_run != Some(saved.quests.esper.started) || !saved.quests.esper.can_loot(&saved.inventory,quest_now)) {
+            withheld = Some(invalid("This bone needs the active camp quest that produced it."));
+            continue;
+        }
         if candidate.definition == crate::slavetaker::HEAD && reward.quest_run.is_some()
             && crate::slavetaker::drop_run(&saved.quests.recovered,&saved.inventory,quest_now) != reward.quest_run {
             withheld = Some(invalid("This head belongs to a different Slavetaker hunt."));
             continue;
+        }
+        if candidate.definition==crate::warder_missions::KEY && (reward.quest_run.is_none() ||
+            saved.quests.missions.key_run(quest_now)!=reward.quest_run || reward.owner!=character) {
+            withheld=Some(invalid("This key belongs to another Potion Raid."));continue;
         }
         if candidate.definition == crate::omishan_collection::RAWHIDE {
             let run = crate::omishan_collection::drop_run(&saved.quests.recovered,&saved.inventory,quest_now);
@@ -2487,6 +3316,14 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
                 withheld = Some(invalid("This rawhide requires the hunt that produced it."));
                 continue;
             }
+        }
+        if candidate.definition==islands::NEST && !islands::can_take_sting(&saved.quests.osteth.lessons,&saved.inventory,quest_now) {
+            withheld=Some(invalid("Speak to Rekemeua. You can collect The Exultant Sting once during the quest."));
+            continue;
+        }
+        if candidate.definition==islands::AMULET && saved.inventory.items().any(|i|i.definition==islands::AMULET) {
+            withheld=Some(invalid("You already have the Ancient Temple Amulet."));
+            continue;
         }
         match check_key_take(&saved.quests, &loot.catalog, candidate.definition, quest_now) {
             Ok(()) => take.push(candidate),
@@ -2506,7 +3343,7 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
     if take.is_empty() && full {
         let left=pending.iter().map(|i|i.id).collect::<Vec<_>>();
         let mut receipts=full_backpack_moves(character,container,&pending,&rejected,metadata)?;
-        receipts.push(crate::loot::bulk_done(container,player,&[],&left,None,status).map_err(other)?);
+        receipts.push(crate::loot::bulk_done(profile, container,player,&[],&left,None,status).map_err(other)?);
         peer.queue_ordered_batch(receipts)?;
         return Ok(Vec::new());
     }
@@ -2528,23 +3365,38 @@ fn corpse_action(peer:&mut Peer,character:u64,request:crate::loot::Request,loot:
         } else if taken.len()==count {
             let left_items:Vec<_>=current.items.iter().filter(|i|i.id!=pending.id).cloned().collect();
             completion.extend(full_backpack_moves(character,container,&left_items,&rejected,metadata)?);
-            completion.push(crate::loot::bulk_done(container,player,&taken,&remaining,None,status).map_err(other)?);
+            completion.push(crate::loot::bulk_done(profile, container,player,&taken,&remaining,None,status).map_err(other)?);
         }
         // Each item is journaled before it leaves the corpse. A full bag or a
         // failed transaction retains every item that was not granted.
-        if pending.definition==crate::slavetaker::HEAD && loot.get(container,character,now).is_some_and(|r|r.quest_run.is_some()) {
+        if islands::trophy(pending.definition) || (pending.definition==islands::NOTE && loot.get(container,character,now).is_some_and(|r|r.quest_run.is_some())) {
+            let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
+            let action=crate::osteth::Action::Lesson(crate::lessons::Action::IslandTake(pending.definition));
+            updates.extend(osteth_service(peer,character,action,None,
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none(),pump:None,osteth:None,lost_wish:None,mission:None},store,scene,metadata)?);
+        } else if crate::osteth::ingredient(pending.definition) && loot.get(container,character,now).is_some_and(|r|r.quest_run.is_some()) {
+            let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
+            updates.extend(osteth_service(peer,character,crate::osteth::Action::Take(pending.definition),None,
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none(),pump:None,osteth:None,lost_wish:None,mission:None},store,scene,metadata)?);
+        } else if pending.definition==crate::slavetaker::HEAD && loot.get(container,character,now).is_some_and(|r|r.quest_run.is_some()) {
             updates.extend(recovered_item_exchange(peer,character,crate::slavetaker::BURUN,None,completion,store,scene,metadata)?);
         } else if pending.definition==crate::arwic_mines::HAMMER {
-            updates.extend(arwic_exchange(peer,character,crate::arwic_mines::Action::Hammer,completion,store,scene,metadata)?);
+            updates.extend(arwic_exchange(peer,character,None,crate::arwic_mines::Action::Hammer,completion,store,scene,metadata)?);
+        } else if pending.definition==crate::warder_missions::KEY || crate::warder_missions::PARTS.contains(&pending.definition) {
+            let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
+            updates.extend(mission_service(peer,character,crate::warder_missions::Action::Take(pending.definition),
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none(),pump:None,osteth:None,lost_wish:None,mission:None},store,scene,metadata)?);
         } else if pending.definition==crate::warder_notebook::NOTEBOOK {
             if loot.get(container,character,now).and_then(|r|r.quest_run)!=Some(store.characters[&character].quests.notebook.started){return Err(invalid("This notebook belongs to an earlier quest attempt. Defeat another Bandit."));}
             updates.extend(notebook_transaction(peer,character,crate::warder_notebook::Action::Take,completion,store,scene,metadata)?);
         } else if pending.definition==crate::esper_camp::BONE {
-            updates.extend(esper_transaction(peer,character,crate::esper_camp::Action::Bone,completion,store,scene,metadata)?);
+            let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
+            updates.extend(esper_transaction(peer,character,None,crate::esper_camp::Action::Bone,
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none(),osteth:None,lost_wish:None,mission:None,pump:None},store,scene,metadata)?);
         } else {
             let corpse=crate::item_services::CorpseSource{container,item:pending.id,slot:source_slot as u32};
             updates.extend(item_service_transaction_profile(peer,character,&[crate::inventory::Command::Grant(owned)],&[],
-                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none()},store,scene,metadata,false,false,None,None,None,None,None,None,None)?);
+                ServiceCompletion{events:completion,corpse:Some(corpse),bulk:item.is_none(),osteth:None,lost_wish:None,mission:None,pump:None},store,scene,metadata,false,false,None,None,None,None,None,None,None)?);
         }
         loot.claimed(container,pending.id);
     }
@@ -2648,11 +3500,11 @@ fn placed_chest_bulk(
     catalog: &crate::loot::Catalog,
 ) -> io::Result<Vec<crate::scene::Delivery>> {
     use crate::loot::{BulkStatus, Request};
-    let (player, transmute) = match request {
+    let (player, transmute, profile) = match request {
         Request::Take {
-            player, item: None, ..
-        } => (player, false),
-        Request::Transmute { player, .. } => (player, true),
+            player, item: None, profile, ..
+        } => (player, false, profile),
+        Request::Transmute { player, profile, .. } => (player, true, profile),
         _ => return Err(invalid("Unsupported chest action.")),
     };
     if player != character {
@@ -2666,7 +3518,7 @@ fn placed_chest_bulk(
         };
         let left = contents.iter().map(|item| item.id).collect::<Vec<_>>();
         peer.queue_ordered_batch(vec![
-            crate::loot::bulk_done(chest, character, &[], &left, transmute.then_some(0), status)
+            crate::loot::bulk_done(profile, chest, character, &[], &left, transmute.then_some(0), status)
                 .map_err(other)?,
         ])?;
         return Ok(Vec::new());
@@ -2772,7 +3624,7 @@ fn placed_chest_bulk(
             .map_err(other)?,
     );
     personal
-        .push(crate::loot::bulk_done(chest, character, &ids, &left, gold, status).map_err(other)?);
+        .push(crate::loot::bulk_done(profile, chest, character, &ids, &left, gold, status).map_err(other)?);
     if transmute {
         personal.push(crate::ui::backpack_contents(&transfer.bag).map_err(other)?);
     }
@@ -3041,7 +3893,7 @@ fn pickup_ground_item(peer:&mut Peer,character:u64,id:u64,store:&mut Store,scene
     let instance=scene.admit_inventory_grant(character,item.id).map_err(other)?;
     let mut events=vec![world::create_inventory_item(&item,character,instance).map_err(other)?,
         crate::item_services::acquired(character,&item,info).map_err(other)?];
-    if matches!(item.definition,crate::shelter::TOOL|crate::shelter::GLYPH) {
+    if matches!(item.definition,crate::shelter::TOOL|crate::shelter::GLYPH|crate::sundering::HEART|crate::sundering::EYE) {
         let saved=&store.characters[&character];
         let after=saved.inventory.apply(&crate::inventory::Command::Grant(item.clone())).map_err(other)?;
         events.extend(saved.quests.shelter_inventory_update(&saved.inventory,&after).map_err(other)?);
@@ -3118,6 +3970,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
             "UI initialization requires build-7148 or 7230 game data (--game-data)",
         ));
     }
+    let mut esper_story: Option<Arc<[u8]>> = None;
+    let mut sundering_story: Option<Arc<[u8]>> = None;
+    let mut drudge = None;
     let mut inventory_metadata = BTreeMap::new();
     let mut merchant_catalog = None;
     if (config.lifestones || config.portals) && !config.initialize_ui {
@@ -3140,6 +3995,11 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
         crate::skill_presentation::validate_assets(&mut portal)?;
         crate::emotes::validate_assets(&mut portal)?;
         crate::quests::validate_assets(&mut portal)?;
+        drudge = Some(crate::drudge::Intro::load(&mut portal)?);
+        if config.portals {
+            esper_story = Some(crate::ui::esper_story(&portal.read(0x70001a86)?)?.into());
+            sundering_story = Some(crate::ui::sundering_story(&portal.read(0x70001a87)?)?.into());
+        }
         if unreal {
             crate::ui::validate_inventory_wlib(&wlib).map_err(other)?;
             let potion = crate::item_services::validate_potion(&mut portal)?;
@@ -3169,8 +4029,31 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                 let mut locale = crate::dat::Dat::open(directory.join("local_English.dat"))?;
                 locale.read(0x25000014)?;
             }
+            if config.initialize_ui {
+                for (definition,metadata) in crate::shelter::validate(&mut portal)?.into_iter()
+                    .chain(crate::arwic_mines::validate(&mut portal)?)
+                    .chain(crate::windmill::validate(&mut portal)?)
+                    .chain(crate::esper_camp::validate(&mut portal)?)
+                    .chain(crate::slavetaker::validate(&mut portal)?)
+                    .chain(crate::warder_missions::validate(&mut portal)?)
+                    .chain(crate::warder_notebook::validate(&mut portal)?)
+                    .chain(crate::pumping_iron::validate(&mut portal)?)
+                    .chain(crate::nature_exchanges::validate(&mut portal)?) {
+                    inventory_metadata.insert(definition,Some(metadata));
+                }
+                for (definition, metadata) in crate::lessons::metadata(&mut portal)? {
+                    inventory_metadata.entry(definition).or_default().get_or_insert(metadata);
+                }
+                for (definition, metadata) in crate::osteth::metadata(&mut portal)?.into_iter().chain(crate::apparel::opal_metadata(&mut portal)?) {
+                    inventory_metadata.insert(definition,Some(metadata));
+                }
+                for (definition, visual) in crate::lost_wish::ITEMS {
+                    portal.read(visual)?;
+                    inventory_metadata.insert(definition, Some(crate::inventory_request::Metadata::load(&mut portal,definition)?));
+                }
+            }
             if unreal_gameplay {
-                for (definition,metadata) in crate::shelter::validate(&mut portal)?.into_iter().chain(crate::apparel::validate(&mut portal)?).chain(crate::arwic_mines::validate(&mut portal)?).chain(crate::nature_exchanges::validate(&mut portal)?).chain(crate::windmill::validate(&mut portal)?).chain(crate::esper_camp::validate(&mut portal)?).chain(crate::warder_notebook::validate(&mut portal)?).chain(crate::omishan_collection::validate(&mut portal)?).chain(crate::slavetaker::validate(&mut portal)?) {inventory_metadata.insert(definition,Some(metadata));}
+                for (definition,metadata) in crate::apparel::validate(&mut portal)?.into_iter().chain(crate::omishan_collection::validate(&mut portal)?) {inventory_metadata.insert(definition,Some(metadata));}
                 let report=crate::recovered_quests::report();
                 inventory_metadata.insert(report,Some(crate::inventory_request::Metadata::load(&mut portal,report)?));
                 inventory_metadata.insert(crate::recovered_quests::BAG,Some(crate::recovered_quests::delivery_metadata(&mut portal)?));
@@ -3305,6 +4188,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
         let mut portal=crate::dat::Dat::open(config.game_data.as_ref().unwrap().join("portal.dat"))?;
         corpse_loot.catalog=crate::loot::Catalog::load_with_rules(&mut portal,&mut inventory_metadata,&world_rules)?;
         corpse_loot.catalog.load_transmutation(config.game_data.as_ref().unwrap(),inventory_metadata.keys().copied())?;
+    } else if config.initialize_ui && crate::warder_missions::PARTS.iter().all(|id|inventory_metadata.get(id).is_some_and(Option::is_some)) {
+        corpse_loot.catalog.trophies.quest_fragments()?;
+        corpse_loot.catalog.load_cache(config.game_data.as_ref().unwrap(),&mut inventory_metadata)?;
     }
     let mut encounters = config
         .encounters
@@ -3392,6 +4278,35 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
     println!("Native world clock: {:.3} seconds; persistent origin; time sync every 5 seconds.", world_clock.seconds());
     let mut peers: BTreeMap<SocketAddr, Peer> = BTreeMap::new();
     let mut active_characters = BTreeMap::new();
+    let empyrean_ready = config.initialize_ui && crate::starters::empyrean_ready(&content, &portal_routes);
+    let tower_enabled = empyrean_ready && crate::starters::tower_ready(&content,&portal_routes)
+        && encounters.as_ref().is_some_and(|runtime|[0x8140000000034005,0x8140000000034007]
+            .iter().all(|&id|runtime.is_creature(id)));
+    // Only advertise Tou-Tou if the destination has both objectives and a way out.
+    let tou_ready = portal_routes.get(crate::portals::LIGHTHOUSE_DOOR).is_some()
+        && portal_routes.get(crate::portals::LIGHTHOUSE_EXIT).is_some()
+        && content.object(0x8140d7030000004b).is_some_and(|o|
+            o.entity == islands::DUSTY && o.placement.cell == 0x0bf10120)
+        && content.object(0x8140d7030000004a).is_some_and(|o|
+            o.entity == islands::SAPPER && o.placement.cell == 0x0bf10120
+                && encounters.as_ref().is_some_and(|e| e.is_creature(o.id)))
+        && bootstrap.as_mut().and_then(|b| b.geometry.as_mut()).is_some_and(|geometry| {
+            let patched = std::env::var_os("AC2_LIGHTHOUSE_DATA").map(std::path::PathBuf::from);
+            match geometry.load_lighthouse(config.game_data.as_deref().unwrap(), patched.as_deref()) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("Tou-Tou entrance closed ({e}). Set AC2_LIGHTHOUSE_DATA to the matching patched DAT directory.");
+                    false
+                }
+            }
+        });
+    // The pre-update 7230 cells lack this interior. Never strand a character
+    // in the arena without a loaded opponent, entrance room and return portal.
+    let duel_ready = portal_routes.get(0x8140d7030000002c).is_some()
+        && content.object(0x8140d70300000027).is_some_and(|o|o.entity==islands::DUELIST)
+        && encounters.as_ref().is_some_and(|e|e.is_creature(0x8140d70300000027))
+        && config.game_data.as_ref().is_some_and(|dir|
+            crate::dat::Dat::open(dir.join("cell_1.dat")).and_then(|mut dat|dat.read(0x03d70102)).is_ok());
     let mut scene = crate::scene::Scene::with_content(content);
     if let Some(directory) = config.game_data.as_deref() {
         scene = scene.with_visibility(crate::visibility::Visibility::open(directory)?);
@@ -3666,8 +4581,15 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                 binding_target: None,
                                 emotes: crate::emotes::State::default(),
                                 entering_world_fx: false,
+                                esper_story: esper_story.clone(),
+                                sundering_story: sundering_story.clone(),
+                                drudge_intro: None,
                                 portal: None,
                                 last_inventory_ms: None,
+                                warder_credit: Vec::new(),
+                                book_view: None,
+                                potion_view: None,
+                                mill_bearing: None,
                                 item_motion: None,
                                 last_examine_ms: None,
                                 last_world_use_ms: None,
@@ -3833,10 +4755,12 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         };
                         let application = (|| -> io::Result<Vec<Vec<u8>>> {
                             let mut replies = Vec::new();
-                            if peer.logout_pending.is_some() {
-                                // Reliability still runs above, but an old-world request
-                                // or early character selection cannot cross the exit barrier.
+                            if let Some(pending) = &peer.logout_pending {
+                                // No world actions or early selection across the exit barrier.
                                 peer.check_logout_retry(&event)?;
+                                if let world::ClientEvent::ScriptCall { function_id: 0x82130013, arguments } = &event {
+                                    peer.finish_story(&mut store, pending.character, arguments)?;
+                                }
                                 return Ok(replies);
                             }
                             let response = match event {
@@ -3877,7 +4801,12 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             ));
                                         }
                                     };
-                                    let request = match script::decode(function_id, &arguments) {
+                                    // The 7230 WLib moved StopAttacking. Preserve the original
+                                    // function for diagnostics and keep the Legions table strict.
+                                    let selector = if peer.client_version == "7230" && function_id == 0x82040020 {
+                                        script::STOP_ATTACKING
+                                    } else { function_id };
+                                    let request = match script::decode_with_story(selector, &arguments, peer.expansion_story(&arguments)) {
                                         Ok(request) => request,
                                         Err(error) => {
                                             if peer.unhandled_scripts.len() < 16
@@ -4156,7 +5085,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             peer.binding_target = None;
                                             return Ok(replies);
                                         }
-                                        script::Request::StoryScenesDone => return Ok(replies),
+                                        script::Request::StoryScenesDone => {
+                                            peer.finish_story(&mut store, character, &arguments)?;
+                                            return Ok(replies);
+                                        }
                                         script::Request::CraftRaise(skill) => {
                                             let result=(||->io::Result<()>{
                                                 if !config.initialize_ui||peer.combat||!scene.can_observe(character,character){return Err(invalid("Crafting requires a ready player in peace stance."))}
@@ -4176,9 +5108,20 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 && saved.progression.alive()
                                                 && !peer.combat
                                                 && saved.quests.esper.allowed(request.recipe,crate::recovered_quests::now())
+                                                && crate::esper_camp::recipe_for_race(request.recipe, saved.creation.as_ref().map_or(1, |r| r.race))
                                                 && saved.quests.arwic.allowed(request.recipe)
                                                 && saved.quests.nature.allowed(request.recipe)
-                                                && crate::professions::allowed(&request,&saved.inventory);
+                                                && (!crate::lessons::requires_lesson(request.recipe) || saved.quests.osteth.lessons.recipes().contains(&request.recipe))
+                                                && (if matches!(request.recipe, crate::lost_wish::ANTIDOTE | crate::lost_wish::PATTERN) {
+                                                    saved.quests.lost_wish.valid(&saved.inventory, &request)
+                                                } else if request.recipe==islands::ASSEMBLE {
+                                                    crate::data_profile::unconverted_7230() && request.spinner==0 &&
+                                                    islands::ingredient(&saved.inventory,request.ordinal,request.item)
+                                                } else if request.recipe==crate::warder_missions::RECIPE {
+                                                    saved.quests.missions.phase(crate::warder_missions::CRAG,crate::recovered_quests::now())==2 &&
+                                                    request.ordinal<=3 && request.spinner==0 && saved.inventory.items().any(|x|x.id==request.item &&
+                                                    matches!(x.location,crate::inventory::Location::Bag(_)) && crate::warder_missions::PARTS.contains(&x.definition))
+                                                }else{crate::professions::allowed(&request,&saved.inventory)});
                                             peer.queue_ordered_batch(vec![
                                                 crate::crafting::validation_reply(
                                                     &request, allowed,
@@ -4262,6 +5205,14 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             skill,
                                             target,
                                         } => {
+                                            let remaining = store.characters[&character].skills.shared_remaining(skill, world_clock.at(now));
+                                            if remaining > 0. {
+                                                peer.queue_ordered_batch(vec![
+                                                    script::chat(&format!("Skills are recovering. Wait {} second(s).",remaining.ceil()),1).map_err(other)?,
+                                                    script::skill_finished(request_id).map_err(other)?,
+                                                ])?;
+                                                return Ok(replies);
+                                            }
                                             if store.characters[&character].skills.untraining_id()==skill {
                                                 peer.queue_ordered_batch(vec![script::chat("This skill is being untrained.",1).map_err(other)?,script::skill_finished(request_id).map_err(other)?])?;
                                                 return Ok(replies);
@@ -4330,7 +5281,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     let cast = abilities
                                                         .as_mut()
                                                         .unwrap()
-                                                        .prepare(
+                                                        .prepare_equipped(
                                                             character,
                                                             skill,
                                                             aim,
@@ -4338,6 +5289,8 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                             &saved.skills,
                                                             &saved.progression,
                                                             now_ms,
+                                                            crate::armor_magic::worn(&saved.inventory,
+                                                                saved.creation.as_ref().map_or(1, |r| r.race), skill),
                                                         )
                                                         .map_err(io::Error::other)?;
                                                     let (story, fx) = cast.presentation();
@@ -4425,7 +5378,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                             runtime.mend(character, skill, member,
                                                                 specialties::instant(health / 2, vigor / 2), fx, now_ms)?;
                                                         }
-                                                        runtime.boost_regen_batch(target, skill, &regen, now_ms)?;
+                                                        runtime.boost_regen_from(character, target, skill, &regen, now_ms)?;
                                                         runtime.boost_regen_batch(character, skill, cast.caster_regen(), now_ms)?;
                                                         runtime.apply_status_fx(character,skill,cast.status_fx(),now_ms)?;
                                                         if !cast.status_fx().iter().any(|&(who,effect)|who==target && effect.fx==fx) {runtime.queue_fx(target,fx);}
@@ -4446,16 +5399,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         }
                                                         return Ok(());
                                                     }
-                                                    if let crate::abilities::Outcome::Strike {
-                                                        target,
-                                                        bonus,
-                                                        vigor_damage,
-                                                        weapon_damage,
-                                                        cost,
-                                                        range,
-                                                        burn,
-                                                    } = cast.outcome().clone()
-                                                    {
+                                                    if let Some((target, strike)) = cast.encounter_strike() {
                                                         let ratings = rating_sentence(&cast);
                                                         let mut events = reset_events;
                                                         events.push(script::private_call(script::COMBAT_STATE, &script::integer(1)).map_err(other)?);
@@ -4472,19 +5416,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                                 now_ms,
                                                                 &scene,
                                                                 &store,
-                                                                crate::encounters::Strike {
-                                                                    status_fx: cast.status_fx().iter().filter(|(who,_)|*who==target).map(|(_,effect)|*effect).collect(),
-                                                                    ratings: cast.other_ratings().map_or_else(Vec::new, |(_, effects)| effects.to_vec()),
-                                                                    skill,
-                                                                    bonus,
-                                                                    vigor_damage,
-                                                                    weapon_damage,
-                                                                    cost,
-                                                                    range,
-                                                                    behavior: story,
-                                                                    fx,
-                                                                    burn,
-                                                                },
+                                                                strike,
                                                             )?;
                                                         if peer.offensive_area {
                                                             encounters.as_mut().unwrap().allow_splash(character);
@@ -4553,11 +5485,14 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         )?;
                                                     }
                                                     store_ratings(&mut encounters, &cast, now_ms)?;
-                                                    cast.commit();
-                                                    store.characters.get_mut(&character).unwrap().skills.record_use(skill, reset_started);
                                                     if let Some(runtime) = encounters.as_mut() {
                                                         runtime.mend_batch(character, skill, character, &mend, 0, now_ms)?;
                                                         runtime.boost_regen_batch(character, skill, &regen, now_ms)?;
+                                                        runtime.remember_aura(character, skill, cast.caster_ratings(), &regen, now_ms);
+                                                    }
+                                                    cast.commit();
+                                                    store.characters.get_mut(&character).unwrap().skills.record_use(skill, reset_started);
+                                                    if let Some(runtime) = encounters.as_mut() {
                                                         runtime.apply_status_fx(character,skill,&status_fx,now_ms)?;
                                                     }
 
@@ -4604,8 +5539,8 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     .and_then(|r| crate::appearance::body(r.race, r.sex))
                                                     .is_some_and(|body| body.starters.contains(&skill))
                                             {
-                                                let saved = &store.characters[&character];
                                                 let attack = (|| -> io::Result<()> {
+                                                    let saved = &store.characters[&character];
                                                     if saved.skills.get(skill).is_none() {
                                                         return Err(invalid(
                                                             "The development training attack is not learned.",
@@ -4616,23 +5551,19 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     if category != crate::starter_gear::equipped_category(&saved.inventory) {
                                                         return Err(invalid("Equip the matching melee, missile or magic weapon before using this skill."));
                                                     }
-                                                    let events = vec![
-                                                        crate::ui::skill_update(
-                                                            skill,
-                                                            saved.skills.get(skill).unwrap(),
-                                                        )
-                                                        .map_err(other)?,
-                                                        script::private_call(
-                                                            script::COMBAT_STATE,
-                                                            &script::integer(1),
-                                                        )
-                                                        .map_err(other)?,
-                                                    ];
+                                                    let commit = abilities.as_mut().ok_or_else(|| invalid("Skills unavailable."))?
+                                                        .prepare_starter(character, skill, now_ms).map_err(io::Error::other)?;
+                                                    let started = world_clock.at(now);
+                                                    let mut events = crate::ui::skill_started(skill, saved.skills.get(skill).unwrap(), started)
+                                                        .map_err(other)?;
+                                                    events.push(script::private_call(script::COMBAT_STATE, &script::integer(1)).map_err(other)?);
                                                     peer.validate_scene_batch(&events)?;
                                                     encounters
                                                         .as_mut()
                                                         .ok_or_else(|| invalid("Combat rules are not enabled on this server."))?
                                                         .basic_skill(character, target, now_ms, &scene, &store)?;
+                                                    commit();
+                                                    store.characters.get_mut(&character).unwrap().skills.record_use(skill, started);
                                                     peer.queue_ordered_batch(events)?;
                                                     peer.combat = true;
                                                     peer.target = Some(target);
@@ -4672,7 +5603,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 peer.queue_ordered_batch(vec![script::chat("Bind to a lifestone before recalling.",1).map_err(other)?,script::skill_finished(request_id).map_err(other)?])?;
                                                 return Ok(replies);
                                             }
-                                            match recall::begin(peer, character, Some(request_id), &store, &mut scene, now_ms) {
+                                            match recall::begin(peer, character, Some(request_id), &store, &mut scene, now_ms, world_clock.at(now)) {
                                                 Ok(updates) => deliveries.extend(updates),
                                                 Err(error) => peer.queue_ordered_batch(vec![
                                                     script::chat(&error.to_string(), 1).map_err(other)?,
@@ -4735,7 +5666,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     return Ok(replies);
                                                 }
                                             }
-                                            if unreal_gameplay && request.owner == character {
+                                            if config.initialize_ui && request.owner == character {
                                                 let definition = store.characters[&character].inventory.items()
                                                     .find(|item| item.id == request.item).map(|item| item.definition);
                                                 let result = match definition {
@@ -4749,7 +5680,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         peer, character, specialties::Binding::Infuse(request.item), request.target,
                                                         &mut store, &mut scene, &inventory_metadata, now_ms,
                                                     )),
-                                                    Some(specialties::ROCK) => Some(if encounters.is_some() {
+                                                    Some(specialties::ROCK) if unreal_gameplay => Some(if encounters.is_some() {
                                                         wards.summon(peer, character, request.item, false, &mut store, &mut scene,
                                                             bootstrap.as_mut().and_then(|b| b.geometry.as_mut()), now_ms)
                                                     } else { Err(invalid("Summoning requires combat rules on this server.")) }),
@@ -4769,8 +5700,18 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     Ok(updates)=>deliveries.extend(updates),Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                                 }return Ok(replies);
                                             }
-                                            if corpse_loot.contains(request.item,now_ms) || scene.examination_content(character,request.item)
-                                                .is_some_and(|o|matches!(o.service,Some(crate::services::Service::Chest{..}))){
+                                            if let Some(site)=crate::order_cache::site(request.target).filter(|_|config.initialize_ui) {
+                                                if request.owner!=character{return Err(invalid("Order Cache owner mismatch"));}
+                                                match open_order_cache(peer,character,site,request.item,&mut corpse_loot,&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                                    Ok(updates)=>deliveries.extend(updates),
+                                                    Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
+                                            if request.item==islands::CHEST_INSTANCE || crate::order_cache::site(request.item).is_some() || corpse_loot.contains(request.item,now_ms) || scene.examination_content(character,request.item)
+                                                .is_some_and(|o|matches!(o.service,Some(crate::services::Service::Chest{..}))
+                                                    && !(config.initialize_ui && crate::lessons::target(o.entity)
+                                                        && matches!(o.entity,islands::UNEARTHED | islands::DECREPIT | islands::FORSAKEN | islands::SHAMAN_CACHE | islands::DUSTY))){
                                                 if request.owner!=character{return Err(invalid("Container owner mismatch"));}
                                                 match corpse_action(peer,character,crate::loot::Request::Open(request.item),&mut corpse_loot,&mut store,&mut scene,&inventory_metadata,now_ms){
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -4792,9 +5733,11 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             if request.item>>48==0x8191 {
                                                 let result = (|| {
                                                     if request.owner!=character || request.target!=0 {return Err(invalid("Invalid corpse item use."));}
-                                                    let (container,_) = corpse_loot.contained_item(request.item, character, now_ms,
-                                                        |id| scene.can_observe(character,id)).ok_or_else(||invalid("This corpse item is no longer available."))?;
-                                                    let take=crate::loot::Request::Take{container,player:character,item:Some(request.item)};
+                                                    let container=if peer.potion_view==Some((character,request.item)){crate::warder_missions::CHEST_INSTANCE}
+                                                    else if peer.book_view==Some((character,request.item)){islands::CHEST_INSTANCE}
+                                                    else{corpse_loot.contained_item(request.item, character, now_ms,
+                                                        |id| scene.can_observe(character,id)).ok_or_else(||invalid("This corpse item is no longer available."))?.0};
+                                                    let take=crate::loot::Request::Take{container,player:character,item:Some(request.item),profile:crate::loot::BulkProfile::Legions};
                                                     item_motion::begin(peer,character,item_motion::Action::Loot(take),&store,&mut scene,&corpse_loot,&mut encounters,now_ms)
                                                 })();
                                                 match result {
@@ -4812,43 +5755,70 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 return Ok(replies);
                                             }
                                             let exchange_target = if request.target != 0 { request.target } else { request.item };
-                                            if unreal_gameplay && scene.examination_content(character,exchange_target).is_some_and(|o|matches!(o.entity,crate::warder_notebook::SCOUT|crate::warder_notebook::CAPTAIN)) {
+                                            use crate::warder_missions as wm;
+                                            let saved_missions=&store.characters[&character].quests.missions;
+                                            if config.initialize_ui && scene.examination_content(character,exchange_target).is_some_and(|o|
+                                                matches!(o.entity,wm::CAPTAIN|wm::CORPORAL|wm::WARDER) ||
+                                                (o.entity==wm::DANTRY && saved_missions.raid_credit &&
+                                                    (request.target!=0 || saved_missions.claim_for(wm::DANTRY,crate::recovered_quests::now()).is_some() || saved_missions.phase(wm::SEEK,crate::recovered_quests::now())!=0 ||
+                                                     !saved_missions.entries.get(&wm::BOOK).is_some_and(|s|s.done!=0 && crate::recovered_quests::now()<s.done.saturating_add(wm::REPEAT)))) ||
+                                                wm::pickup(o.id)==Some(o.entity) || o.id==wm::CHEST_INSTANCE ||
+                                                request.target!=0 && matches!(o.id,wm::ESPER|wm::LIBRARY)) {
+                                                if request.owner!=character{return Err(invalid("Warder use owner mismatch."));}
+                                                match mission_interaction(peer,character,exchange_target,(request.target!=0).then_some(request.item),None,&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                                    Ok(updates)=>deliveries.extend(updates),
+                                                    Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
+                                            if config.initialize_ui && request.target == 0 && scene.examination_content(character,request.item)
+                                                .is_some_and(|o|matches!(o.entity,crate::pumping_iron::JOMER|crate::pumping_iron::WELL)
+                                                    || (o.id==crate::pumping_iron::SITE && o.entity==crate::pumping_iron::FERROUS)) {
+                                                if request.owner!=character {return Err(invalid("Pump use owner mismatch."));}
+                                                match pump_exchange(peer,character,request.item,None,&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                                    Ok(updates)=>deliveries.extend(updates),
+                                                    Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
+                                            if config.initialize_ui && scene.examination_content(character,exchange_target).is_some_and(|o|o.entity==crate::warder_notebook::SCOUT) {
                                                 if request.owner!=character{return Err(invalid("Quest use owner mismatch."));}
                                                 match use_notebook(peer,character,exchange_target,(request.target!=0).then_some(request.item),&mut store,&mut scene,&inventory_metadata,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
                                                     Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                                 }return Ok(replies);
                                             }
-                                            if unreal_gameplay && request.target==0 && scene.examination_content(character,exchange_target).is_some_and(|o|
+                                            if config.initialize_ui && request.target==0 && scene.examination_content(character,exchange_target).is_some_and(|o|
+                                                (unreal_gameplay || matches!(o.entity,crate::warder_referrals::ESPER|0x470015c0|0x470015c6)) &&
                                                 crate::warder_referrals::speaker_entity(o.id,o.entity,o.name.as_deref()).is_some() && (o.entity!=crate::warder_referrals::ESPER ||
                                                     store.characters[&character].quests.esper.phase==4 &&
                                                     crate::recovered_quests::now()<store.characters[&character].quests.esper.completed.saturating_add(crate::esper_camp::REPEAT) &&
-                                                    !(store.characters[&character].quests.windmill.warder_started>0 && store.characters[&character].quests.windmill.warder_completed==0))) {
+                                                    !(store.characters[&character].quests.windmill.warder_pending(crate::recovered_quests::now())))) {
                                                 if request.owner!=character{return Err(invalid("Quest use owner mismatch."));}
                                                 match use_warder_npc(peer,character,exchange_target,&mut store,&mut scene,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
                                                     Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                                 }return Ok(replies);
                                             }
-                                            if unreal_gameplay && scene.examination_content(character,exchange_target).is_some_and(|o|o.entity==crate::esper_camp::WARDER)
-                                                && !(request.target==0 && store.characters[&character].quests.windmill.warder_started>0 && store.characters[&character].quests.windmill.warder_completed==0) {
+                                            if config.initialize_ui && scene.examination_content(character,exchange_target).is_some_and(|o|o.entity==crate::esper_camp::WARDER)
+                                                && !(request.target==0 && store.characters[&character].quests.windmill.warder_pending(crate::recovered_quests::now())) {
                                                 if request.owner!=character{return Err(invalid("Quest use owner mismatch."));}
                                                 let result=(||->io::Result<Vec<crate::scene::Delivery>> {
                                                     let event=npc_use_completion(character,exchange_target,&scene)?;
                                                     peer.admit_npc_dialogue(now_ms)?;
                                                     let action=if request.target!=0{crate::esper_camp::Action::Return(request.item)}else{crate::esper_camp::Action::Talk};
-                                                    esper_transaction(peer,character,action,vec![event],&mut store,&mut scene,&inventory_metadata)
+                                                    esper_transaction(peer,character,Some(exchange_target),action,vec![event],&mut store,&mut scene,&inventory_metadata)
                                                 })();
                                                 match result {Ok(updates)=>deliveries.extend(updates),Err(error)=>peer.queue_ordered_batch(vec![script::chat(&format!("Esper quest: {error}"),1).map_err(other)?])?}
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && scene.examination_content(character,exchange_target).is_some_and(|o|matches!(o.entity,crate::windmill::MILLER|crate::windmill::WINDMILL) || o.entity==crate::windmill::WARDER&&store.characters[&character].quests.windmill.warder_started>0) {
+                                            if config.initialize_ui && scene.examination_content(character,exchange_target).is_some_and(|o|matches!(o.entity,crate::windmill::MILLER|crate::windmill::WINDMILL) || o.entity==crate::windmill::WARDER&&store.characters[&character].quests.windmill.warder_started>0) {
                                                 if request.owner!=character{return Err(invalid("Windmill owner mismatch"));}
                                                 match use_windmill(peer,character,exchange_target,(request.target!=0).then_some(request.item),&mut store,&mut scene,&inventory_metadata,now_ms){
                                                     Ok(updates)=>deliveries.extend(updates),Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                                 }return Ok(replies);
                                             }
-                                            if unreal_gameplay && scene.examination_content(character, exchange_target).is_some_and(|o|matches!(o.entity,crate::nature_gathering::BUSH|crate::nature_gathering::SHRINE)) {
+                                            if config.initialize_ui && scene.examination_content(character, exchange_target).is_some_and(|o|matches!(o.entity,crate::nature_gathering::BUSH|crate::nature_gathering::SHRINE)) {
                                                 if request.owner != character { return Err(invalid("Nature use owner mismatch.")); }
                                                 match use_nature_material(peer,character,exchange_target,(request.target!=0).then_some(request.item),&mut store,&mut scene,&inventory_metadata,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -4856,13 +5826,69 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 }
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && scene.examination_content(character, exchange_target).is_some_and(|o|crate::nature_exchanges::rule(o.entity).is_some()) {
+                                            if config.initialize_ui && scene.examination_content(character, exchange_target).is_some_and(|o|crate::nature_exchanges::rule(o.entity).is_some()) {
                                                 if request.owner != character { return Err(invalid("Exchange owner mismatch.")); }
                                                 match use_nature_exchange(peer, character, exchange_target, (request.target != 0).then_some(request.item), &mut store, &mut scene, &inventory_metadata, now_ms) {
                                                     Ok(updates) => deliveries.extend(updates),
                                                     Err(error) => peer.queue_ordered_batch(vec![script::chat(&error.to_string(), 1).map_err(other)?])?,
                                                 }
                                                 return Ok(replies);
+                                            }
+                                            // Stock Legions retains its existing first delivery and beetle bounty.
+                                            // The additional Cavendo offers follow those two visits.
+                                            let target=if request.target==0 {request.item}else{request.target};
+                                            if let Some(npc)=scene.examination_content(character,target).map(|o|o.entity)
+                                                .filter(|&d|config.initialize_ui && crate::lessons::target(d)) {
+                                                let saved=&store.characters[&character];
+                                                let old_job=npc==crate::lessons::KANTEN && unreal_gameplay && request.target==0 &&
+                                                    !saved.quests.osteth.lessons.report_due(crate::recovered_quests::now()) &&
+                                                    (!saved.quests.recovered.0.contains_key(&crate::recovered_quests::DEBT) ||
+                                                     saved.quests.recovered.offers_bounty(npc,saved.progression.level().number,crate::recovered_quests::now(),saved.inventory.free_slot().is_none()));
+                                                if !old_job {
+                                                    let result=(||{
+                                                        if request.owner!=character{return Err(invalid("Use an item belonging to this character."))}
+                                                        let event=npc_use_completion(character,target,&scene)?;
+                                                        peer.admit_npc_dialogue(now_ms)?;
+                                                        if npc==islands::KAHUAWA && !duel_ready {
+                                                            return Err(invalid("Shi Kahuawa's arena is unavailable on this server."));
+                                                        }
+                                                        if npc==islands::SHRINE && request.target==0 {
+                                                            let run=store.characters[&character].quests.osteth.lessons.0.get(&islands::MANIA);
+                                                            if !run.is_some_and(|r|r.phase==1 && r.ended==0 && !r.due(crate::lessons::job(islands::MANIA),crate::recovered_quests::now())) {
+                                                                return Err(invalid("Speak with Polauri in Hakata before visiting the shrine."));
+                                                            }
+                                                            if !encounters.as_mut().is_some_and(|e|e.activate_deacon(now_ms)) {
+                                                                return Err(invalid("The Moarsman Deacon is already present or unavailable."));
+                                                            }
+                                                            peer.queue_ordered_batch(vec![event, crate::interaction::dialogue(
+                                                                "Moarsman Shrine", "The shrine stirs. Step back to make room for the Moarsman Deacon."
+                                                            ).map_err(other)?])?;
+                                                            return Ok(Vec::new());
+                                                        }
+                                                        let a=if request.target==0 && npc==islands::EHRIETAWA {
+                                                            crate::lessons::Action::VisitEhrietawa{lighthouse_open:tou_ready}
+                                                        } else if request.target==0 {crate::lessons::Action::Use(npc)}
+                                                            else if matches!(npc,crate::lessons::CASK | islands::CHEST | islands::DERU | islands::GEYSER) {crate::lessons::Action::Give{npc,item:request.item,amount:1}}
+                                                            else{return Err(invalid("Drag the requested item to its recipient."))};
+                                                        let mut sent=osteth_service(peer,character,crate::osteth::Action::Lesson(a),Some(target),vec![event].into(),&mut store,&mut scene,&inventory_metadata)?;
+                                                        if npc==islands::KAHUAWA && store.characters[&character].quests.osteth.lessons.0
+                                                            .get(&islands::BRAVEST).is_some_and(|r|r.phase==4 && r.ended==0) {
+                                                            // Conversation teleports the challenger. Do not install a public portal here.
+                                                            let route=crate::portals::Route{destination:crate::movement::Placement{
+                                                                cell:0x03d70102,coordinates:[f32::from_bits(0xc2d8434f),f32::from_bits(0xc2b3d247),f32::from_bits(0x430d566d)],heading:31},level:27};
+                                                            match use_portal(peer,character,target,route,&store,&mut scene,now_ms) {
+                                                                Ok(more)=>sent.extend(more),
+                                                                Err(e)=>peer.queue_ordered_batch(vec![script::chat(&e.to_string(),1).map_err(other)?])?,
+                                                            }
+                                                        }
+                                                        Ok(sent)
+                                                    })();
+                                                    match result {
+                                                        Ok(events)=>deliveries.extend(events),
+                                                        Err(e)=>peer.queue_ordered_batch(vec![script::chat(&e.to_string(),1).map_err(other)?])?,
+                                                    }
+                                                    return Ok(replies);
+                                                }
                                             }
                                             if unreal_gameplay && request.target == 0 {
                                                 let npc = scene.examination_content(character, request.item).and_then(|o| crate::recovered_quests::npc_bounty(o.entity));
@@ -4881,7 +5907,8 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 let npc=scene.examination_content(character,request.target);
                                                 if item.zip(npc).is_some_and(|(i,n)|crate::recovered_quests::accepts_delivery(n.entity,i.definition) || crate::omishan_collection::accepts(n.entity,i.definition) || (n.entity==crate::slavetaker::COUNSELOR && i.definition==crate::slavetaker::HEAD)) {request.target} else {0}
                                             };
-                                            if unreal_gameplay && scene.examination_content(character,quest_target).is_some_and(|o|crate::recovered_quests::delivery_npc(o.entity) || crate::slavetaker::npc(o.entity) || crate::omishan_collection::handles(o.entity,request.target!=0,&store.characters[&character].quests.recovered,crate::recovered_quests::now())) {
+                                            if config.initialize_ui && scene.examination_content(character,quest_target).is_some_and(|o|crate::slavetaker::npc(o.entity) ||
+                                                unreal_gameplay && (crate::recovered_quests::delivery_npc(o.entity) || crate::omishan_collection::handles(o.entity,request.target!=0,&store.characters[&character].quests.recovered,crate::recovered_quests::now()))) {
                                                 if request.owner!=character{return Err(invalid("Quest use owner mismatch"));}
                                                 match use_recovered_delivery(peer,character,quest_target,(request.target!=0).then_some(request.item),&mut store,&mut scene,&inventory_metadata) {
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -4891,25 +5918,42 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             }
                                             let arwic_target=if request.target!=0 && store.characters[&character].inventory.items().any(|i|
                                                 i.id==request.item && matches!(i.definition,crate::arwic_mines::HAMMER|crate::arwic_mines::SWORD) && matches!(i.location,crate::inventory::Location::Bag(_))) {request.target}else{request.item};
-                                            if unreal_gameplay && scene.examination_content(character,arwic_target).is_some_and(|o|o.entity==crate::arwic_mines::NPC) {
+                                            if config.initialize_ui && scene.examination_content(character,arwic_target).is_some_and(|o|o.entity==crate::arwic_mines::NPC) {
                                                 if request.owner!=character || (request.target!=0 && arwic_target!=request.target) {return Err(invalid("Quest use owner or target mismatch."));}
                                                 let result=(|| {
                                                     let event=npc_use_completion(character,arwic_target,&scene)?;
                                                     peer.admit_npc_dialogue(now_ms)?;
-                                                    let quests=&store.characters[&character].quests;
+                                                    let saved=&store.characters[&character];
+                                                    let quests=&saved.quests;
+                                                    if request.target != 0 {
+                                                        let expected = match quests.arwic.phase {
+                                                            2 => crate::arwic_mines::HAMMER,
+                                                            4 => crate::arwic_mines::SWORD,
+                                                            _ => return Err(invalid("The Overseer is not expecting an item.")),
+                                                        };
+                                                        if crate::arwic_mines::owned(&saved.inventory, expected) != Some(request.item) {
+                                                            return Err(invalid("That is not the requested lesson item."));
+                                                        }
+                                                    }
                                                     if quests.arwic.phase==5 && quests.windmill.needs_referral(crate::recovered_quests::now(),quests.arwic.completed) {
-                                                        windmill_transaction(peer,character,crate::windmill::Action::Refer,vec![event],&mut store,&mut scene,&inventory_metadata)
-                                                    }else{arwic_exchange(peer,character,crate::arwic_mines::Action::Talk,vec![event],&mut store,&mut scene,&inventory_metadata)}
+                                                        windmill_transaction(peer,character,Some(arwic_target),crate::windmill::Action::Refer,vec![event],&mut store,&mut scene,&inventory_metadata)
+                                                    }else{arwic_exchange(peer,character,Some(arwic_target),crate::arwic_mines::Action::Talk,vec![event],&mut store,&mut scene,&inventory_metadata)}
                                                 })();
                                                 match result {Ok(updates)=>deliveries.extend(updates),Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,}
                                                 return Ok(replies);
                                             }
-                                            if request.target!=0 && !(unreal_gameplay && store.characters[&character].inventory.items().any(|i|i.id==request.item && i.definition==crate::shelter::GLYPH)) {
-                                                return Err(invalid("Targeted use is only supported for your Menhir Glyph."));
+                                            let experiment=config.initialize_ui && request.target!=0 &&
+                                                scene.examination_content(character,request.target).is_some_and(|o|o.entity==crate::osteth::CAULDRON) &&
+                                                store.characters[&character].inventory.items().any(|i|i.id==request.item && i.definition==crate::crafting::MUCOR);
+                                            let training_glyph = store.characters[&character].inventory.items().any(|i|
+                                                i.id==request.item && ((unreal_gameplay && i.definition==crate::shelter::GLYPH) ||
+                                                    (tower_enabled && i.definition==crate::sundering::GLYPH)));
+                                            if request.target!=0 && !training_glyph && !experiment {
+                                                return Err(invalid("Select a supported training glyph before targeting a portal."));
                                             }
                                             let service_entity = scene.examination_content(character, request.item)
                                                 .map(|object| object.entity);
-                                            if unreal_gameplay && store.characters[&character].inventory.items().any(|i|
+                                            if config.initialize_ui && store.characters[&character].inventory.items().any(|i|
                                                 i.id==request.item && i.definition==crate::arwic_mines::GUIDE && matches!(i.location,crate::inventory::Location::Bag(_))) {
                                                 if request.owner!=character || !store.characters[&character].progression.alive() {return Err(invalid("Read a book from your living character's backpack."));}
                                                 peer.admit_npc_dialogue(now_ms)?;
@@ -4917,7 +5961,41 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 peer.guide_page=(peer.guide_page+1)%crate::arwic_mines::content().guide_pages.len();
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && service_entity.is_some_and(crate::exploration_quests::supported) {
+                                            if config.initialize_ui && store.characters[&character].inventory.items().any(|i|
+                                                i.id == request.item && i.definition == crate::lost_wish::SCROLL) {
+                                                if request.owner != character || request.target != 0 { return Err(invalid("Pattern owner or target mismatch.")); }
+                                                let point = scene.player_placement(character).ok_or_else(|| invalid("Enter the world first."))?;
+                                                let event = crate::interaction::success(character, request.item, point, 0.0).map_err(other)?;
+                                                match lost_wish_service(peer, character, crate::lost_wish::Action::Learn(request.item),
+                                                    vec![event], &mut store, &mut scene, &inventory_metadata) {
+                                                    Ok(updates) => deliveries.extend(updates),
+                                                    Err(error) => peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
+                                            if config.initialize_ui && (experiment || matches!(service_entity,Some(crate::osteth::CAULDRON | crate::osteth::SHRINE | crate::osteth::FOUNT))
+                                                || store.characters[&character].inventory.items().any(|i|i.id==request.item && i.definition==crate::osteth::POTION)) {
+                                                if request.owner!=character || request.target!=0 && !experiment {return Err(invalid("Quest use owner or target mismatch."));}
+                                                let result = (|| {
+                                                    let (action,event)=if experiment {
+                                                        (crate::osteth::Action::Give(crate::osteth::CAULDRON,request.item),npc_use_completion(character,request.target,&scene)?)
+                                                    } else if let Some(entity)=service_entity {
+                                                        let event=npc_use_completion(character,request.item,&scene)?;
+                                                        peer.admit_npc_dialogue(now_ms)?;
+                                                        (crate::osteth::Action::Use(entity),event)
+                                                    } else {
+                                                        let point=scene.player_placement(character).ok_or_else(||invalid("Enter the world first."))?;
+                                                        (crate::osteth::Action::Drink(request.item),crate::interaction::success(character,request.item,point,0.0).map_err(other)?)
+                                                    };
+                                                    osteth_service(peer,character,action,if experiment {Some(target)} else {service_entity.map(|_| request.item)},vec![event].into(),&mut store,&mut scene,&inventory_metadata)
+                                                })();
+                                                match result {
+                                                    Ok(updates)=>deliveries.extend(updates),
+                                                    Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
+                                                }
+                                                return Ok(replies);
+                                            }
+                                            if config.initialize_ui && service_entity.is_some_and(crate::exploration_quests::supported) {
                                                 if request.owner!=character || request.target!=0 {return Err(invalid("Quest use owner or target mismatch."));}
                                                 match use_exploration_npc(peer,character,request.item,&mut store,&mut scene,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -4925,7 +6003,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 }
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && service_entity.is_some_and(crate::hunting_quests::supported) {
+                                            if config.initialize_ui && service_entity.is_some_and(|npc|
+                                                crate::hunting_quests::supported(npc) && (unreal_gameplay ||
+                                                crate::hunting_quests::profiles().iter().any(|q| q.npc == npc && crate::hunting_quests::arwic_index(q.id).is_some()))) {
                                                 if request.owner!=character || request.target!=0 {return Err(invalid("Quest use owner or target mismatch."));}
                                                 match use_hunting_npc(peer,character,request.item,&mut store,&mut scene,now_ms,&inventory_metadata) {
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -4953,8 +6033,14 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 match result {Ok(updates)=>deliveries.extend(updates),Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,}
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && service_entity.is_some_and(|entity| crate::shelter::supported(entity, request.item)) {
+                                            if service_entity.is_some_and(|entity|
+                                                (unreal_gameplay && crate::shelter::supported(entity, request.item)) ||
+                                                (empyrean_ready && crate::shelter::empyrean_guide(entity, request.item))) {
                                                 if request.owner != character {return Err(invalid("Shelter use owner mismatch."));}
+                                                if !tower_enabled && service_entity.is_some_and(|entity|crate::sundering::servitor(request.item,entity)) {
+                                                    peer.queue_ordered_batch(vec![script::chat("The tower quest is unavailable in this world pack. Use the Quick Exit to Arwic.",1).map_err(other)?])?;
+                                                    return Ok(replies);
+                                                }
                                                 match use_shelter_guide(peer,character,request.item,None,&mut store,&mut scene,&inventory_metadata,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
                                                     Err(error)=>replies.extend(peer.send_event(&script::chat(&error.to_string(),1).map_err(other)?,now)?),
@@ -5022,6 +6108,16 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 }
                                                 return Ok(replies);
                                             }
+                                            let cache_potion=store.characters[&character].inventory.items()
+                                                .find(|i|i.id==request.item && matches!(i.location,crate::inventory::Location::Bag(_)))
+                                                .and_then(crate::order_cache::instance).and_then(|s|s.potion());
+                                            if let Some(potion)=cache_potion {
+                                                if request.owner!=character || !config.initialize_ui {return Err(invalid("Cache potion owner mismatch"));}
+                                                if let Err(error)=use_cache_potion(peer,character,request.item,potion,&mut store,&mut scene,encounters.as_mut(),now_ms) {
+                                                    replies.extend(peer.send_event(&script::chat(&error.to_string(),1).map_err(other)?,now)?);
+                                                }
+                                                return Ok(replies);
+                                            }
                                             if store.characters[&character].inventory.items().any(|i|i.id==request.item&&crate::recovered_quests::use_profile(i.definition).is_some()) {
                                                 if request.owner!=character{return Err(invalid("Quest elixir owner mismatch"));}
                                                 if let Err(error)=use_recovered_elixir(peer,character,request.item,&mut store,&mut scene) {
@@ -5035,7 +6131,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         && matches!(
                                                             item.definition,
                                                             crate::item_services::POTION_DEFINITION
-                                                                | crate::crafting::VIGOR_OUTPUT
+                                                                | crate::crafting::VIGOR_OUTPUT | islands::HONEY
                                                         )
                                                 },
                                             ) {
@@ -5066,7 +6162,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 }
                                                 return Ok(replies);
                                             }
-                                            if unreal_gameplay && store.characters[&character].inventory.items().any(|i|i.id==request.item && i.definition==crate::shelter::GLYPH) {
+                                            if training_glyph {
                                                 if request.owner!=character {return Err(invalid("Glyph owner mismatch"));}
                                                 match use_shelter_glyph(peer,character,request.item,request.target,&store,&mut scene,now_ms) {
                                                     Ok(updates)=>deliveries.extend(updates),
@@ -5081,6 +6177,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             // Older prepared worlds contain two proxy IDs in the vault.
                                             // Route each to the same recovered shard interaction.
                                             let shard = config.portals.then(|| crate::starters::shard_route(request.item)).flatten();
+                                            if request.item == crate::portals::LIGHTHOUSE_DOOR && !tou_ready {
+                                                return Err(invalid("The lighthouse is closed."));
+                                            }
                                             if let Some(route) = portal_routes.get(request.item).or(shard) {
                                                 if request.owner != character {
                                                     return Err(invalid(
@@ -5114,6 +6213,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         matches!(
                                                             object.entity,
                                                             0x4700084d
+                                                                | 0x4700079d
                                                                 | 0x47001451
                                                                 | 0x47001454
                                                                 | 0x4700369a
@@ -5231,7 +6331,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         .or_else(||Some(if dead {"This corpse has no remaining loot."}else{"Select this creature and use an attack or combat skill."}.to_owned()))}else{None};
                                                     let guidance=creature_text.as_deref().unwrap_or_else(||crate::professions::catalog().workshops.iter().find(|w|Some(w.id)==service_entity).map(|w|match w.effect{
                                                         0x6f002ee6=>"Refining workshop: open Skills > Craft, select Refining, then choose a recipe and quantity. Stay within eight meters while crafting.",
-                                                        0x6f002ee7=>"Spellbinding workshop: craft a Good Luck Charm, examine a crafted weapon in your backpack, and type @bind. Type @extract to destroy an infused weapon and save its enchantment in a totem, or @transfer to apply a charged totem.",
+                                                        0x6f002ee7=>"Use a Good Luck Charm on crafted gear here. Clackety teaches Drudge Armor extraction. Extraction destroys the source armor, even on failure. Use a charged Totem on matching gear to apply its bonus.",
                                                         _=>"Crafting workshop: open Skills > Craft and choose a profession. Select a recipe and level, fill its ingredients, then craft while within eight meters. Earn crafting XP and use Raise to advance.",
                                                     }).unwrap_or("Examining this object. Additional scripted actions are not available yet."));
                                                     peer.queue_ordered_batch(vec![examine_target(character,request.item,&store,&scene,&examination_names,encounters.as_ref(),&corpse_loot,now_ms)?,script::chat(guidance,1).map_err(other)?])?;
@@ -5371,7 +6471,113 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             }
                                         }
                                         script::Request::InventoryGive(request) => {
-                                            match use_shelter_guide(peer,character,request.recipient,Some(&request),&mut store,&mut scene,&inventory_metadata,now_ms) {
+                                            let receiver = scene.examination_content(character,request.recipient).map(|npc|npc.entity);
+                                            let pump = receiver == Some(crate::pumping_iron::WELL) ||
+                                                (receiver == Some(crate::windmill::MILLER) && store.characters[&character].inventory.items().any(|i|
+                                                    i.id==request.item && matches!(i.definition,crate::pumping_iron::FERROUS|crate::pumping_iron::BROKEN|crate::pumping_iron::GEM)));
+                                            let result = if let Some(npc)=receiver.filter(|&d| config.initialize_ui && crate::lessons::target(d)) {
+                                                (||{
+                                                    npc_use_reach(character,request.recipient,&scene)?;
+                                                    let amount=u32::try_from(request.quantity).map_err(|_|invalid("Invalid item quantity."))?;
+                                                    let held=store.characters[&character].inventory.items().find(|i|i.id==request.item &&
+                                                        request.owner==character && amount>0 && amount<=i.quantity && i.location==crate::inventory::Location::Bag(request.slot))
+                                                        .ok_or_else(||invalid("Offer that item from its current slot."))?;
+                                                    let info=inventory_metadata.get(&held.definition).copied().flatten().ok_or_else(||invalid("Missing item metadata."))?;
+                                                    let split=if held.quantity>amount{Some(store.next_item_id()?)}else{None};
+                                                    let event=request.give_receipt(held.definition,info,split).map_err(other)?;
+                                                    let mut events=vec![event];
+                                                    if islands::returns(npc, held.definition) {
+                                                        events.push(request.returned_item(held.definition,info).map_err(other)?);
+                                                    }
+                                                    let a=crate::lessons::Action::Give{npc,item:held.id,amount};
+                                                    osteth_service(peer,character,crate::osteth::Action::Lesson(a),Some(request.recipient),events.into(),&mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else if config.initialize_ui && matches!(receiver,Some(crate::osteth::CAULDRON | crate::osteth::SHRINE | crate::osteth::FOUNT)) {
+                                                (|| {
+                                                    npc_use_reach(character,request.recipient,&scene)?;
+                                                    let item=store.characters[&character].inventory.items().find(|i| i.id==request.item &&
+                                                        request.owner==character && request.quantity==1 && i.location==crate::inventory::Location::Bag(request.slot))
+                                                        .ok_or_else(||invalid("Give one item from its current slot."))?;
+                                                    let info=inventory_metadata.get(&item.definition).copied().flatten().ok_or_else(||invalid("Missing quest item metadata."))?;
+                                                    let event=request.completion(item.definition,info).map_err(other)?;
+                                                    osteth_service(peer,character,crate::osteth::Action::Give(receiver.unwrap(),request.item),Some(request.recipient),
+                                                        vec![event].into(),&mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else if config.initialize_ui && receiver==Some(crate::slavetaker::COUNSELOR) {
+                                                (|| {
+                                                    let saved=&store.characters[&character];
+                                                    let head=crate::slavetaker::HEAD;
+                                                    if peer.combat || !saved.progression.alive() || request.owner!=character || request.quantity!=1 ||
+                                                        !saved.inventory.items().any(|x|x.id==request.item && x.definition==head && x.location==crate::inventory::Location::Bag(request.slot)){
+                                                        return Err(invalid("Give the Slavetaker's head from your backpack while at peace."));
+                                                    }
+                                                    npc_use_completion(character,request.recipient,&scene)?;
+                                                    let info=inventory_metadata.get(&head).copied().flatten().ok_or_else(||invalid("Missing head metadata."))?;
+                                                    let receipt=request.completion(head,info).map_err(other)?;
+                                                    recovered_item_exchange(peer,character,crate::slavetaker::COUNSELOR,Some(request.item),vec![receipt],&mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else if config.initialize_ui && matches!(receiver,Some(crate::warder_missions::WARDER|crate::warder_missions::CORPORAL|crate::warder_missions::CAPTAIN|crate::warder_missions::DANTRY)) {
+                                                mission_interaction(peer,character,request.recipient,Some(request.item),Some(&request),&mut store,&mut scene,&inventory_metadata,now_ms)
+                                            } else if config.initialize_ui && pump {
+                                                pump_exchange(peer,character,request.recipient,Some(&request),&mut store,&mut scene,&inventory_metadata,now_ms)
+                                            } else if config.initialize_ui && matches!(receiver,Some(crate::windmill::MILLER|crate::windmill::WINDMILL)) {
+                                                give_windmill(peer,character,&request,&mut store,&mut scene,&inventory_metadata,&mut encounters,&mut bootstrap,now_ms)
+                                            } else if config.initialize_ui && receiver == Some(crate::warder_notebook::SCOUT) {
+                                                (|| {
+                                                    use crate::warder_notebook::{Action,NOTEBOOK};
+                                                    let saved=&store.characters[&character];
+                                                    if request.owner!=character || request.quantity!=1 ||
+                                                        !saved.inventory.items().any(|i| i.id==request.item && i.definition==NOTEBOOK &&
+                                                            i.location==crate::inventory::Location::Bag(request.slot)) {
+                                                        return Err(invalid("Give the Scout his Notebook from your backpack."));
+                                                    }
+                                                    npc_use_completion(character,request.recipient,&scene)?;
+                                                    peer.admit_npc_dialogue(now_ms)?;
+                                                    let info=inventory_metadata.get(&NOTEBOOK).copied().flatten()
+                                                        .ok_or_else(||invalid("Missing Notebook metadata."))?;
+                                                    let receipt=request.completion(NOTEBOOK,info).map_err(other)?;
+                                                    notebook_transaction(peer,character,Action::Return(request.item),vec![receipt],
+                                                        &mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else if config.initialize_ui && receiver == Some(crate::esper_camp::WARDER) {
+                                                (|| {
+                                                    use crate::esper_camp::{Action, BONE};
+                                                    let saved = &store.characters[&character];
+                                                    if request.owner != character || request.quantity != 1 ||
+                                                        !saved.inventory.items().any(|i| i.id == request.item && i.definition == BONE &&
+                                                            i.location == crate::inventory::Location::Bag(request.slot)) {
+                                                        return Err(invalid("Give the Esper Warder one Drudge Cadre Bone from your backpack."));
+                                                    }
+                                                    npc_use_completion(character,request.recipient,&scene)?;
+                                                    peer.admit_npc_dialogue(now_ms)?;
+                                                    let info = inventory_metadata.get(&BONE).copied().flatten()
+                                                        .ok_or_else(|| invalid("Missing Cadre Bone metadata."))?;
+                                                    let receipt = request.completion(BONE,info).map_err(other)?;
+                                                    esper_transaction(peer,character,Some(request.recipient),Action::Return(request.item),
+                                                        vec![receipt],&mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else if config.initialize_ui && receiver == Some(crate::arwic_mines::NPC) {
+                                                (|| {
+                                                    use crate::arwic_mines::{Action, SWORD, owned};
+                                                    let saved = &store.characters[&character];
+                                                    if request.owner != character || request.quantity != 1 || saved.quests.arwic.phase != 4
+                                                        || owned(&saved.inventory, SWORD) != Some(request.item)
+                                                        || !saved.inventory.items().any(|i| i.id == request.item &&
+                                                            i.location == crate::inventory::Location::Bag(request.slot)) {
+                                                        return Err(invalid("Give the requested Arwic Mines Short Sword from your backpack."));
+                                                    }
+                                                    npc_use_completion(character,request.recipient,&scene)?;
+                                                    peer.admit_npc_dialogue(now_ms)?;
+                                                    let info = inventory_metadata.get(&SWORD).copied().flatten()
+                                                        .ok_or_else(|| invalid("Missing quest sword metadata."))?;
+                                                    let give = request.completion(SWORD, info).map_err(other)?;
+                                                    arwic_exchange(peer,character,Some(request.recipient),Action::Talk,vec![give],
+                                                        &mut store,&mut scene,&inventory_metadata)
+                                                })()
+                                            } else {
+                                                use_shelter_guide(peer,character,request.recipient,Some(&request),&mut store,&mut scene,&inventory_metadata,now_ms)
+                                            };
+                                            match result {
                                                 Ok(updates)=>deliveries.extend(updates),
                                                 Err(error)=>peer.queue_ordered_batch(vec![script::chat(&error.to_string(),1).map_err(other)?])?,
                                             }
@@ -5594,10 +6800,12 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             if peer.pending_skill.is_some() {
                                                 peer.cancel_attack(character, &mut encounters)?;
                                             }
+                                            let mut finishing_swing = false;
                                             let enabled = match request {
                                                 script::Request::StopAttack(_) => {
                                                     if let Some(runtime) = &mut encounters {
-                                                        runtime.stop(character);
+                                                        runtime.stop_repeating(character);
+                                                        finishing_swing = runtime.attacking_target(character).is_some();
                                                     }
                                                     // Targeted cancellation does not leave combat
                                                     // stance (native StopAttacking vs PeaceMode).
@@ -5711,7 +6919,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             // acknowledgement after the attack state has changed.
                                             peer.queue_ordered_batch(vec![response])?;
                                             peer.combat = enabled;
-                                            if config.initialize_ui {
+                                            // Re-entering the same mode can interrupt the release
+                                            // playing on the attacker and nearby clients.
+                                            if config.initialize_ui && !finishing_swing {
                                                 deliveries.extend(training_combat_visual(
                                                     peer, character, &store, &mut scene, enabled,
                                                     false, false,
@@ -6013,6 +7223,8 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                     {
                                                         peer.last_chat_ms = Some(now_ms);
                                                         if !training_quest_enabled
+                                                            && !(store.characters[&character].is_drudge() && words.len()==2
+                                                                && words[1].eq_ignore_ascii_case("shelter"))
                                                             && store.characters[&character]
                                                                 .quests
                                                                 .get()
@@ -6046,7 +7258,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         && config.lifestones
                                                     {
                                                         peer.last_chat_ms = Some(now_ms);
-                                                        match recall::begin(peer, character, None, &store, &mut scene, now_ms) {
+                                                        match recall::begin(peer, character, None, &store, &mut scene, now_ms, world_clock.at(now)) {
                                                             Ok(updates) => {
                                                                 deliveries.extend(updates)
                                                             }
@@ -6228,7 +7440,13 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                         ));
                                     }
                                     scene.prepare_cell(update.placement.cell)?;
+                                    let origin = motion.placement;
                                     motion.accept(update).map_err(other)?;
+                                    if let Some((until, _)) = &mut peer.drudge_intro {
+                                        if !origin.distance(motion.placement).is_some_and(|d| d < 0.05) {
+                                            *until = 0;
+                                        }
+                                    }
                                     let fall_damage = motion.fall.resolve_landing(
                                         update.placement.coordinates[2],
                                         store.characters[&character].progression.max_health(),
@@ -6404,9 +7622,25 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 .filter(|r| profile.supports(r))
                                                 .cloned()
                                             {
+                                                peer.drudge_intro = None;
+                                                if let Some(intro) = drudge.as_ref().filter(|_| request.race == crate::appearance::DRUDGE
+                                                    && store.characters[&character_id].instance == 0 && store.placement(character_id).is_none()) {
+                                                    let geometry = profile.geometry.as_mut().ok_or_else(||invalid("Drudge arrival needs terrain"))?;
+                                                    let floor = crate::drudge::landing(geometry, &intro.starts, character_id)?;
+                                                    store.start_drudge(&peer.session.account, character_id, floor)?;
+                                                }
                                                 let saved_placement = store
                                                     .placement(character_id)
-                                                    .unwrap_or(profile.start(&request));
+                                                    .unwrap_or_else(|| {
+                                                        if request.race == crate::appearance::EMPYREAN && !empyrean_ready {
+                                                            // Keep the old start for packs without a working Quick Exit.
+                                                            let mut start = crate::movement::Placement::HUMAN_START;
+                                                            start.coordinates[2] = -45.01953;
+                                                            start
+                                                        } else {
+                                                            profile.start(&request)
+                                                        }
+                                                    });
                                                 let placement=if store.characters[&character_id].progression.alive() &&
                                                     scene.content_placement(0x8140000000030048).is_some() {
                                                     crate::shelter::recover_vault_arrival(saved_placement)
@@ -6443,11 +7677,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         )?;
                                                     }
                                                 }
-                                                if store.characters[&character_id].skills.entries().count() + 3 <= 128
-                                                    && store.ensure_starter_skills(
-                                                        &peer.session.account,
-                                                        character_id,
-                                                    )?
+                                                if store.ensure_starter_skills(
+                                                    &peer.session.account,
+                                                    character_id,
+                                                )?
                                                 {
                                                     eprintln!(
                                                         "Starter skills saved for character {character_id}"
@@ -6481,6 +7714,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                 peer.pending_skill = None;
                                                 peer.motion =
                                                     Some(Motion::new(placement, instance));
+                                                if let Some(skills) = abilities.as_mut() {
+                                                    skills.clear_combos(character_id);
+                                                }
                                                 active_characters.insert(character_id, addr);
                                                 scene
                                                     .enter_hidden(
@@ -6520,7 +7756,8 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                                     || c.inventory.items().next().is_some()
                                                                     || c.progression != crate::progression::Progression::default()
                                                                     || !c.skills.is_empty()
-                                                                    || c.quests.get().is_some()
+                                                                    || c.quests != crate::quests::Book::default()
+                                                                    || c.gameplay_options.is_some()
                                                             })
                                                         }
                                                         _ => None,
@@ -6544,7 +7781,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         } else {
                                                             &saved.hotbar
                                                         };
-                                                        let restored = crate::ui::player_all_quests_options(
+                                                        let (strip, registry) = crate::effects::Strip::restore(
+                                                            saved, effects_epoch_ms + now_ms, world_clock.at(now),
+                                                        );
+                                                        let restored = crate::ui::player_with_effects(
                                                             saved.ui.as_ref(),
                                                             Some(hotbar),
                                                             Some(&saved.inventory),
@@ -6552,6 +7792,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                             Some(&saved.skills),
                                                             Some(&saved.quests),
                                                             saved.gameplay_options.as_ref(),
+                                                            registry,
                                                         )
                                                         .map_err(other)?;
                                                         let instance=peer.motion.as_ref().ok_or_else(||invalid("inventory bootstrap without avatar lifetime"))?.instance;
@@ -6571,6 +7812,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         events.push(restored);
                                                         events.extend(crate::ui::shared_skill_reset(saved.skills.shared_reset()));
                                                         peer.queue_event_batch(events)?;
+                                                        peer.effects = strip;
                                                     } else {
                                                         peer.queue_scene(Arc::from(packet))?;
                                                     }
@@ -6580,7 +7822,19 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                                         config.initialize_ui,
                                                         &store.characters[&character_id].professions,
                                                         &store.characters[&character_id].quests,
+                                                        store.characters[&character_id].creation.as_ref().map_or(1, |r| r.race),
                                                     ).map_err(other)?)?;
+                                                }
+                                                if empyrean_ready && placement.cell >> 16 == 0x03d8 {
+                                                    let saved=&store.characters[&character_id];
+                                                    let mut directions=Vec::new();
+                                                    if tower_enabled {
+                                                        directions.push(script::chat(saved.quests.sundering.guidance(Some(&saved.inventory)),1).map_err(other)?);
+                                                    }
+                                                    if !tower_enabled || saved.quests.sundering==crate::sundering::Step::Start {
+                                                        directions.push(script::chat("To skip training, take the west passage, read the Exit Warning Stone, use the Warning Skull, then enter the Quick Exit to Arwic.",1).map_err(other)?);
+                                                    }
+                                                    peer.queue_event_batch(directions)?;
                                                 }
                                                 // The destination must be available to render
                                                 // before the client acknowledges it. Receiving
@@ -6632,6 +7886,16 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                                             .extend(scene.activate(character).map_err(other)?);
                                         deliveries.extend(portal::scene_ready(peer, character, &mut scene)?);
                                         if first {
+                                            // Start only after the client has a world and can acknowledge
+                                            // playback. Drudges have no tutorial portal or physical shard.
+                                            if let Some(intro) = drudge.as_ref().filter(|_| store.characters[&character].drudge_intro_pending) {
+                                                peer.queue_ordered_batch(vec![
+                                                    crate::drudge::welcome().map_err(other)?,
+                                                    portal::award_scene(crate::drudge::SCENE)?,
+                                                    script::private_call(0x82130021, &intro.story).map_err(other)?,
+                                                ])?;
+                                                peer.drudge_intro = Some((now_ms.saturating_add(110_000), intro.story.clone()));
+                                            }
                                             // Pyreal Player.StartFX(Enter_World) lasts until the first accepted movement.
                                             let events=player_fx(peer,&mut scene,character,store.characters[&character].instance,0x41000010);
                                             peer.entering_world_fx=!events.is_empty();
@@ -6768,6 +8032,10 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         }
                     }
                 }
+                let credits=peers.get_mut(&addr).map(|p|std::mem::take(&mut p.warder_credit)).unwrap_or_default();
+                for (player,credit) in credits {
+                    share_warder(player,credit,None,&groups,&active_characters,&mut peers,&mut store,&mut scene,&inventory_metadata,&mut deliveries);
+                }
                 deliver_scene(
                     deliveries,
                     &active_characters,
@@ -6777,13 +8045,16 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                 )?;
             }
         }
-        let mut item_updates=Vec::new();
+        let mut item_updates=scene.expire_mill(now)?;
         for (addr,peer) in &mut peers {
+            if peer.combat || peer.pending_skill.is_some() {
+                if let Some((until, _)) = &mut peer.drudge_intro { *until = 0; }
+            }
             match portal::tick(peer, &mut store, &mut scene, &inventory_metadata, &mut encounters, &mut bootstrap, now_ms) {
                 Ok(updates) => item_updates.extend(updates),
                 Err(_) => { failed_peers.insert(*addr); },
             }
-            match recall::tick(peer, &mut store, &mut scene, &mut encounters, &mut bootstrap, now_ms) {
+            match recall::tick(peer, &mut store, &mut scene, &mut encounters, &mut bootstrap, now_ms, world_clock.at(now)) {
                 Ok(updates) => item_updates.extend(updates),
                 Err(_) => { failed_peers.insert(*addr); },
             }
@@ -6801,7 +8072,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                     Ok((deliveries, mut summary)) => {
                         summary.apply_us = started.elapsed().as_micros() as u64;
                         deliver_scene(deliveries, &active_characters, &mut peers, encounters.as_ref(), now_ms, &mut failed_peers)?;
-                        println!("Live edit: +{} -{} ~{} objects, {} rule targets, applied in {} Ã‚Âµs.",
+                        println!("Live edit: +{} -{} ~{} objects, {} rule targets, applied in {} ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Âµs.",
                             summary.added, summary.removed, summary.replaced, summary.rules, summary.apply_us);
                         Ok(summary)
                     }
@@ -6835,12 +8106,23 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                 now_ms,
                 &scene,
                 &mut store,
-                active_characters.keys().copied(),
+                // A first-time Drudge can be surrounded by outdoor enemies.
+                // Stop filtering on receipt, movement, combat or timeout.
+                active_characters.iter().filter_map(|(&id, addr)| {
+                    let watching = peers.get(addr).and_then(|p| p.drudge_intro.as_ref())
+                        .is_some_and(|(until, _)| now_ms < *until);
+                    (!watching).then_some(id)
+                }),
                 bootstrap.as_mut().and_then(|b|b.geometry.as_mut()),
                 Some(&groups),
             )?;
             let mut updates = Vec::new();
             for event in events {
+                if let crate::encounters::Event::Hit { victim, .. } = &event {
+                    if store.characters.get(victim).is_some_and(|c| !c.progression.alive()) {
+                        if let Some(skills) = abilities.as_mut() { skills.clear_combos(*victim); }
+                    }
+                }
                 match event {
                     crate::encounters::Event::IdolVisual(actor, action) => {
                         match scene.idol_presentation(actor, action) {
@@ -6890,15 +8172,15 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                             }
                         }
                     }
-                    crate::encounters::Event::Move {actor,placement} => {
+                    crate::encounters::Event::Move {actor,placement,motion} => {
                         // Use the same sample instant as the movement budget.
                         // Timestamping after variable collision/serialization work
                         // compresses or stretches otherwise steady native steps.
-                        updates.extend(scene.move_creature(actor,placement,(world_clock.at(now)*1000.0) as u64)?);
+                        updates.extend(scene.creature_sample(actor,placement,(world_clock.at(now)*1000.0) as u64,motion)?);
                     }
-                    crate::encounters::Event::Projectile { player, target, profile, flight_ms } => {
+                    crate::encounters::Event::Projectile { player, target, profile, flight_ms, speed } => {
                         // A saturated cosmetic pool must never terminate the world server.
-                        match projectiles.fire(&scene, player, target, profile, flight_ms, now_ms) {
+                        match projectiles.fire(&scene, player, target, profile, flight_ms, speed, now_ms) {
                             Ok(deliveries) => updates.extend(deliveries),
                             Err(error) => {
                                 let reason=format!("Projectile presentation: {error}");
@@ -6926,12 +8208,16 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                             updates.extend(player_fx_action(peer,&mut scene,target,store.characters[&target].instance,fx,stop));
                         } else if let Ok(deliveries)=scene.content_effect_action(target,fx,stop) {updates.extend(deliveries);}
                     }
-                    crate::encounters::Event::Swing(player) => {
+                    crate::encounters::Event::Swing(player) | crate::encounters::Event::ClawSwing {player, ..} => {
                         if let Some(addr) = active_characters.get(&player) {
                             if let Some(peer) = peers.get_mut(addr) {
-                                let casting=peer.pending_skill.is_some();
-                                match training_combat_visual(
-                                    peer, player, &store, &mut scene, true, true, casting,
+                                let auto = match event {
+                                    crate::encounters::Event::ClawSwing {skill,behavior,rate,..} => Some((skill,behavior,rate)),
+                                    _ => None,
+                                };
+                                let casting = auto.is_none() && peer.pending_skill.is_some();
+                                match combat_presentation(
+                                    peer, player, &store, &mut scene, true, true, casting, auto,
                                 ) {
                                     Ok(deliveries) => updates.extend(deliveries),
                                     Err(error) => {
@@ -6946,6 +8232,26 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         }
                     }
                     crate::encounters::Event::Loot {actor,player,entity,level,home,ai}=>{
+                        use crate::warder_missions as m;
+                        if matches!(entity,m::GUARD|m::MYSTIC|m::KEEPER|crate::warder_notebook::BANDIT) {
+                            share_warder(player,m::Credit::Kill(entity),Some(actor),&groups,&active_characters,&mut peers,&mut store,&mut scene,&inventory_metadata,&mut updates);
+                        }
+                        // 1485308826: phase 20 at 52217, grant 52220 and
+                        // Create 52226 owned by the player before any open.
+                        // Keep the existing quest-bound corpse path for a full bag.
+                        if entity==islands::SCOUT && !ai.loot_proof && crate::data_profile::unconverted_7230() {
+                            let saved=&store.characters[&player];
+                            if saved.inventory.free_slot().is_some() && islands::orders_drop(
+                                &saved.quests.osteth.lessons,entity,&saved.inventory,crate::recovered_quests::now()).is_some() {
+                                if let Some(peer)=active_characters.get(&player).and_then(|addr|peers.get_mut(addr)) {
+                                    let action=crate::osteth::Action::Lesson(crate::lessons::Action::IslandTake(islands::NOTE));
+                                    match osteth_service(peer,player,action,None,Vec::new().into(),&mut store,&mut scene,&inventory_metadata) {
+                                        Ok(sent)=>updates.extend(sent),
+                                        Err(e)=>eprintln!("Burun Orders delivery for {player}: {e}"),
+                                    }
+                                }
+                            }
+                        }
                         let saved=&store.characters[&player];
                         let hammer=entity==crate::arwic_mines::OUTCAST && !ai.loot_proof
                             && home.cell>>16==0x7cb9 && home.cell&65535>=256
@@ -6957,22 +8263,62 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                             crate::slavetaker::drop_run(&saved.quests.recovered,&saved.inventory,crate::recovered_quests::now())
                         } else {None};
                         let shelter_item=crate::shelter::drop(&saved.quests,&saved.inventory,entity)
+                            .or_else(|| if !ai.loot_proof && home.cell>>16==0x03d8 {
+                                crate::sundering::drop(&saved.quests,&saved.inventory,entity)
+                            } else {None})
                             .and_then(|definition|crate::shelter::item(definition,1,0));
-                        let quest_item=if shelter_item.is_some() {shelter_item}
+                        let key_run=if entity==crate::warder_missions::GUARD && home.cell>>16==0x9a98 && !ai.loot_proof {
+                            saved.quests.missions.key_run(crate::recovered_quests::now())
+                        }else{None};
+                        let now=crate::recovered_quests::now();
+                        let ingredient=saved.quests.osteth.brew.drop(entity,now);
+                        let trophy=if ai.loot_proof || ingredient.is_some() {None}
+                            else if entity==crate::lessons::VELD {
+                                saved.quests.osteth.lessons.carenzi(&saved.inventory,now)
+                            } else if crate::data_profile::unconverted_7230() {
+                                islands::orders_drop(&saved.quests.osteth.lessons,entity,&saved.inventory,now)
+                                    .or_else(||islands::grub_drop(&saved.quests.osteth.lessons,entity,&saved.inventory,now))
+                                    .or_else(||islands::mucor_drop(&saved.quests.osteth.lessons,entity,&saved.inventory,now)
+                                        .filter(|_|corpse_loot.mucor_claw_roll(actor)))
+                                    .or_else(||saved.quests.osteth.lessons.reedshark(entity,&saved.inventory,now))
+                            } else {None};
+                        let lesson_run=trophy.as_ref().map(|(_,start)|*start);
+                        let brew_run=ingredient.as_ref().map(|_|saved.quests.osteth.brew.started);
+                        let quest_item=if let Some((item,_))=trophy {Some(item)} else if let Some(item)=ingredient { Some(item) }
+                            else if key_run.is_some(){Some(crate::warder_missions::item(crate::warder_missions::KEY,1,0))}
+                            else if shelter_item.is_some() {shelter_item}
+                            else if let Some(item) = saved.quests.lost_wish.drop(entity, &saved.inventory) { Some(item) }
                             else if slavetaker_run.is_some() {Some(crate::slavetaker::head())}
                             else if shreth_run.is_some() {Some(crate::omishan_collection::rawhide())}
                             else if hammer {Some(crate::arwic_mines::item(crate::arwic_mines::HAMMER,1,0,1)?)}
                             else if entity==crate::warder_notebook::BANDIT&&!ai.loot_proof&&saved.quests.notebook.can_loot(&saved.inventory,crate::recovered_quests::now()) {Some(crate::warder_notebook::item(crate::warder_notebook::NOTEBOOK,1,0)?)}
                             else if entity==crate::esper_camp::CADRE&&!ai.loot_proof&&saved.quests.esper.can_loot(&saved.inventory,crate::recovered_quests::now()) {Some(crate::esper_camp::item(crate::esper_camp::BONE,1,0,1)?)}else{None};
+                        let cadre=quest_item.as_ref().is_some_and(|i|i.definition==crate::esper_camp::BONE);
                         let notebook=quest_item.as_ref().is_some_and(|i|i.definition==crate::warder_notebook::NOTEBOOK);
                         let count=corpse_loot.add_with_quest_at_level(actor,player,now_ms,entity,level,ai,quest_item,Some(home));
                         let eligible=groups.members(player).into_iter().filter(|id|active_characters.contains_key(id) && scene.can_observe(*id,actor)).collect();
                         corpse_loot.share(actor,groups.loot_recipients(player,actor,&eligible));
-                        if let Some(started) = shreth_run.or(slavetaker_run) {corpse_loot.bind_quest_run(actor,started);}
+                        if let Some(started) = lesson_run.or(brew_run).or(shreth_run).or(slavetaker_run).or(key_run) {corpse_loot.bind_quest_run(actor,started);}
+                        if cadre {corpse_loot.bind_quest_run(actor,saved.quests.esper.started);}
                         if notebook {corpse_loot.bind_quest_run(actor,saved.quests.notebook.started);}
                         if count>0 {updates.push(crate::scene::Delivery{recipient:player,data:script::chat("Loot remains on the defeated creature. Double-click its body to open it.",1).map_err(other)?.into()});}
                     }
                     crate::encounters::Event::Quest { player, previous, book } => {
+                        for (&id, state) in &book.recovered.0 {
+                            if state.completed == 0 || previous.recovered.0.get(&id).is_some_and(|s| s.completed != 0) { continue; }
+                            if let Some(table) = crate::recovered_quests::receipt_table(id) {
+                                updates.push(crate::scene::Delivery {recipient:player,
+                                    data:script::quest_xp(table, state.rewarded_xp).into()});
+                            }
+                        }
+                        if book.osteth.incursion.completed != 0 && previous.osteth.incursion.completed == 0 {
+                            updates.push(crate::scene::Delivery {recipient:player,
+                                data:script::quest_xp(0x25001556, crate::osteth::INCURSION_XP).into()});
+                        }
+                        if previous.lost_wish.started == 0 && book.lost_wish.started != 0 {
+                            updates.push(crate::scene::Delivery {recipient:player,
+                                data:crate::crafting::learned_recipe(crate::lost_wish::ANTIDOTE).map_err(other)?.into()});
+                        }
                         for event in book.updates_since(&previous).map_err(other)? {
                             updates.push(crate::scene::Delivery {recipient:player,data:event.into()});
                         }
@@ -7043,6 +8389,7 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                             });
                         }
                         if previous.alive() && !state.alive() {
+                            fail_mist(&mut store, player, crate::recovered_quests::now(), &mut updates)?;
                             for wire in [
                                 crate::ui::death_notice("You were defeated by a creature.")
                                     .map_err(other)?,
@@ -7104,14 +8451,55 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
             let mut updates=Vec::new();
             let quest_time = crate::recovered_quests::now();
             for &character in active_characters.keys() {
+                let owner=&store.characters[&character];
+                if owner.progression.alive() && owner.quests.osteth.lessons.expired(quest_time) {
+                    let before=owner.quests.clone();
+                    let account=owner.account.clone();
+                    store.osteth_transaction(&account,character,crate::osteth::Action::Lesson(crate::lessons::Action::Expire),quest_time)?;
+                    for data in store.characters[&character].quests.updates_since(&before).map_err(other)? {
+                        updates.push(crate::scene::Delivery{recipient:character,data:data.into()});
+                    }
+                }
+                let owner=&store.characters[&character];
+                if owner.quests.osteth.mist.overdue(quest_time) || !owner.progression.alive() && owner.quests.osteth.mist.underway() {
+                    fail_mist(&mut store,character,quest_time,&mut updates)?;
+                }
+                // The last kill earns a hide even in combat. Keep the claim pending
+                // through full bags, portal transitions and a restart before delivery.
+                let saved = &store.characters[&character];
+                if saved.quests.lost_wish.pending_hide() && saved.inventory.free_slot().is_some()
+                    && saved.progression.alive() && scene.can_observe(character, character) {
+                    if let Some(peer) = peers.get_mut(&active_characters[&character]).filter(|p| p.logout_pending.is_none()) {
+                        match lost_wish_service(peer, character, crate::lost_wish::Action::GrantHide,
+                            Vec::new(), &mut store, &mut scene, &inventory_metadata) {
+                            Ok(deliveries) => updates.extend(deliveries),
+                            Err(err) => {
+                                eprintln!("Lost Wish hide delivery deferred for {character}: {err}");
+                                failed_peers.insert(active_characters[&character]);
+                            }
+                        }
+                    }
+                }
                 let saved = &store.characters[&character];
                 let courage = saved.quests.exploration.boon(crate::exploration_quests::Boon::Courage, quest_time).is_some();
+                let vim = islands::shiny_worn(&saved.inventory);
                 let focus = saved.quests.windmill.renewed_focus(quest_time).is_some();
-                if saved.progression.obelisk_courage != courage || saved.progression.renewed_focus != focus {
+                let heart = saved.quests.esper.sound_heart(quest_time).is_some();
+                let boon = saved.quests.osteth.boon(quest_time).is_some();
+                if saved.progression.moarsman_vim != vim || saved.progression.tanacha_boon != boon || saved.progression.obelisk_courage != courage || saved.progression.renewed_focus != focus || saved.progression.sound_heart != heart {
                     let previous = saved.progression.clone();
                     let account = saved.account.clone();
                     if previous.obelisk_courage != courage {
                         store.progression_command(&account, character, crate::progression::Command::SetObeliskCourage(courage))?;
+                    }
+                    if previous.sound_heart != heart {
+                        store.progression_command(&account, character, crate::progression::Command::SetSoundHeart(heart))?;
+                    }
+                    if previous.tanacha_boon != boon {
+                        store.progression_command(&account, character, crate::progression::Command::SetTanachaBoon(boon))?;
+                    }
+                    if previous.moarsman_vim != vim {
+                        store.progression_command(&account, character, crate::progression::Command::SetMoarsmanVim(vim))?;
                     }
                     if previous.renewed_focus != focus {
                         store.progression_command(&account, character, crate::progression::Command::SetRenewedFocus(focus))?;
@@ -7147,16 +8535,9 @@ pub fn run_with_services(config: Config, auth_data: Option<PathBuf>, local_accou
                         lifetime.until = lifetime.until.saturating_add(effects_epoch_ms);
                     }
                     if let Some(saved) = store.characters.get(character) {
-                        if let Some(lifetime) = saved.quests.windmill.renewed_focus(effect_time / 1000) {
-                            snapshot.insert((0, 0, crate::windmill::renewed_focus_effect()), lifetime);
-                        }
-                        for boon in crate::exploration_quests::Boon::ALL {
-                            if let Some(lifetime) = saved.quests.exploration.boon(boon, effect_time / 1000) {
-                                snapshot.insert((0, 0, boon.effect()), lifetime);
-                            }
-                        }
+                        peer.effects.persistent(saved, &mut snapshot, effect_time);
                     }
-                    let speed = snapshot.contains_key(&(0, 0, crate::exploration_quests::Boon::Speed.effect()));
+                    let speed = snapshot.contains_key(&(*character, 0, crate::exploration_quests::Boon::Speed.effect(), 0));
                     let mut updates = peer.effects.update(snapshot, effect_time, world_clock.at(now)).map_err(other)?;
                     if speed != peer.obelisk_speed {
                         let instance = store.characters[character].instance;
@@ -7386,9 +8767,9 @@ mod tests {
         assert!(corpse_action(&mut peer, character, open, &mut loot, &mut store, &mut scene, &metadata, 100).unwrap_err().to_string().contains("level 45"));
         store.progression_command("local", character, crate::progression::Command::AwardXp(1_000_000_000)).unwrap();
         assert!(store.characters[&character].progression.level().number >= 45);
-        let single = Request::Take { container: target, player: character, item: Some(key) };
+        let single = Request::Take { container: target, player: character, item: Some(key), profile: crate::loot::BulkProfile::Legions };
         assert!(corpse_action(&mut peer, character, single, &mut loot, &mut store, &mut scene, &metadata, 101).unwrap_err().to_string().contains("objective"));
-        let all = Request::Take { container: target, player: character, item: None };
+        let all = Request::Take { container: target, player: character, item: None, profile: crate::loot::BulkProfile::Legions };
         corpse_action(&mut peer, character, all, &mut loot, &mut store, &mut scene, &metadata, 102).unwrap();
         assert!(store.characters[&character].inventory.items().any(|i| i.definition == potion.definition));
         assert_eq!(loot.get(target, character, 103).unwrap().items.iter().map(|i|i.id).collect::<Vec<_>>(), vec![key]);
@@ -7460,8 +8841,15 @@ mod tests {
             binding_target: None,
             emotes: crate::emotes::State::default(),
             entering_world_fx: false,
+            esper_story: None,
+            sundering_story: None,
+            drudge_intro: None,
             portal: None,
             last_inventory_ms: None,
+            warder_credit: Vec::new(),
+            book_view: None,
+            potion_view: None,
+            mill_bearing: None,
             item_motion: None,
             last_examine_ms: None,
             last_world_use_ms: None,

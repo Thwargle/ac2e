@@ -33,19 +33,33 @@ fn infusion(
     output: u64,
 ) -> io::Result<Vec<Command>> {
     let original = carried(inventory, weapon)
-        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a crafted piece of armor."))?;
+        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a piece of armor."))?;
     let (kind, base) = crate::totem::base(original)
-        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a crafted piece of armor."))?;
+        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a piece of armor."))?;
     let focus = carried(inventory, charm).ok_or_else(|| invalid("Carry the spellbinding component in your backpack."))?;
     if !(focus.definition == CHARM && focus.visual == FOCUS_VISUAL) && crate::totem::charge(focus) != Some(kind) {
         return Err(invalid("The totem does not match this equipment."));
     }
     let mut roll = original.roll.unwrap();
-    let rating = kind.rating(&mut roll);
-    if *rating != base || base > 1000 - crate::totem::BONUS {
-        return Err(invalid("This item cannot hold another infusion."));
+    let spell = focus.roll.map_or(0, |r|r.magic.spells[0]);
+    if crate::armor_magic::is_loot(original) {
+        if roll.magic.stronger_armor_on_item(spell) {
+            return Err(invalid("A stronger armor enchantment is already on this item."));
+        }
+        if !roll.magic.attach(if spell==0 {crate::armor_magic::CHARM} else {spell}) {
+            return Err(invalid("This armor has no open slot or already has that enchantment."));
+        }
+    } else {
+        if roll.magic!=Default::default() || *kind.rating(&mut roll)!=base {
+            return Err(invalid("This item cannot hold another infusion."));
+        }
+        if spell!=0 {
+            roll.magic.spells[0]=spell;
+        } else {
+            if base>1000-crate::totem::BONUS {return Err(invalid("This item cannot hold another infusion."));}
+            *kind.rating(&mut roll)+=crate::totem::BONUS;
+        }
     }
-    *rating += crate::totem::BONUS;
     let mut result = original.clone();
     result.id = output;
     result.roll = Some(roll);
@@ -75,6 +89,53 @@ fn exchange(inventory: &Inventory, inputs: &[u64], mut result: Item) -> io::Resu
     );
     plan.push(Command::Grant(result));
     Ok(plan)
+}
+
+#[cfg(test)]
+#[test]
+fn compound_totem_transfers_as_one_charge_and_preserves_rank() {
+    use crate::inventory::{Roll, ITEM_NAMESPACE};
+    let id = ITEM_NAMESPACE + 1;
+    let burning = (54 << 16) | 0x26ea;
+    let cap = Item {
+        id,
+        definition: 0x4700458d,
+        visual: 0x1f001be8,
+        location: Location::Bag(0),
+        quantity: 1,
+        stack_limit: 1,
+        equipment_mask: 1,
+        roll: Some(Roll {
+            crafted: true,
+            level: 1,
+            armor: 10,
+            ..Default::default()
+        }),
+    };
+    let mut bag = Inventory::default().apply(&Command::Grant(cap)).unwrap();
+    let mut token = crate::armor_magic::token(id + 1, burning);
+    token.location = Location::Bag(1);
+    bag = bag.apply(&Command::Grant(token)).unwrap();
+    for command in infusion(&bag, id + 1, id, id + 2).unwrap() {
+        bag = bag
+            .apply(&Command::decode(&command.encode()).unwrap())
+            .unwrap();
+    }
+    assert_eq!(bag.items().count(), 1);
+    let bound = bag.items().next().unwrap();
+    assert_eq!(bound.id, id + 2);
+    assert_eq!(
+        crate::armor_magic::extractable(bound).unwrap().spells,
+        [burning, 0]
+    );
+    let worn = bag
+        .apply(&Command::Wear {
+            item: id + 2,
+            slot: 1,
+        })
+        .unwrap();
+    let stats = crate::armor_magic::worn(&worn, 8, 0x59);
+    assert_eq!((stats.rank, stats.damage), (2, 18));
 }
 
 pub(super) enum Binding {
@@ -107,8 +168,10 @@ pub(super) fn bind_weapon(
     }
     let inventory = &store.characters[&character].inventory;
     let output = store.next_item_id()?;
-    let (kind, _) = carried(inventory, weapon).and_then(crate::totem::base)
-        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a crafted piece of armor."))?;
+    let source = carried(inventory, weapon)
+        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a piece of armor."))?;
+    let (kind, _) = crate::totem::base(source)
+        .ok_or_else(|| invalid("Examine a crafted weapon in your backpack, or a piece of armor."))?;
     let armor = kind == crate::totem::Infusion::Armor;
     let (items, message) = match action {
         Binding::Infuse(charm) => (
@@ -116,19 +179,35 @@ pub(super) fn bind_weapon(
             if armor { "Spellbinding infused the armor with +3 armor." } else { "Spellbinding infused the weapon with +3 damage." },
         ),
         Binding::Extract => {
-            if carried(inventory, weapon).and_then(crate::totem::infused).is_none() {
-                return Err(invalid("Examine infused equipment in your backpack. Extraction destroys the source item."));
+            if armor && crate::apparel::required_race(source.definition) == Some(8) {
+                return Err(invalid(if crate::data_profile::unconverted_7230() {
+                    "Use Clackety's Drudge Armor spellbinding recipe to extract this infusion."
+                } else {
+                    "Drudge Armor extraction recipes are unavailable in this release."
+                }));
             }
-            (exchange(inventory, &[weapon], crate::totem::charged_totem(output, kind))?,
-                if armor { "The source armor was destroyed. Its +3 armor infusion is now in a totem." }
-                else { "The source weapon was destroyed. Its +3 damage infusion is now in a totem." })
+            let magic = source.roll.map(|r| r.magic).unwrap_or_default();
+            if armor && magic.spells[0] != 0 {
+                if magic.spells[1] != 0 {
+                    return Err(invalid("This command cannot extract multiple enchantments."));
+                }
+                (exchange(inventory, &[weapon], crate::armor_magic::token(output, magic.spells[0]))?,
+                    "The enchantment was transferred to a Totem.")
+            } else {
+                if crate::totem::infused(source).is_none() {
+                    return Err(invalid("Examine infused equipment in your backpack. Extraction destroys the source item."));
+                }
+                (exchange(inventory, &[weapon], crate::totem::charged_totem(output, kind))?,
+                    if armor { "The source armor was destroyed. Its +3 armor infusion is now in a totem." }
+                    else { "The source weapon was destroyed. Its +3 damage infusion is now in a totem." })
+            }
         }
         Binding::Transfer(selected) => {
             let totem = selected.or_else(|| inventory.items().find(|item|
                 matches!(item.location, Location::Bag(_)) && crate::totem::charge(item) == Some(kind)
             ).map(|i| i.id)).ok_or_else(|| invalid("Carry a matching charged totem."))?;
             (infusion(inventory, totem, weapon, output)?,
-                if armor { "The totem transferred its +3 armor infusion to the armor." }
+                if armor { "The Totem transferred its enchantment to the armor." }
                 else { "The totem transferred its +3 damage infusion to the weapon." })
         }
     };

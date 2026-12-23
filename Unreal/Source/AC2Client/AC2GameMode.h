@@ -19,6 +19,7 @@ UCLASS(Config = Engine)
 class AAC2GameMode : public AGameModeBase
 {
     GENERATED_BODY()
+    friend class FAC2VR;
     friend class FAC2TumerokPassageTest;
     friend class FAC2HeldRunningTest;
   public:
@@ -63,6 +64,10 @@ class AAC2GameMode : public AGameModeBase
     }
     bool CellVisible(uint32 Cell) const { return Stream && Stream->CellVisible(Cell); }
     uint32 SoundTerrain(const FVector& Position) const {return Stream?Stream->SoundTerrain(Position):0;}
+    uint32 MotionTerrain(const FVector& Feet, bool OnLandscape, uint32 ObjectCell=0) const
+    {
+        return Stream ? Stream->MotionTerrain(Feet,OnLandscape,ObjectCell) : 0x80000001;
+    }
     bool InteriorFloorAt(uint32 Cell,const FVector& Position,double MaxDistance,double& Height) const
     {return Stream && Stream->InteriorFloorAt(Cell,Position,MaxDistance,Height);}
     bool WaterAt(const FVector& Position,double& Height) const {return Stream && Stream->WaterAt(Position,Height);}
@@ -114,6 +119,7 @@ class AAC2GameMode : public AGameModeBase
     friend class FAC2ShortcutKeysTest;
     friend class FAC2AnimationContinuityTest;
     friend class FAC2NetworkPresentationTest;
+    friend class FAC2StoryMissileRenderTest;
     friend class FAC2GeneralChatTest;
     friend class FAC2FriendsTest;
     friend class FAC2InventoryTransferTest;
@@ -142,6 +148,9 @@ class AAC2GameMode : public AGameModeBase
             StreamFocus = FVector::ZeroVector;
     bool bReady = false, bTeleport = false, bWaiting = false, bSmoke = false, bSmokeJumped = false;
     bool FrontEnd=true, LoginStarted=false, SmokeAvatarEntering=false;
+    // The 69 room transforms in this copy match Legions 5960 exactly.
+    // The 5960 copy is absent from Icefire's cell archive.
+    static constexpr uint32 SmokeDungeonCell = 0x0afc0110;
     int32 SmokeStage = 0;
     float SmokeTime = 0, StageTime = 0;
     FVector SmokeStart = FVector::ZeroVector;
@@ -226,6 +235,10 @@ class AAC2HUD : public AHUD
     GENERATED_BODY()
   public:
     virtual void DrawHUD() override;
+    virtual void Tick(float DeltaSeconds) override;
+    TSharedPtr<class FAC2VR> VR;
+    void AddSurface(const TSharedRef<SWidget>& Widget, int32 Order);
+    void RemoveSurface(const TSharedRef<SWidget>& Widget);
     virtual void BeginPlay() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
     void InitializeCharacterUI();

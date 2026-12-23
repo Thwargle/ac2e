@@ -80,6 +80,27 @@ bool FAC2AnimationContinuityTest::RunTest(const FString&)
                 FloorActor->SetActorLocation(O->Goal-FVector(0,0,65));O->NextGroundCheck=0;Network.Tick(.05f);
                 const auto Feet=O->Body->GetComponentTransform().TransformPosition(FVector(0,0,O->FootZ));
                 TestTrue(TEXT("Scaled native body meets the queried surface"),FMath::IsNearlyEqual(Feet.Z,O->Goal.Z-58.,.1));
+                auto Sample=[&](bool Launch,bool Contact){
+                    auto Packet=MakeShared<FJsonObject>();
+                    Packet->SetStringField(TEXT("event"),TEXT("position"));
+                    Packet->SetStringField(TEXT("id"),TEXT("actor"));
+                    Packet->SetNumberField(TEXT("cell"),O->Cell);
+                    Packet->SetBoolField(TEXT("impulse"),Launch);
+                    Packet->SetBoolField(TEXT("contact"),Contact);
+                    const auto Point=(O->Goal-AC2::BlockOrigin(O->Cell>>16))/100;
+                    Packet->SetArrayField(TEXT("position"),{MakeShared<FJsonValueNumber>(Point.X),
+                        MakeShared<FJsonValueNumber>(Point.Y),MakeShared<FJsonValueNumber>(Point.Z)});
+                    Network.Handle(Packet);Network.Tick(.05f);
+                };
+                Sample(true,false);
+                TestTrue(TEXT("Impulse clears old floor adjustment"),O->ImpulseFlight &&
+                    FMath::IsNearlyEqual(O->Body->GetRelativeLocation().Z,-O->FootZ,.01));
+                Sample(false,false);
+                TestTrue(TEXT("Air sample stays off nearby floor"),O->ImpulseFlight &&
+                    FMath::IsNearlyEqual(O->Body->GetRelativeLocation().Z,-O->FootZ,.01));
+                Sample(false,true);
+                TestTrue(TEXT("Contact restores native foot correction"),!O->ImpulseFlight &&
+                    FMath::IsNearlyEqual(O->Body->GetComponentTransform().TransformPosition(FVector(0,0,O->FootZ)).Z,O->Goal.Z-58.,.1));
                 FloorActor->Destroy();O->NextGroundCheck=0;Network.Tick(.05f);
                 TestTrue(TEXT("Leaving a surface clears its offset"),FMath::IsNearlyEqual(O->Body->GetRelativeLocation().Z,-O->FootZ,.01));
             }
@@ -229,6 +250,35 @@ bool FAC2AnimationContinuityTest::RunTest(const FString&)
     }
     Mode->Stream.Reset();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2SkillHookTest,"AC2.Data.SkillStoryHooks",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2SkillHookTest::RunTest(const FString&)
+{
+    FAC2SkillData Skills;
+    if(!TestTrue(TEXT("Open active skill catalogue"),Skills.Open(AC2::ResolveDatDirectory(TEXT("")))))return false;
+    int32 Total=0;
+    for(const auto& Pair:Skills.Records)
+    {
+        int32 Count=0;
+        while(Skills.Hook(Pair.Key,Count))++Count;
+        Total+=Count;
+    }
+    AddInfo(FString::Printf(TEXT("Decoded %d attack hooks across %d records"),Total,Skills.Records.Num()));
+    // Independently enumerated using import_skill_effects.objects on the selected DAT.
+    if(Skills.Records.Num()==2144)TestEqual(TEXT("Icefire hook coverage"),Total,2723);
+    else if(Skills.Records.Num()==2113)TestEqual(TEXT("Legions hook coverage"),Total,2706);
+    else TestTrue(TEXT("Nonempty hook catalogue"),Total>0);
+    TestFalse(TEXT("Slithering Flames windup is not a release"),Skills.Missile(0x65,0).IsSet());
+    auto First=Skills.Missile(0x65,1),Second=Skills.Missile(0x65,2);
+    if(TestTrue(TEXT("Both Slithering Flames missiles decode"),First && Second))
+    {
+        TestEqual(TEXT("Two hooks reference the same native projectile"),First->Entity,Second->Entity);
+        if(Skills.Records.Num()==2144)TestEqual(TEXT("Icefire projectile DID"),First->Entity,0x470004c2u);
+        if(Skills.Records.Num()==2113)TestEqual(TEXT("Legions projectile DID"),First->Entity,0x47000d10u);
+    }
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2NetworkPresentationTest,"AC2.Network.CorpseAndMissilePresentation",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2NetworkPresentationTest::RunTest(const FString&)
@@ -317,6 +367,18 @@ bool FAC2NetworkPresentationTest::RunTest(const FString&)
         }
         TestFalse(TEXT("Invalid hook does not borrow another missile"),Skills.Missile(0x316,99).IsSet());
         TestFalse(TEXT("A melee hook does not invent a projectile"),Skills.Missile(0x2a0,0).IsSet());
+        const auto CastCue=Skills.Hook(0x114,0),Strike=Skills.Hook(0x114,1),Volley=Skills.Hook(0x31d,0),Derived=Skills.Hook(0x3f8,0);
+        if(TestTrue(TEXT("Indexed area, missile and derived hooks resolve"),CastCue && Strike && Volley && Derived))
+        {
+            TestEqual(TEXT("Earthquake cast only on first hook"),CastCue->Reaction(0x40000008).AttackerFX,0x810001cdu);
+            TestEqual(TEXT("Second hook uses independent impact"),Strike->Reaction(0x40000008).TargetFX,0x410002e8u);
+            TestEqual(TEXT("Result B branches to different target effect"),Strike->Reaction(0x4000000b).TargetFX,0x410004a9u);
+            TestEqual(TEXT("Result 9 branches to alternate behavior"),Strike->Reaction(0x40000009).TargetBehavior,0x4100007du);
+            TestEqual(TEXT("Unknown result has no target behavior"),Strike->Reaction(0).TargetBehavior,0u);
+            TestEqual(TEXT("Volley impact"),Volley->Reaction(0x40000008).TargetFX,0x8100025au);
+            TestEqual(TEXT("Derived hook impact"),Derived->Reaction(0x40000008).TargetFX,0x410004d8u);
+        }
+        TestFalse(TEXT("Out of range attack hook has no fallback"),Skills.Hook(0x114,2).IsSet());
         auto Shooter=MakeUnique<FAC2Network::FObject>();Shooter->Instance=8;Shooter->Placed=true;Shooter->Cell=Cell;Shooter->Goal=Focus;
         auto ShooterVisual=MakeShared<FJsonObject>();ShooterVisual->SetNumberField(TEXT("did"),0x1f000025);
         auto* ShooterObject=Shooter.Get();Net.Objects.Add(TEXT("shooter"),MoveTemp(Shooter));
@@ -328,13 +390,13 @@ bool FAC2NetworkPresentationTest::RunTest(const FString&)
         const auto BeforeFX=Net.PlayedEffects;
         Net.ApplyVisual(*ShooterObject,ShooterVisual,false);
         TestTrue(TEXT("Sender creation plays its pending cast once"),ShooterObject->PendingFX.IsEmpty() && Net.PlayedEffects==BeforeFX+1);
-        auto Story=Event(TEXT("story_missiles"),TEXT("shooter"));Story->SetNumberField(TEXT("instance"),7);
+        auto Story=Event(TEXT("story_hooks"),TEXT("shooter"));Story->SetNumberField(TEXT("instance"),7);
         Story->SetStringField(TEXT("attacker"),TEXT("shooter"));Story->SetNumberField(TEXT("skill"),0x316);
         auto Hook=MakeShared<FJsonObject>();Hook->SetNumberField(TEXT("kind"),3);Hook->SetNumberField(TEXT("attack_hook"),0);
         Hook->SetStringField(TEXT("target"),TEXT("enemy"));Story->SetArrayField(TEXT("hooks"),{MakeShared<FJsonValueObject>(Hook)});
-        Net.Handle(Story);TestTrue(TEXT("Stale story cannot create a projectile"),Net.StoryMissiles.IsEmpty());
+        Net.Handle(Story);TestTrue(TEXT("Stale story cannot create a projectile"),Net.StoryHooks.IsEmpty());
         Story->SetNumberField(TEXT("instance"),8);Net.Handle(Story);
-        TestEqual(TEXT("Story fire hook queues one visual without a server missile object"),Net.StoryMissiles.Num(),1);
+        TestEqual(TEXT("Story fire hook queues one visual without a server missile object"),Net.StoryHooks.Num(),1);
         Net.Tick(.01f);auto* Local=Net.Objects.Find(TEXT("story:1"));
         if(TestTrue(TEXT("Story creates a visible projectile with actual DAT geometry"),Local&&(*Local)->Actor.IsValid()&&(*Local)->Model&&Vertices((*Local)->Actor.Get()).Num()>0)){
             TestFalse(TEXT("Story projectile is not hidden"),(*Local)->Actor->IsHidden());
@@ -344,17 +406,61 @@ bool FAC2NetworkPresentationTest::RunTest(const FString&)
         }
         Net.Tick(2.f);Net.Tick(.01f);
         TestFalse(TEXT("Local missile is destroyed after reaching target"),Net.Objects.Contains(TEXT("story:1")));
-        // Exercise the queued release/cancel contract independently of an
-        // individual skeleton's hook count (covered by the DAT animation read).
-        Net.Handle(Story);Net.StoryMissiles.Last().Due=Net.Time+.5;
+        // Use an index past the final trigger to test natural finish vs cancellation.
+        const uint32 Throw=0x410000e2;
+        Story->SetNumberField(TEXT("behavior"),Throw);
+        Hook->SetNumberField(TEXT("anim_hook"),99);
+        auto BeginThrow=[&](){
+            TestTrue(TEXT("Begin native throw"),ShooterObject->Model->PlayBehavior(Throw,0x41000010));
+            Net.Handle(Story);
+        };
+        BeginThrow();
         Net.Tick(.1f);TestEqual(TEXT("Release waits until its animation hook"),Net.NextLocalMissile,uint64(1));
         Net.Handle(Event(TEXT("stop_behavior"),TEXT("shooter")));Net.Tick(.5f);
         TestEqual(TEXT("Cancelled action cannot launch a late projectile"),Net.NextLocalMissile,uint64(1));
-        Net.Handle(Story);Net.StoryMissiles.Last().Due=Net.Time+1;
+        BeginThrow();
         auto NextStory=Event(TEXT("story"),TEXT("shooter"));NextStory->SetNumberField(TEXT("instance"),8);
         Net.Handle(NextStory);
         TestEqual(TEXT("Replacing a completed story flushes its remaining release"),Net.NextLocalMissile,uint64(2));
-        TestTrue(TEXT("Story replacement consumes release only once"),Net.StoryMissiles.IsEmpty());
+        TestTrue(TEXT("Story replacement consumes release only once"),Net.StoryHooks.IsEmpty());
+        BeginThrow();
+        ShooterObject->Model->PlayBehavior(Throw,0x41000010);
+        Net.Tick(.01f);
+        TestTrue(TEXT("Same-key replacement invalidates old callback"),Net.StoryHooks.IsEmpty() && Net.NextLocalMissile==2);
+        BeginThrow();
+        for(int32 Frame=0;Frame<80 && !Net.StoryHooks.IsEmpty();++Frame)Net.Tick(.1f);
+        TestTrue(TEXT("Normal track end flushes a missing trigger once"),Net.StoryHooks.IsEmpty() && Net.NextLocalMissile==3);
+        BeginThrow();
+        ++E->Instance;
+        Net.Handle(NextStory);
+        TestEqual(TEXT("Reused target ID cannot inherit the prior release"),Net.NextLocalMissile,uint64(3));
+        --E->Instance;
+        Story->SetNumberField(TEXT("skill"),0x114);
+        Story->SetNumberField(TEXT("behavior"),0);
+        Hook->SetNumberField(TEXT("kind"),1);
+        Hook->SetNumberField(TEXT("anim_hook"),0);
+        Hook->SetNumberField(TEXT("attack_result"),0x40000008);
+        const auto BeforeCast=Net.PlayedEffects;
+        Net.Handle(Story);Net.Tick(.02f);Net.Tick(.02f);
+        TestTrue(TEXT("Earthquake cast callback fires once without a missile"),Net.PlayedEffects==BeforeCast+1 && Net.NextLocalMissile==3);
+        Hook->SetNumberField(TEXT("attack_result"),0x400000ff);
+        Net.Handle(Story);Net.Tick(.02f);
+        TestEqual(TEXT("Unknown result does not play a successful hit"),Net.PlayedEffects,BeforeCast+1);
+        // Two releases in one update must retain packet order and target identity.
+        Story->SetNumberField(TEXT("skill"),0x65);
+        Hook->SetNumberField(TEXT("kind"),3);
+        Hook->SetNumberField(TEXT("attack_hook"),1);
+        Hook->SetNumberField(TEXT("attack_result"),0);
+        auto Second=MakeShared<FJsonObject>();
+        Second->SetNumberField(TEXT("kind"),3);
+        Second->SetNumberField(TEXT("attack_hook"),2);
+        Second->SetStringField(TEXT("target"),TEXT("shooter"));
+        Story->SetArrayField(TEXT("hooks"),{MakeShared<FJsonValueObject>(Hook),MakeShared<FJsonValueObject>(Second)});
+        Net.Handle(Story);Net.Tick(.01f);
+        auto* FirstShot=Net.Objects.Find(TEXT("story:4"));
+        auto* SecondShot=Net.Objects.Find(TEXT("story:5"));
+        TestTrue(TEXT("Simultaneous callbacks retain both targets in wire order"),
+            FirstShot && SecondShot && (*FirstShot)->MissileTarget==TEXT("enemy") && (*SecondShot)->MissileTarget==TEXT("shooter"));
     }
     Mode->Stream.Reset();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
 }

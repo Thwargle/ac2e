@@ -26,11 +26,20 @@ const uint32 Overviews[] = {0x05e947be, 0x47c002fe, 0x140fff33, 0xbfb2f786, 0xc4
 bool FAC2MapUI::Open(const FString &Directory, FString &Error)
 {
     FVector2D Saved;
-    if(GConfig->GetVector2D(TEXT("AC2.Windows"),TEXT("OverviewMap"),Saved,GGameUserSettingsIni) && !Saved.ContainsNaN())
+    if(GConfig->GetVector2D(*PlacementSection,TEXT("OverviewMap"),Saved,GGameUserSettingsIni) && !Saved.ContainsNaN())
         OverviewOrigin=Saved;
     Ready = Native.Open(Directory, Error) && Data.Open(Directory, Error) &&
             RadarData.Open(Directory,Error) &&
             Local.Open(FPaths::Combine(Directory, TEXT("local_English.dat")), 3, Error);
+    MapBackgroundImage = 0;
+    if (Ready)
+    {
+        // Both layouts reference the same map backdrop through this element and state.
+        const auto* Backdrop = Native.Layouts[0x22000001].Art.FindByPredicate([](const FAC2UIArt& A) {
+            return A.Element == 0xd16b53e7 && A.State == 0xa5b30eed && A.Kind == 3;
+        });
+        if (Backdrop) MapBackgroundImage = Backdrop->Image;
+    }
     if (!Ready && Error.IsEmpty())
         Error = TEXT("Unsupported map record");
     return Ready;
@@ -242,7 +251,7 @@ void FAC2MapUI::Update(AAC2GameMode &InMode, FIntPoint Size, FAC2AssetLibrary &A
         Native.LoadImage(Pic.Image, Assets);
     for (const auto &Marker : Markers)
         Native.LoadImage(Marker.Image, Assets);
-    for (uint32 Id : {HeadingImage, 0x41000a43u, 0x4100801bu})
+    for (uint32 Id : {HeadingImage, 0x41000a43u, MapBackgroundImage})
         if(Id)Native.LoadImage(Id, Assets);
     Move(Mouse);
     if (!PC || !PC->bShowMouseCursor)
@@ -264,7 +273,7 @@ int32 FAC2MapUI::Paint(FSlateWindowElementList &Out, int32 Layer, const FGeometr
     Layer = Native.Paint(Out, Layer, G, Fonts, [&](const FAC2NativeNode &N, int32 L) {
         if (N.Id == T(TEXT("MapParentField")))
         {
-            Box(Native.Brush(0x4100801b), FVector2D(MapRect.Min), FVector2D(MapRect.Size()),
+            Box(Native.Brush(MapBackgroundImage), FVector2D(MapRect.Min), FVector2D(MapRect.Size()),
                 FLinearColor::White, ++L);
             for (const auto &Pic : Pictures)
                 Box(Native.Brush(Pic.Image), Pic.Point, Pic.Size, FLinearColor::White, ++L);
@@ -409,7 +418,7 @@ bool FAC2MapUI::Release(FVector2D Point, bool Right, bool Shift)
     {
         OverviewDragging = false;
         if(OverviewOrigin.IsSet() && !OverviewOrigin->Equals(OverviewDragOrigin)){
-            GConfig->SetVector2D(TEXT("AC2.Windows"),TEXT("OverviewMap"),OverviewOrigin.GetValue(),GGameUserSettingsIni);
+            GConfig->SetVector2D(*PlacementSection,TEXT("OverviewMap"),OverviewOrigin.GetValue(),GGameUserSettingsIni);
             GConfig->Flush(false,GGameUserSettingsIni);
         }
         return true;
@@ -709,17 +718,20 @@ bool FAC2MapUI::SmokeStep(int32 Step, FString &Error)
         return Click(Continents[0]);
     if (Step == 6)
     {
-        if (!Native.Find(TEXT("OverviewMapClientArea")) || !Native.Brush(0x41006f0e))
+        const auto* Area = Native.Find(TEXT("OverviewMapClientArea"));
+        if (!Area || Area->State != Overviews[0] || !Area->Media.ContainsByPredicate([this](const FAC2UIArt& A) {
+            return A.Kind == 3 && Native.Brush(A.Image);
+        }))
             return false;
         FVector2D P = FVector2D(OverviewRect.Min) + FVector2D(100, 15);
         FVector2D Delta(Display.X - OverviewRect.Max.X, 30);
         Press(P, false, false);
         Move(P + Delta);
         FString PriorSetting;
-        const bool WasSet=GConfig->GetString(TEXT("AC2.Windows"),TEXT("OverviewMap"),PriorSetting,GGameUserSettingsIni);
+        const bool WasSet=GConfig->GetString(*PlacementSection,TEXT("OverviewMap"),PriorSetting,GGameUserSettingsIni);
         Release(P + Delta, false, false);
-        if(WasSet)GConfig->SetString(TEXT("AC2.Windows"),TEXT("OverviewMap"),*PriorSetting,GGameUserSettingsIni);
-        else GConfig->RemoveKey(TEXT("AC2.Windows"),TEXT("OverviewMap"),GGameUserSettingsIni);
+        if(WasSet)GConfig->SetString(*PlacementSection,TEXT("OverviewMap"),*PriorSetting,GGameUserSettingsIni);
+        else GConfig->RemoveKey(*PlacementSection,TEXT("OverviewMap"),GGameUserSettingsIni);
         GConfig->Flush(false,GGameUserSettingsIni);
         if (!OverviewOrigin.IsSet() || !OverviewOrigin->Equals(FVector2D(OverviewRect.Min) + Delta))
         {

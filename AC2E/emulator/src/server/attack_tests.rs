@@ -178,6 +178,49 @@ fn drop_action(store: &mut Store) -> item_motion::Action {
 }
 
 #[test]
+fn native_item_reaches_clone_only_the_selected_visual() {
+    use ac2_net::protocol::{Build, ObjectAction, ServerEvent};
+    for case in ["drop", "ground", "single", "all"] {
+        fixture(|peer, runtime, scene, store, near, _| {
+            let mut loot = crate::loot::Loot::default();
+            let item = crate::training_kit::item(crate::inventory::ITEM_NAMESPACE + 1, 0);
+            let mut target = 0;
+            let action = match case {
+                "drop" => drop_action(store),
+                "ground" => {
+                    let _ = drop_action(store);
+                    let drop = store.drop_item("local", 1, item.id, Placement::HUMAN_START).unwrap();
+                    scene.add_drop(&drop).unwrap();
+                    target = drop.id();
+                    item_motion::Action::Pickup(target)
+                }
+                _ => {
+                    loot.add_with_quest(near, 1, 0, 0, Default::default(), Some(item.clone()));
+                    let id = loot.get(near, 1, 0).unwrap().items.last().unwrap().id;
+                    item_motion::Action::Loot(crate::loot::Request::Take {
+                        container: near, player: 1, item: (case == "single").then_some(id), profile: crate::loot::BulkProfile::Legions,
+                    })
+                }
+            };
+            let before = store.characters[&1].inventory.clone();
+            let updates = item_motion::begin(peer, 1, action, store, scene, &loot, runtime, 0).unwrap();
+            assert_eq!(store.characters[&1].inventory, before, "reach cannot transfer ownership");
+            let packet = updates.iter().find(|d| d.data.starts_with(&crate::combat_visual::DO_BEHAVIOR.to_le_bytes())).unwrap();
+            for build in [Build::Admin7148, Build::Legions7160] {
+                let ServerEvent::Object(event) = ServerEvent::decode(&packet.data, build).unwrap() else { panic!() };
+                let ObjectAction::DoBehavior(p) = event.action else { panic!() };
+                assert_eq!(p.target, target, "{case}");
+                assert_eq!(p.behavior, if case == "drop" {crate::combat_visual::PUTDOWN} else {crate::combat_visual::PICKUP});
+                assert_eq!(p.vdesc_to_clone, if case == "all" {0} else {item.visual});
+                assert_eq!(p.cloned_apr, 0);
+                assert!(p.cloned_app_apr.is_empty());
+                assert_eq!(p.mode, crate::combat_visual::PEACE);
+            }
+        });
+    }
+}
+
+#[test]
 fn item_animation_cancels_both_the_skill_request_and_runtime_attack() {
     fixture(|peer, runtime, scene, store, _, _| {
         let action = drop_action(store);

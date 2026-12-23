@@ -24,7 +24,7 @@ def presentation(data):
     index = fields[65]
     if index >= len(graph) or graph[index][0] != NODE:
         return None
-    cast, release, missiles = set(), set(), set()
+    cast, release, missiles, speeds = set(), set(), set(), set()
     for index in list_items(values, graph[index][1]):
         if index >= len(graph) or graph[index][0] != NODE:
             raise ValueError('invalid skill hook reference')
@@ -39,10 +39,18 @@ def presentation(data):
                 output.add(fx)
         if hook[7] >> 24 == 0x47:
             missiles.add(hook[7])
+            speed, = struct.unpack('<f', struct.pack('<I', hook[24]))
+            if not 0 <= speed <= 1000:
+                raise ValueError('invalid missile speed')
+            speeds.add(speed)
     if any(len(s) > 1 for s in (cast, release, missiles)):
         raise ValueError('multiple distinct presentation cues')
-    return dict(cast_fx=next(iter(cast), 0), release_fx=next(iter(release), 0),
+    # An ambiguous or zero speed cannot replace an authored sequence.
+    result = dict(cast_fx=next(iter(cast), 0), release_fx=next(iter(release), 0),
                 missile_entity=next(iter(missiles), 0))
+    if len(speeds) == 1 and 0 not in speeds:
+        result['missile_speed'] = speeds.pop()
+    return result
 
 
 def missile_visual(data):

@@ -1,0 +1,10 @@
+[
+  {"effect": 1879050617, "seconds": 0, "factor": 1.0, "levels": [[0.0, 1.0], [50.0, 1.0]]},
+  {"effect": 1879050668, "seconds": 0, "factor": 1.0, "levels": [[1.0, 1.0], [50.0, 20.0]]},
+  {"effect": 1879050636, "seconds": 15, "factor": 0.1, "levels": [[0.0, -4.0]]},
+  {"effect": 1879050656, "seconds": 15, "factor": 0.1, "levels": [[0.0, -5.0]]},
+  {"effect": 1879050727, "seconds": 15, "factor": 0.1, "levels": [[0.0, 0.9]]},
+  {"effect": 1879050752, "seconds": 120, "factor": 1.0, "levels": [[1.0, 5.0], [5.0, 10.0]]},
+  {"effect": 1879050776, "seconds": 30, "factor": 1.0, "levels": [[1.0, 5.0], [10.0, 50.0]]},
+  {"effect": 1879050780, "seconds": 300, "factor": 1.0, "levels": [[0.0, 1.5], [100.0, 2.0]]}
+]

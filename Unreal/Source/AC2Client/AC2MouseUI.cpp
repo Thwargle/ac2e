@@ -152,6 +152,8 @@ void SAC2GameUI::UpdateHover(const FGeometry& G,double Time)
     auto* PC=Mode.IsValid()?Mode->GetWorld()->GetFirstPlayerController():nullptr;
     if(!PC || !PC->bShowMouseCursor || !VisibleWorld() || Frontend)
     {HoverObject.Reset();HoverMob.Reset();return;}
+    // The virtual Slate window receives controller coordinates directly.
+    if (VRPresentation) { HoverObject.Reset(); HoverMob.Reset(); return; }
     Mouse=G.AbsoluteToLocal(FSlateApplication::Get().GetCursorPos())/Scale;
     if(DragWindow || OwnsPointer(Mouse) || Mouse.X<0 || Mouse.Y<0 || Mouse.X>=Size.X || Mouse.Y>=Size.Y)
     {HoverObject.Reset();HoverMob.Reset();return;}
@@ -198,7 +200,7 @@ SAC2GameUI::FWorldPick SAC2GameUI::PickWorld(FVector2D Point,bool IncludeSelf) c
 }
 bool SAC2GameUI::WorldClick(FKey Button,bool DoubleClick,const FWorldPick* PressPick)
 {
-    if(!Mode.IsValid() || OwnsPointer(Mouse))return false;
+    if(!Mode.IsValid() || (!(VRPresentation && PressPick) && OwnsPointer(Mouse)))return false;
     auto* PC=Mode->GetWorld()->GetFirstPlayerController();
     const FWorldPick Pick=PressPick?*PressPick:PickWorld(Mouse,Button==EKeys::RightMouseButton);
     const bool HasRay=Pick.HasRay;
@@ -286,6 +288,8 @@ bool SAC2GameUI::PlaceWorldText(FIntRect& Rect,const TArray<FIntRect>& Occupied,
 void SAC2GameUI::BuildWorldText()
 {
     WorldNameRects.Reset();
+    // Desktop projections are not valid in a tracker-locked layer.
+    if(VRPresentation) return;
     if(Frontend || !Mode.IsValid() || Mode->WantsPortalSpace() || !Mode->Network || !Mode->Network->IsWorld())return;
     auto* Net=Mode->Network.Get();auto* PC=Mode->GetWorld()->GetFirstPlayerController();
     if(!PC || !PC->GetPawn())return;

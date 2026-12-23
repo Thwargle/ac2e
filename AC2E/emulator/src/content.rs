@@ -160,6 +160,14 @@ impl Object {
     }
 
     pub fn instance_stamp(&self)->u16{self.instance}
+    pub(crate) fn next_mill_update(&self, repaired: bool) -> io::Result<Vec<u8>> {
+        if !self.active || self.entity != crate::windmill::WINDMILL || self.visual != 0x1f000d95 || self.spawn.len() < 28 {
+            return Err(invalid("Inactive windmill"));
+        }
+        let stamp = self.visual_stamp.checked_add(1).filter(|&s| !repaired || s != u16::MAX)
+            .ok_or_else(|| invalid("Windmill stamp exhausted"))?;
+        crate::combat_visual::mill_update(self.id, self.instance, stamp, repaired).map_err(io::Error::other)
+    }
     /// Packet capability, not an AI classification. A mode/scale slider is
     /// optional in captured PhysicsDesc records and must not gate pursuit.
     pub fn supports_pose_updates(&self) -> bool {
@@ -254,6 +262,9 @@ impl Content {
     /// Bounded creature pursuit. Retain the new pose in CreateObject
     /// too, so late observers receive the same location as existing observers.
     pub fn move_creature(&mut self, id: u64, placement: Placement, now: u64) -> io::Result<Arc<[u8]>> {
+        self.creature_sample(id,placement,now,crate::movement::CreatureStep::Ground)
+    }
+    pub(crate) fn creature_sample(&mut self, id:u64, placement:Placement, now:u64, motion:crate::movement::CreatureStep) -> io::Result<Arc<[u8]>> {
         let object = self.objects.get_mut(&id).filter(|o| o.active && (o.stat(0x107).is_some() || id & 0xffff000000000000 == SUMMON_NAMESPACE) && o.service.is_none())
             .ok_or_else(|| invalid("unsupported moving creature"))?;
         if object.placement.distance(placement).is_none_or(|d|d>crate::creature_motion::MAX_UPDATE_DISTANCE) {
@@ -261,8 +272,6 @@ impl Content {
         }
         let old_cell=object.placement.cell;
         let stamp=object.position_stamp.checked_add(1).ok_or_else(|| invalid("creature position stamp exhausted"))?;
-        Self::set_pose(object, placement)?;
-        object.position_stamp=stamp;
         let update = crate::movement::ClientPosition {
             // Position is authoritative here. Zero motion is encoded at the
             // midpoint of each signed byte, not 0 (which means -1 on all axes).
@@ -270,8 +279,10 @@ impl Content {
             motion: (u32::from(placement.heading) << 24) | 0x007f7f7f,
             cancel_moveto: false, stamps: [object.instance,0,0,0], jump_velocity: None,
         };
-        let wire=crate::movement::server_position(id,object.instance,object.position_stamp,&update)
+        let wire=crate::movement::server_sample(id,object.instance,stamp,&update,motion)
             .map(Arc::from).map_err(io::Error::other)?;
+        Self::set_pose(object,placement)?;
+        object.position_stamp=stamp;
         self.reindex(id,old_cell,placement.cell);
         Ok(wire)
     }
@@ -453,6 +464,13 @@ impl Content {
         }
         object.visual_stamp = stamp;
         Ok(wire.into())
+    }
+    pub(crate) fn mill_update(&mut self, id: u64, repaired: bool) -> io::Result<Vec<u8>> {
+        let obj = self.objects.get_mut(&id).ok_or_else(|| invalid("Missing windmill"))?;
+        let wire = obj.next_mill_update(repaired)?;
+        obj.visual_stamp += 1;
+        Arc::make_mut(&mut obj.spawn)[26..28].copy_from_slice(&obj.visual_stamp.to_le_bytes());
+        Ok(wire)
     }
     pub fn effect(&mut self,id:u64,fx:u32) -> io::Result<Arc<[u8]>> {
         self.effect_action(id,fx,false)
@@ -661,7 +679,7 @@ impl Content {
                 let id = hex(fields[0])?;
                 let entity = narrow(1)?;
                 let visual = narrow(2)?;
-                let placement = Placement {
+                let mut placement = Placement {
                     cell: narrow(3)?,
                     coordinates: [
                         fields[4].parse().map_err(|_| invalid("invalid X"))?,
@@ -674,7 +692,7 @@ impl Content {
                         fields[7].parse().map_err(|_| invalid("invalid heading"))?
                     },
                 };
-                let orientation = if version >= 2 {
+                let mut orientation = if version >= 2 {
                     let mut rotation = [0.0f32; 4];
                     for (value, text) in rotation.iter_mut().zip(&fields[7..11]) {
                         *value = text.parse().map_err(|_| invalid("invalid quaternion"))?;
@@ -699,6 +717,13 @@ impl Content {
                     return Err(invalid(
                         "invalid placement identity, asset type or position",
                     ));
+                }
+                if version >= 2 && crate::data_profile::unconverted_7230() {
+                    if let Some((cell, xyz, rotation)) = crate::exploration_quests::esper_stop(id, entity, placement.cell) {
+                        placement.cell = cell;
+                        placement.coordinates = xyz;
+                        orientation = rotation;
+                    }
                 }
                 let scale = if version >= 3 && fields[11] != "-" {
                     let scale: f32 = fields[11]

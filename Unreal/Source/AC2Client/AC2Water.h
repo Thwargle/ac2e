@@ -13,6 +13,7 @@ struct FAC2BlockWater
 {
     bool Present = false;
     uint32 Above = 0, Below = 0, Color = 0xffffffff;
+    uint32 PhysicsMaterial = 0;
     float Height = 0, Tiling = 10;
     TArray<FAC2WaterLightKey> Lighting;
 };

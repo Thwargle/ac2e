@@ -192,6 +192,11 @@ mod tests {
                     appearance: 0,
                     value: ExaminationValue::Break,
                 },
+                ExaminationDataNode {
+                    order: 2,
+                    appearance: 0xbe5b6513,
+                    value: ExaminationValue::Countdown(10_000.125),
+                },
             ],
         };
         let bytes = pack_values(&[PackValue::native(NativeObject::ExaminationProfile(p))]);
@@ -202,6 +207,9 @@ mod tests {
         assert_eq!(convert(&admin).unwrap(), modern);
         assert_eq!(modern["id"], 0x814000000000002au64.to_string());
         assert_eq!(modern["nodes"][0]["text"]["literal"], "Training creature");
+        assert_eq!(modern["nodes"][2]["kind"], 0x40000008);
+        assert_eq!(modern["nodes"][2]["value"], 10_000.125);
+        assert_eq!(modern["nodes"][2]["appearance"], 0xbe5b6513u32);
         for end in [0, 4, 24, 40, admin.len() - 1] {
             assert!(convert(&admin[..end]).is_none());
         }

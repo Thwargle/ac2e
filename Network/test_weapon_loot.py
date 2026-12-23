@@ -1,4 +1,4 @@
-"""Real UDP: rolled weapon pickup, level gate, combat, and restart persistence.
+"""Real UDP tests of rolled weapons, enchanted armor, combat and persistence.
 
 Boss position/health/XP and the loot seed are isolated fixtures. Weapon identities
 and minimum levels are DAT evidence; generated damage remains AC2E policy.
@@ -14,6 +14,7 @@ from test_gameplay import panel_text, until
 PORT = 19532
 BOSS, TARGET = [str(0x8140000000030E00+n) for n in range(2)]
 STAFF, NEST = 0x47000F0B, 0x470010DA
+BRACERS = 0x47000EE3
 LEGIONARY_TROPHY = 0x470039B8
 
 
@@ -37,7 +38,7 @@ def main():
                 '--content',str(content),'--encounters',str(encounters),'--initialize-ui','true',
                 '--lifestones','false','--portals','false','--seconds','120'],
                 stdout=log,stderr=log,creationflags=0x08000000,
-                env=dict(os.environ,PYREALIUM_UNREAL_LEGIONS_DATA='1',AC2_TEST_LOOT_SEED='2088'))
+                env=dict(os.environ,PYREALIUM_UNREAL_LEGIONS_DATA='1',AC2_TEST_LOOT_SEED='337689'))
             time.sleep(1)
             assert p.poll() is None, (run/'server.log').read_text()
             return p
@@ -78,12 +79,22 @@ def main():
             expected=[f'Weapon damage: {damage}','Weapon class: a stave','Treasure level: 56','Required level: 1']
             assert all(s in before for s in expected),before
             assert 'Double-click to pick up.' in before and 'Double-click to equip.' not in before,before
+            enchantment=['Armor: 142','Insulting (spellcraft 53).','Insult: +2','Combat damage: +18','Available enchantment slots: 1']
+            bracers=next(e for e in drops if e['entity']==BRACERS)
+            panel=inspect(hero,bracers['id'])
+            assert all(s in panel for s in enchantment),panel
             mark=len(hero.events);hero.send('loot',id=BOSS)
-            until(hero,mark,'container_state',lambda e:not e['open'])
+            taken=until(hero,mark,'inventory_bulk',lambda e:e['id']==BOSS and e['owner']==hero.id)
+            assert not taken['transmute'] and taken['status']==taken['detail']==0,taken
+            assert taken['items']==opened['items'] and not taken['remaining'],taken
             owned=[e for e in hero.events[mark:] if e.get('event')=='object' and e.get('container')==hero.id]
             assert sorted(e['entity'] for e in owned)==sorted(e['entity'] for e in drops),(owned,drops)
             staff=next(e for e in owned if e['entity']==STAFF)
             nest=next(e for e in owned if e['entity']==NEST)
+            armguards=next(e for e in owned if e['entity']==BRACERS)
+            assert armguards['id']!=bracers['id']
+            panel=inspect(hero,armguards['id'])
+            assert all(s in panel for s in enchantment),panel
             after=inspect(hero,staff['id']);assert all(s in after for s in expected),after
             assert 'Double-click to equip.' in after and 'Double-click to pick up.' not in after,after
             # Level 56 describes the generated roll, not its native equip gate.
@@ -117,6 +128,10 @@ def main():
                 (run/f'before-peer-{index}.json').write_text(json.dumps(p.events,indent=2));p.close()
             peers.clear();(run/'world/stop.request').write_text('stop\n');process.wait(timeout=10)
             process=start();hero=login(identity=identity)
+            restored=until(hero,0,'object',lambda e:e['id']==armguards['id'])
+            assert restored['entity']==BRACERS and restored.get('container')==hero.id
+            panel=inspect(hero,armguards['id'])
+            assert all(s in panel for s in enchantment),panel
             restored=until(hero,0,'object',lambda e:e['id']==staff['id'])
             assert restored['entity']==STAFF,restored
             panel=inspect(hero,staff['id'])
@@ -132,7 +147,7 @@ def main():
             until(observer, mark, 'object', lambda e: e['id'] == sword['id'] and e.get('parent') == hero.id)
             starter_panel = inspect(observer, sword['id'])
             assert 'Equipped.' in starter_panel and 'Equipment: Main hand, Off hand' in starter_panel, starter_panel
-            result=dict(private_bag_hidden=True, observer_saw_starter_equipment=True, weapon_drops=len(ordinary),damage=damage,treasure_level=56,native_minimum_level=1,
+            result=dict(enchanted_armor_survives_restart=True,private_bag_hidden=True, observer_saw_starter_equipment=True, weapon_drops=len(ordinary),damage=damage,treasure_level=56,native_minimum_level=1,
                         native_level_15_rejected=True,flame_bolt_damage=hit['damage'],
                         periodic_damage=1,remote_spell_effect=True,observer_saw_equipped_roll=True,stats_and_equipment_survive_restart=True)
             (run/'result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result));print(run)

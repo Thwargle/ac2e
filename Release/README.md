@@ -1,5 +1,7 @@
 # Client releases
 
+Starting with 0.11.11 the launchers opt into [OpenXR](../Unreal/VR.md) with **Play in VR (OpenXR)** on Windows or `--vr` on Linux. Verify that the packaged client includes the OpenXR loader and the desktop default passes `-nohmd`.
+
 The Windows installer contains the x64 Shipping target. The launcher and game can be installed per user. The launcher stores its DAT folder and update preference in HKCU. Players sign in to a server to manage their characters.
 
 Run `Build-Windows.ps1` from PowerShell on a Windows machine with Unreal Engine 5.9, the Visual C++ toolchain, rustup, Python 3.11 or later, .NET Framework 4.8 and Inno Setup 6. Initialize the submodule first. The script builds the standalone bridges, generates the engine materials, cooks and archives the game, exercises the update verifier, then creates an installer and the matching public page and manifest in `Saved/PublicRelease/<version>/`. The game directory must be dedicated to that build. Supply your data directory when testing the installed game.

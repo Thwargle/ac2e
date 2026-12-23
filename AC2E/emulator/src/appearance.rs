@@ -1,6 +1,7 @@
 //! Character bodies and creation appearance.
 //!
-//! Tables follow the 2012 Pyreal server's AccountManager (PhysiqueTypes from
+//! Expansion bodies, aspects and start lists come from portal 70000390.
+//! Original bodies follow the 2012 Pyreal server's AccountManager (PhysiqueTypes from
 //! enum 2300000A, per race/sex aspect and starter-clothing records, start
 //! points and racial starter skills). Its conversion matches a retail 2017
 //! human-female creation: the CharGenVerification VisualDesc carried flags
@@ -14,6 +15,8 @@ use crate::{movement::Placement, world::WorldError};
 pub const HUMAN: u32 = 1;
 pub const LUGIAN: u32 = 2;
 pub const TUMEROK: u32 = 4;
+pub const DRUDGE: u32 = 8;
+pub const EMPYREAN: u32 = 16;
 pub const MALE: u32 = 0x1000;
 pub const FEMALE: u32 = 0x2000;
 
@@ -66,7 +69,7 @@ pub struct Body {
     /// physique colour -> starter clothing record.
     clothing: &'static [(u32, u32)],
     /// Racial basic attacks: level 1, no credits, cannot be untrained.
-    pub starters: [u32; 3],
+    pub starters: &'static [u32],
 }
 
 const TUMEROK_START: Placement = Placement {
@@ -83,7 +86,21 @@ const LUGIAN_START: Placement = Placement {
     heading: 64,
 };
 
-const BODIES: [Body; 6] = [
+// Portal 70000390, start list 40000007 includes six instances.
+// Use the populated one and the grounded Z from creating.empyrian.starter.dungeon.
+const EMPYREAN_START: Placement = Placement {
+    cell: 0x03d80212,
+    coordinates: [-3.050097, -68.02316, 16.31752],
+    heading: 0,
+};
+const DRUDGE_START: Placement = Placement {
+    cell: 0x6db9000a,
+    // The DAT origin is 144.49738. Both server profiles use the floor below it.
+    coordinates: [34.402035, 28.18203, 143.80139],
+    heading: 223,
+};
+
+const BODIES: [Body; 10] = [
     Body {
         race: HUMAN,
         sex: MALE,
@@ -99,7 +116,7 @@ const BODIES: [Body; 6] = [
             (FACE_DETAIL, 0x2000000e),
         ],
         clothing: &[(PANTS, 0x20000014), (SHIRT, 0x20000016), (BOOTS, 0x20000019)],
-        starters: [0xb0, 0xcf, 0x60],
+        starters: &[0xb0, 0xcf, 0x60],
     },
     Body {
         race: HUMAN,
@@ -116,7 +133,7 @@ const BODIES: [Body; 6] = [
             (FACE_DETAIL, 0x20000011),
         ],
         clothing: &[(PANTS, 0x20000013), (SHIRT, 0x20000017), (BOOTS, 0x2000001a)],
-        starters: [0xb0, 0xcf, 0x60],
+        starters: &[0xb0, 0xcf, 0x60],
     },
     Body {
         race: LUGIAN,
@@ -133,7 +150,7 @@ const BODIES: [Body; 6] = [
             (FACE_DETAIL, 0x20000002),
         ],
         clothing: &[(BOOTS, 0x2000001c), (SHIRT, 0x200001f6), (PANTS, 0x200001f7)],
-        starters: [0x166, 0x1a0, 0x111],
+        starters: &[0x166, 0x1a0, 0x111],
     },
     Body {
         race: LUGIAN,
@@ -150,7 +167,7 @@ const BODIES: [Body; 6] = [
             (FACE_DETAIL, 0x20000005),
         ],
         clothing: &[(BOOTS, 0x20000043), (SHIRT, 0x200001f8), (PANTS, 0x200001f9)],
-        starters: [0x166, 0x1a0, 0x111],
+        starters: &[0x166, 0x1a0, 0x111],
     },
     Body {
         race: TUMEROK,
@@ -167,7 +184,7 @@ const BODIES: [Body; 6] = [
             (FACE_DETAIL, 0x20000008),
         ],
         clothing: &[(PANTS, 0x20000039), (SHIRT, 0x20000038)],
-        starters: [0x2cc, 0x316, 0x2a0],
+        starters: &[0x2cc, 0x316, 0x2a0],
     },
     Body {
         race: TUMEROK,
@@ -186,9 +203,52 @@ const BODIES: [Body; 6] = [
         ],
         // Retail 2017 fresh Tumerok females wear the male jerkin and leggings.
         clothing: &[(PANTS, 0x20000039), (SHIRT, 0x20000038)],
-        starters: [0x2cc, 0x316, 0x2a0],
+        starters: &[0x2cc, 0x316, 0x2a0],
+    },
+    drudge(MALE),
+    drudge(FEMALE),
+    Body {
+        race: EMPYREAN,
+        sex: MALE,
+        visual: 0x1f00199e,
+        entity: 0x47003784,
+        start: EMPYREAN_START,
+        aspects: &[
+            (SKIN_TONE, 0x200003f1), (FACE_DETAIL, 0x200003f1),
+            (EYE_COLOR, 0x20000489), (HEAD_DETAIL, 0x20000435),
+            (FRILL_COLOR, 0x20000435), (HEAD_FRILL, 0x20000435),
+        ],
+        clothing: &[(SHIRT, 0x20000432), (PANTS, 0x20000431), (BOOTS, 0x20000430)],
+        starters: &[0x77a, 0x621, 0x5e9],
+    },
+    Body {
+        race: EMPYREAN,
+        sex: FEMALE,
+        visual: 0x1f0019a3,
+        entity: 0x470037b2,
+        start: EMPYREAN_START,
+        aspects: &[
+            (SKIN_TONE, 0x200003f2), (FACE_DETAIL, 0x200003f2),
+            (EYE_COLOR, 0x20000489), (HEAD_DETAIL, 0x20000433),
+            (FRILL_COLOR, 0x20000433),
+        ],
+        clothing: &[(SHIRT, 0x2000043c), (PANTS, 0x2000043b), (BOOTS, 0x2000043d)],
+        starters: &[0x77a, 0x621, 0x5e9],
     },
 ];
+
+const fn drudge(sex: u32) -> Body {
+    Body {
+        race: DRUDGE,
+        sex,
+        visual: 0x1f001aa5,
+        entity: 0x47003d9b,
+        start: DRUDGE_START,
+        aspects: &[(SKIN_TONE, 0x2000040b)],
+        clothing: &[],
+        starters: &[0x840],
+    }
+}
 
 pub fn body(race: u32, sex: u32) -> Option<&'static Body> {
     BODIES.iter().find(|body| body.race == race && body.sex == sex)

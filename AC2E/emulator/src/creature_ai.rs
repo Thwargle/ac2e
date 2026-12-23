@@ -30,6 +30,7 @@ pub fn catalog()->io::Result<BTreeMap<u32,Profile>> {
         .chain(include_str!("../content/ac2hero-raid-ai-v1.tsv").lines().skip(1))
         .chain(include_str!("../content/ac2hero-bestiary-creature-ai-v1.tsv").lines().skip(1))
         .chain(include_str!("../content/arwic-mines-creature-ai-v1.tsv").lines().skip(1))
+        .chain(include_str!("../content/drudge-lessons-creature-ai-v1.tsv").lines().skip(1))
         .chain(include_str!("../content/illuminated-cave-creature-ai-v1.tsv").lines().skip(1))
         .chain(include_str!("../content/the-ossuary-creature-ai-v1.tsv").lines().skip(1))
         .chain(include_str!("../content/quest-encounters-creature-ai-v1.tsv").lines().skip(1))

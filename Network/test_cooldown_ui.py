@@ -110,9 +110,8 @@ def main():
             until(peer, mark, 'inventory_result', lambda e: e['id'] == weapon['id'] and e['status'] == 0)
             mark = len(peer.events); peer.send('skill', skill=0x55, target='0')
             accepted = stamp(reset_event(peer, mark)); assert accepted >= 0
-            shared = until(peer, mark, 'quality', lambda e: e['table'] == 8 and e['key'] == 0x12f)
-            duration = until(peer, mark, 'quality', lambda e: e['table'] == 3 and e['key'] == 0xbb8)
-            assert shared['value'] == accepted and duration['value'] == 1
+            assert not any(e['event']=='quality' and e['table']==8 and e['key']==0x12f
+                           for e in peer.events[mark:])
             requested = until(peer, mark, 'skill_requested', lambda e: e['skill'] == 0x55)
             until(peer, mark, 'story', lambda e: e['id'] == character and e.get('request') == requested['request'])
             mark = len(peer.events); peer.send('skill', skill=0x55, target='0')
@@ -127,7 +126,7 @@ def main():
             enter(peer, character)
             assert stamp(reset_event(peer, mark)) == accepted
             restored = until(peer, mark, 'quality', lambda e: e['table'] == 8 and e['key'] == 0x12f)
-            assert restored['value'] == accepted
+            assert restored['value'] < 0
             peer.send('logout', id=character); peer.wait('selection')
             (run / 'peer.json').write_text(json.dumps(peer.events, indent=2))
             peer.close(); peer = None

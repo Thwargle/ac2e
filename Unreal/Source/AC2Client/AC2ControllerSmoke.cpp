@@ -1,4 +1,5 @@
 #include "AC2GameMode.h"
+#include "AC2VR.h"
 #include "AC2DisplayGamma.h"
 #include "AC2Explorer.h"
 #include "AC2CharacterUI.h"
@@ -31,6 +32,14 @@ void AAC2GameMode::ControllerSmokeTick(float Dt)
     auto* H=PC?Cast<AAC2HUD>(PC->GetHUD()):nullptr;
     auto* P=PC?Cast<AAC2Explorer>(PC->GetPawn()):nullptr;
     if(!H||!P||!H->CharacterUI||!H->GameUI)return;
+#if WITH_EDITOR
+    if(FParse::Param(FCommandLine::Get(),TEXT("AC2VRSmoke")))
+    {
+        if(!H->VR)FinishSmoke(false,TEXT("VR preview required"));
+        else if(ControllerTime>=ControllerNext)H->VR->Smoke();
+        return;
+    }
+#endif
     if(ControllerStage==4||ControllerStage==21||ControllerStage==22) {P->AddMovementInput(P->GetActorForwardVector());}
     if(ControllerTime<ControllerNext)return;
     FString Error;

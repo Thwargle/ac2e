@@ -18,18 +18,35 @@ pub fn item_lines(item:&crate::inventory::Item,location:&str)->Vec<String> {
     let mask=crate::apparel::recovered_slot(item.definition,item.visual).unwrap_or(item.equipment_mask);
     let names:Vec<_>=slots.iter().filter(|(slot,_)|mask&slot!=0).map(|(_,name)|*name).collect();
     if !names.is_empty(){lines.push(format!("Equipment: {}",names.join(", ")));}
+    if let Some(sample)=crate::order_cache::instance(item) {
+        sample.describe(&mut lines);
+        if let Some(kind)=crate::abilities::item_implement_name(sample.implement) { lines.push(format!("Weapon class: {kind}")); }
+        if let Some(race)=crate::apparel::required_race(item.definition) { lines.push(format!("Race: {}",match race{1=>"Human",2=>"Lugian",4=>"Tumerok",8=>"Drudge",16=>"Empyrean",_=>"Unknown"})); }
+        return lines;
+    }
     if let Some(armor)=item.roll.filter(|_| item.definition != crate::totem::TOTEM).map(|r|u32::from(r.armor)).or_else(||crate::apparel::item_armor(item.definition)).filter(|v|*v>0){lines.push(format!("Armor: {armor}"));}
     else if crate::apparel::required_race(item.definition).is_some(){lines.push("Armor rating unavailable.".into());}
     if let Some(r)=item.roll {lines.push(format!("{} level: {}",if r.crafted{"Crafted"}else{"Treasure"},r.level));}
-    if let Some(damage) = crate::professions::item_weapon_damage(item) {
+    if crate::lessons::islands::sting(item) {
+        lines.extend(["Weapon damage: 120-150", "Minimum level: 24", "Vigor cost: 6",
+            "Combat delay: 10", "Requires both hands.", "Exultant Pain: +80% health regeneration."].map(String::from));
+    } else if let Some(damage) = crate::professions::item_weapon_damage(item) {
         lines.push(format!("Weapon damage: {damage}"));
+    }
+    if let Some(roll) = item.roll {
+        roll.magic.describe(&mut lines);
+    }
+    if crate::data_profile::unconverted_7230() && crate::armor_magic::extractable(item).is_some() {
+        lines.push("Clackety: Minor extracts one enchantment. Major extracts all. Both destroy the armor.".into());
     }
     if let Some(infusion) = crate::totem::infused(item) {
         lines.push(format!("{}. Extractable at a spellbinding workshop.", infusion.description()));
     }
     if let Some(infusion) = crate::totem::charge(item) {
-        lines.push(format!("{}.", infusion.description()));
-        lines.push("Use this totem on matching uninfused crafted equipment, or examine the equipment and type @transfer.".into());
+        if item.roll.is_some_and(|r| r.magic == Default::default()) {
+            lines.push(format!("{}.", infusion.description()));
+        }
+        lines.push("Use on matching uninfused crafted gear or an open armor enchantment slot.".into());
     }
     if let Some(p)=crate::treasure_weapons::profile(item) {
         lines.push(format!("Required level: {}",p.minimum_level));
@@ -79,11 +96,11 @@ pub enum Request {
     Clear,
 }
 
-/// Decode only the object and cleared request profiles proved by build 7148.
+/// Accept the 7148 profile and the extended object request in the 2017 captures.
 /// Clear/default construction (00609530 / 006095f0) sets type and admin to
 /// zero; StreamPack 00609660 then emits those two words without a union value.
 pub fn decode_request(bytes: &[u8]) -> Result<Request, WorldError> {
-    if !matches!(bytes.len(), 36 | 44) {
+    if !matches!(bytes.len(), 36 | 44 | 48) {
         return Err(WorldError::InvalidValue);
     }
     let word = |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
@@ -99,7 +116,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request, WorldError> {
     }
     match (word(24), bytes.len()) {
         (0, 36) if word(32) == 0 => Ok(Request::Clear),
-        (0x40000002, 44) if word(40) == 0 => {
+        // 2017-01-16 #42057: flags for the four supported groups, then an
+        // empty heap tail. Never treat arbitrary trailing data as a mask.
+        (0x40000002, 44 | 48) if (bytes.len() == 44 && word(40) == 0)
+            || (bytes.len() == 48 && word(40) & !0x3ff == 0 && word(44) == 0) => {
             let id = u64::from(word(32)) | (u64::from(word(36)) << 32);
             if [0, u64::MAX].contains(&id) {
                 return Err(WorldError::InvalidValue);
@@ -157,7 +177,7 @@ struct WeaponStats {
 impl Names {
     pub fn item_lines(&self,item:&crate::inventory::Item,location:&str)->Vec<String> {
         let mut lines=item_lines(item,location);
-        if let Some(stats) = self.weapon_stats.get(&item.definition) {
+        if let Some(stats) = self.weapon_stats.get(&item.definition).filter(|_|crate::order_cache::instance(item).is_none() && !crate::lessons::islands::sting(item)) {
             if let Some(kind) = stats.implement.and_then(crate::abilities::item_implement_name) {
                 lines.push(format!("Weapon class: {kind}"));
             }
@@ -225,6 +245,12 @@ impl Names {
             .get(&definition)
             .and_then(|name| name.clone())
             .unwrap_or_else(|| Name::Literal(fallback.to_owned()))
+    }
+    pub fn instance_response(&self, item:&crate::inventory::Item, lines:&[String])->Result<Vec<u8>,WorldError>{
+        match crate::order_cache::instance(item) {
+            Some(s)=>pack_profile(item.id,Name::Literal(s.name.clone()),lines,self.icons.get(&item.definition).copied(),true),
+            None=>self.item_response(item.id,item.definition,lines),
+        }
     }
     pub fn item_response(&self, target: u64, definition: u32, lines: &[String]) -> Result<Vec<u8>, WorldError> {
         pack_profile(target, self.get(definition, "Item"), lines, self.icons.get(&definition).copied(), true)
@@ -380,13 +406,25 @@ mod item_tests {
     use super::*;
     use crate::inventory::{Item,Location,ITEM_NAMESPACE};
     #[test]
+    fn extended_equipment_inquiry_rejects_bad_groups_and_tail() {
+        let words: [u32; 12] = [5,1,0x1754b,0x44000100,0,0xffff009a,0x40000002,0,0x88f5d30a,0x81300000,0x3ff,0];
+        let mut bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        assert_eq!(decode(&bytes).unwrap(), 0x8130000088f5d30a);
+        assert!(decode(&bytes[..44]).is_err());
+        bytes[44]=1;
+        assert!(decode(&bytes).is_err());
+        bytes[44]=0; bytes[41]=4;
+        assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
     fn rolled_skewer_uses_its_instance_damage_and_native_hand_qualities() {
         let Ok(directory) = std::env::var("AC2_TEST_GAME_DATA") else {return};
         let directory = Path::new(&directory);
         let item = Item {
             id: ITEM_NAMESPACE+1, definition: 0x47000f20, visual: 0x1f0002c4,
             quantity: 1, stack_limit: 1, equipment_mask: 0xc0, location: Location::Bag(0),
-            roll: Some(crate::inventory::Roll {armor:0,tint:0,level:5,damage:14,crafted:false,wear:0}),
+            roll: Some(crate::inventory::Roll {armor:0,tint:0,level:5,damage:14,crafted:false,wear:0,cache:0, magic: Default::default()}),
         };
         let mut names = Names::load(directory, [item.definition].into_iter()).unwrap();
         names.load_weapon_stats(directory, [item.definition].into_iter()).unwrap();

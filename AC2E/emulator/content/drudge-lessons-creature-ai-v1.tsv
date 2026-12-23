@@ -1,0 +1,12 @@
+ac2e-creature-ai-v1
+# entity perception homesick wandering wander_range wander_probability friend_table free_attacking idle_only loot_profile loot_proof
+4700448b	-	60	-	20	0.200000003	66	-	-	2209	-
+# Moarsman Deacon and Sentient Master Swarm, stock 7230.
+470045ff	26	-	-	-	-	10	-	-	2224	-
+47004614	30	50	-	-	-	21	-	-	410	-
+# Burun Scout and the hostile Shi Kahuawa, inherited stock properties.
+470045fd	30	50	-	-	-	2	-	-	420	-
+470046a9	30	-	-	-	-	21	-	-	-	-
+470046e2	40	-	-	-	-	2	-	-	428	-
+# Slithis Life Sapper
+470046e9	40	60	-	0	0	67	-	-	-	-

@@ -1,7 +1,7 @@
-//! Native projectile presentation with bounded, authored development timing.
+//! Native projectile presentation using the attack hook speed in metres per second.
 //! Entity/visual pairs come from the Legions skill scripts and entity records.
-//! Tumerok javelin release cues come from native AnimInfo hooks; remaining
-//! release timing and flight speed are authored server rules.
+//! Unknown animations retain the development delay. Known animations with
+//! no trigger finish pending hooks at the end of their clip.
 use crate::{
     movement::Placement,
     scene::{Delivery, Scene},
@@ -9,18 +9,6 @@ use crate::{
 };
 
 pub const RELEASE_MS: u64 = 350;
-pub fn release_ms(race: u32, category: usize, behavior: u32) -> u64 {
-    // 0300001c / 03000034, combat_missile: shared body clips for both sexes.
-    // AnimInfo's first story hook (40000003) drives StoryManager::FireMissile.
-    // Auto1: 05000705, 1.416669965 s * .472692996 = .669649970 s.
-    // Normal1: 05000707, 2.041670084 s * .629001975 = 1.284214525 s.
-    match (race, category, behavior) {
-        (4, 1, 0x410000e2) => 670,
-        (4, 1, 0x4100007a) => 1284,
-        _ => RELEASE_MS,
-    }
-}
-pub const SPEED: f32 = 22.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Profile {
     pub entity: u32,
@@ -29,7 +17,8 @@ pub struct Profile {
 pub fn profile(race: u32, category: usize, skill: bool) -> Option<Profile> {
     let (entity, visual) = match (race, category, skill) {
         // 7000179f/700017c5, 7000187f/7000188d, 70001a48/70001a55.
-        (1, 1, _) => (0x470000be, 0x1f000066),
+        // Empyrean orb Auto1 (skill 5d3) and Strike (skill 621) use this pair too.
+        (1 | 16, 1, _) => (0x470000be, 0x1f000066),
         (2, 1, _) => (0x47000307, 0x1f000392),
         (4, 1, _) => (0x47000308, 0x1f000393),
         // Auto-magic 7000173c, 700017fe, 700019d8. Starter magic skills
@@ -41,8 +30,19 @@ pub fn profile(race: u32, category: usize, skill: bool) -> Option<Profile> {
     };
     Some(Profile { entity, visual })
 }
-pub fn flight_ms(distance: f32) -> u64 {
-    ((distance / SPEED * 1000.0).ceil() as u64).clamp(100, 1000)
+/// The basic attack has no trained skill. These projectile families use
+/// consistent Auto1 speeds on both releases. A special's own hook wins.
+pub fn base_speed(profile: Profile) -> f32 {
+    match profile.entity {
+        0x470000be | 0x47000307 => 35., // arrow / orb, boulder
+        0x47000308 => 25.,              // javelin
+        0x47000393..=0x47000395 => 30., // auto magic
+        _ => 22.,                       // unknown or ambiguous hook
+    }
+}
+pub fn flight_ms(distance: f32, speed: f32) -> u64 {
+    // Bound to the same tick and lifetime as multi-projectile attacks.
+    ((distance * 1000. / speed).ceil() as u64).clamp(100, 4000)
 }
 fn position(bytes: &mut Vec<u8>, cell: u32, origin: [f32; 3]) {
     bytes.extend(cell.to_le_bytes());
@@ -59,9 +59,9 @@ fn launch(
     profile: Profile,
     mut from: Placement,
     to: Placement,
-    ms: u64,
+    speed: f32,
 ) -> Result<[Vec<u8>; 2], WorldError> {
-    if !from.valid() || !to.valid() || target == 0 || !(100..=1000).contains(&ms) {
+    if !from.valid() || !to.valid() || target == 0 || !speed.is_finite() || speed <= 0. || speed > 1000. {
         return Err(WorldError::InvalidValue);
     }
     from.coordinates[2] += 1.2;
@@ -90,8 +90,13 @@ fn launch(
     init.extend(1u16.to_le_bytes());
     init.extend(2u16.to_le_bytes());
     position(&mut init, from.cell, from.coordinates);
-    for i in 0..3 {
-        init.extend(((aim[i] - from.coordinates[i]) / (ms as f32 / 1000.)).to_le_bytes());
+    // The 100 ms encounter tick limits damage scheduling. It must not
+    // slow a short shot or change the velocity decoded from the skill.
+    let delta: [f32; 3] = std::array::from_fn(|i| aim[i] - from.coordinates[i]);
+    let length = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
+    for component in delta {
+        let velocity = if length > f32::EPSILON { component / length * speed } else { 0. };
+        init.extend(velocity.to_le_bytes());
     }
     init.extend(target.to_le_bytes());
     position(&mut init, 0, [0., 0., 1.]);
@@ -119,8 +124,12 @@ impl Projectiles {
         target: u64,
         profile: Profile,
         ms: u64,
+        speed: f32,
         now: u64,
     ) -> Result<Vec<Delivery>, WorldError> {
+        if !(100..=4000).contains(&ms) {
+            return Err(WorldError::InvalidValue);
+        }
         if self.live.len() >= 128 {
             return Err(WorldError::LimitExceeded);
         }
@@ -136,7 +145,7 @@ impl Projectiles {
             .filter(|v| *v < (1 << 48))
             .ok_or(WorldError::LimitExceeded)?;
         let id = 0x8170000000000000 | self.sequence;
-        let [create, init] = launch(id, target, profile, from, to, ms)?;
+        let [create, init] = launch(id, target, profile, from, to, speed)?;
         let mut messages = scene.broadcast(player, create)?;
         let recipients = messages.iter().map(|d| d.recipient).collect();
         messages.extend(scene.broadcast(player, init)?);
@@ -169,11 +178,15 @@ impl Projectiles {
 mod tests {
     use super::*;
     #[test]
-    fn javelins_release_at_the_native_throw_hook() {
-        assert_eq!(release_ms(4, 1, crate::combat_visual::MISSILE_AUTO), 670);
-        assert_eq!(release_ms(4, 1, 0x4100007a), 1284);
-        assert_eq!(release_ms(1, 1, crate::combat_visual::MISSILE_AUTO), RELEASE_MS);
-        assert_eq!(release_ms(4, 2, crate::combat_visual::MAGIC_AUTO), RELEASE_MS);
+    fn releases_match_the_native_hooks() {
+        use crate::combat_timing::timing;
+        use crate::combat_visual::MISSILE_AUTO;
+        for sex in [0x1000, 0x2000] {
+            assert_eq!(timing(4, sex, MISSILE_AUTO).unwrap().hook, Some(670));
+            assert_eq!(timing(4, sex, 0x4100007a).unwrap().hook, Some(1284));
+            assert_eq!(timing(1, sex, MISSILE_AUTO).unwrap().hook, Some(880));
+            assert_eq!(timing(1, sex, 0x4100007a).unwrap().hook, Some(1126));
+        }
     }
     #[test]
     fn native_projectile_envelope_and_racial_profiles() {
@@ -186,7 +199,7 @@ mod tests {
                     profile,
                     Placement::HUMAN_START,
                     Placement::HUMAN_START,
-                    500,
+                    base_speed(profile),
                 )
                 .unwrap();
                 assert_eq!(create[16..20], profile.visual.to_le_bytes());
@@ -197,7 +210,23 @@ mod tests {
             assert!(profile(race, 2, true).is_none());
         }
         assert!(profile(8, 1, false).is_none());
-        assert_eq!(flight_ms(0.), 100);
-        assert!(flight_ms(18.) < 1000);
+        for (skill, basic) in [(0x5d3, false), (0x621, true)] {
+            let orb = profile(16, 1, basic).unwrap();
+            assert_eq!(Some(orb), crate::skill_presentation::profile(skill).projectile());
+        }
+        assert!(crate::skill_presentation::profile(0x5e9).projectile().is_none());
+        let from = Placement::HUMAN_START;
+        let mut to = from;
+        to.coordinates[0] += 1.5;
+        let orb = profile(16, 1, true).unwrap();
+        let [_, wire] = launch(0x8170000000000001, 2, orb, from, to, 35.).unwrap();
+        let speed = wire[48..60].chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap()).powi(2)).sum::<f32>().sqrt();
+        assert!((speed - 35.).abs() < 0.001);
+        assert_eq!(flight_ms(0., 35.), 100);
+        assert_eq!(flight_ms(40., 35.), 1143);
+        assert_eq!(flight_ms(60., 20.), 3000);
+        assert_eq!(flight_ms(18., 25.), 720);
+        assert_eq!(flight_ms(18., 30.), 600);
     }
 }

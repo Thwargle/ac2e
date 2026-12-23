@@ -67,6 +67,42 @@ mod use_tests {
         assert!(interaction_approach(&mut stamp,&mut order,start,a,&walk).is_none());
     }
     #[test]
+    fn directed_move_supports_turns_waypoints_offsets_and_superseding_cancels() {
+        let p=Position{cell:0x0299010b,origin:[25.,2.,3.],rotation:[1.,0.,0.,0.]};
+        let mut params=MovementParameters{flags:2,desired_velocity:None,desired_distance:None,
+            max_success_distance:None,min_success_distance:None,fail_distance:None,target:MoveTarget::Position(p),
+            offset:[0.;3],offset_id:0,positions:vec![],context_id:0};
+        let (mut stamp,mut order)=(65535,None);
+        let turn=interaction_approach(&mut stamp,&mut order,0,0,&params).unwrap();
+        assert_eq!(turn["move"],false);assert_eq!(turn["turn"],true);
+        assert_eq!(turn["heading"],0.);assert_eq!(turn["path"][0]["cell"],p.cell);
+        params.flags=0x101;params.offset=[0.,1.,0.];
+        params.positions=vec![Position{origin:[0.,1.,0.],..p},p];
+        let path=interaction_approach(&mut stamp,&mut order,0,1,&params).unwrap();
+        assert_eq!(path["path"][0]["position"][0],0.);assert_eq!(path["path"][1]["position"][0],25.);
+        assert_eq!(path["offset"][1],1.);assert_eq!(path["cylinders"],false);
+        params.offset_id=12;
+        assert_eq!(interaction_approach(&mut stamp,&mut order,0,2,&params),Some(json!({"event":"interaction_approach"})));
+        params.offset_id=0;params.positions[1].origin[0]=f32::NAN;
+        assert_eq!(interaction_approach(&mut stamp,&mut order,0,3,&params),Some(json!({"event":"interaction_approach"})));
+        assert!(interaction_approach(&mut stamp,&mut order,65535,4,&params).is_none());
+    }
+    #[test]
+    fn combat_requests_match_reassembled_retail_events() {
+        let check = |event: ClientEvent, words: &[u32]| {
+            let (queue, bytes) = event.encode();
+            assert_eq!(queue, QUEUE_ORDERED);
+            assert_eq!(bytes, words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>());
+        };
+        // Network/test_vr_captures.py verifies these against the raw logs.
+        check(combat_stance(true,0x8120000051b47d3f), &[0x10053,0x82040008,12,2,0x51b47d3f,0x81200000]);
+        check(combat_stance(true,0x81300000890db6f1), &[0x10053,0x82040008,12,2,0x890db6f1,0x81300000]);
+        check(ScriptProfile::Icefire.stop_target(0x81300000890db6f1), &[0x10053,0x82040020,12,2,0x890db6f1,0x81300000]);
+        check(ScriptProfile::Legions.stop_target(0x8120000051bc5ee5), &[0x10053,0x82040025,12,2,0x51bc5ee5,0x81200000]);
+        check(special_attack(4,0x60,0x8120000051b3ecc3), &[0x10053,0x8204000b,28,1,4,1,0x60,2,0x51b3ecc3,0x81200000]);
+        check(special_attack(17,0x59,0x8130000089313326), &[0x10053,0x8204000b,28,1,17,1,0x59,2,0x89313326,0x81300000]);
+    }
+    #[test]
     fn targeted_stop_is_native_and_preserves_the_full_unsigned_target() {
         let target=0x8140000000030003;
         for (profile, expected) in [(ScriptProfile::Legions, 0x82040025), (ScriptProfile::Icefire, 0x82040020)] {
@@ -149,18 +185,40 @@ fn interaction_approach(
     }
     *current = stamp;
     *last_order = Some(order);
-    if let (MoveTarget::Object(target), Some(distance), Some(speed)) =
-        (params.target, params.desired_distance, params.desired_velocity)
+    // A newer stop or unsupported command must also cancel the previous path.
+    // MoveToManager uses the target frame's heading for a position turn, not
+    // the bearing to that frame. Keep the full pose for local offsets.
+    let stop = || Some(json!({"event":"interaction_approach"}));
+    let moving = params.flags & 1 != 0;
+    let turn = params.flags & 2 != 0;
+    let distance = params.desired_distance.unwrap_or(1.);
+    let speed = params.desired_velocity.unwrap_or(1.);
+    let maximum = params.max_success_distance.unwrap_or(distance);
+    let fail = params.fail_distance.unwrap_or(f32::MAX);
+    if (!moving && !turn) || params.flags & 4 != 0 || params.offset_id != 0
+        || params.positions.len() > 1024 || !params.offset.iter().all(|x| x.is_finite())
+        || ![distance,speed,maximum,fail].iter().all(|v| v.is_finite() && *v >= 0.)
+        || (moving && speed == 0.)
     {
-        if matches!(params.flags, 0x61 | 0x63) && params.positions.is_empty() && target != 0
-            && distance.is_finite() && distance >= 0.0 && speed.is_finite() && speed > 0.0
-        {
-            return Some(json!({"event":"interaction_approach", "target":target.to_string(),
-                "distance":distance, "speed":speed, "turn":params.flags & 2 != 0}));
-        }
+        return stop();
     }
-    // Stop, or a different movement command superseding this simple approach.
-    Some(json!({"event":"interaction_approach"}))
+    let mut result = json!({"event":"interaction_approach","move":moving,"turn":turn,
+        "distance":distance,"speed":speed,"maximum":maximum,"fail":fail,
+        "cylinders":params.flags & 0x40 != 0,"offset":params.offset});
+    let valid = |p: &Position| p.origin.iter().chain(&p.rotation).all(|v|v.is_finite());
+    match &params.target {
+        MoveTarget::Object(id) if *id != 0 && params.positions.is_empty() => {
+            result["target"]=json!(id.to_string());
+        }
+        MoveTarget::Position(p) if valid(p) && params.positions.iter().all(valid) => {
+            let path = if params.positions.is_empty() {std::slice::from_ref(p)} else {params.positions.as_slice()};
+            if moving && path.iter().any(|point|point.cell==0) {return stop();}
+            result["path"]=json!(path.iter().map(events::position).collect::<Vec<_>>());
+            result["heading"]=events::position(p)["heading"].clone();
+        }
+        _ => return stop(),
+    }
+    Some(result)
 }
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v[key].as_str().ok_or_else(|| format!("Missing {key}"))
@@ -171,6 +229,13 @@ fn id(v: &Value, key: &str) -> Result<u64, String> {
 // Legions WM_Combat::16 packs a long IID for 82040008, even when merely
 // drawing a weapon without a target. An empty payload throws on retail servers.
 // WM_Combat::14 (peace) has no arguments.
+fn special_attack(counter: u32, skill: u32, target: u64) -> ClientEvent {
+    ClientEvent::Interp {
+        function: 0x8204000b,
+        arguments: pack_values(&[PackValue::Int(counter), PackValue::Int(skill), PackValue::LongInt(target)]),
+        encrypted: false,
+    }
+}
 fn combat_stance(enabled: bool,target:u64) -> ClientEvent {
     ClientEvent::Interp {function:if enabled {0x82040008} else {0x82040010},
         arguments:if enabled {pack_values(&[PackValue::LongInt(target)])} else {vec![]},encrypted:false}
@@ -357,7 +422,7 @@ impl Session {
             skill_request: 0,
             entered: false,
             selection_return: events::SelectionReturn::default(),
-            selection: selection::Selection::new(v["auth"].as_str()==Some("gls_direct")),
+            selection: selection::Selection::default(),
             preferences_dirty: false,
             logout_fence: preferences::LogoutFence::default(),
             logout_started: None,
@@ -371,7 +436,7 @@ impl Session {
                 Some(ScriptProfile::Legions)
             } else { None },
             dat_directory: v["dat_directory"].as_str().unwrap_or("").to_owned(),
-            craft_catalog:craft_catalog::Catalog::load(v["dat_directory"].as_str().unwrap_or("")),
+            craft_catalog:craft_catalog::Catalog::load(v["dat_directory"].as_str().unwrap_or("")).server_profile(v["auth"] != "gls_direct"),
             localization: localization::Localization::load(v["dat_directory"].as_str().unwrap_or("")),
         })
     }
@@ -519,7 +584,8 @@ impl Session {
                 // The server sends the sender confirmation as DisplayStringInfo (0x82050011).
             }
             "target" if self.ready => {
-                for event in self.selection.requests(id(v,"id")?) {
+                let profile = self.script_profile()?;
+                for event in self.selection.requests(profile,id(v,"id")?) {
                     send(&mut self.client,event)?;
                 }
             }
@@ -536,14 +602,7 @@ impl Session {
             }
             "attack" if self.ready => {
                 let target = id(v, "id")?;
-                send(
-                    &mut self.client,
-                    ClientEvent::Interp {
-                        function: 0x82040008,
-                        arguments: pack_values(&[PackValue::LongInt(target)]),
-                        encrypted: false,
-                    },
-                )?;
+                send(&mut self.client, combat_stance(true, target))?;
             }
             "stop_attack" if self.ready => {
                 send(
@@ -576,11 +635,7 @@ impl Session {
                 let skill = word(v, "skill")?;
                 if skill == 0 || skill > 65535 { return Err("Invalid skill ID".into()); }
                 self.skill_request = self.skill_request.wrapping_add(1);
-                send(&mut self.client, ClientEvent::Interp {
-                    function: 0x8204000b,
-                    arguments: pack_values(&[PackValue::Int(self.skill_request), PackValue::Int(skill), PackValue::LongInt(id(v, "target")?)]),
-                    encrypted: false,
-                })?;
+                send(&mut self.client, special_attack(self.skill_request, skill, id(v, "target")?))?;
                 // Native RequestSpecialAttack is a local notice paired with the
                 // actual wire counter, not a speculative cooldown or acceptance.
                 emit(json!({"event":"skill_requested","request":self.skill_request,"skill":skill}));

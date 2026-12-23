@@ -199,14 +199,7 @@ struct FAC2SceneryGenerator::FImpl
     {
         if (!SampleAC2Terrain(*Defs, *Land, X, Y, Height, Normal))
             return false;
-        const int32 IX = int32(X / 10), IY = int32(Y / 10);
-        const int32 Indices[4] = {IX * 17 + IY, (IX + 1) * 17 + IY, IX * 17 + IY + 1, (IX + 1) * 17 + IY + 1};
-        Road = false;
-        for (int32 I = 0; I < 4; ++I)
-        {
-            // Conservative road exclusion for this preview: reserve the whole marked quad.
-            Road |= ((Land->CellInfo[Indices[I]] >> 24) & 15) != 0;
-        }
+        Road = AC2OnRoad(*Defs, *Land, X, Y);
         return true;
     }
     void Scene(uint32 Id, const FTransform &Pose, uint32 Seed, int32 Depth)

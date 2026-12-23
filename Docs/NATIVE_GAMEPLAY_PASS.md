@@ -452,9 +452,11 @@ Completed the existing server preference path through the Rust bridge and Unreal
 HUD. Edits send `0x82120018` with the native `ShortcutInfo` graph (`0xAC`) followed
 by a tagged slot ordinal. Login reads field 3 of `0x82120027`, the
 `GameplayOptionsProfile` (`0x9B`), only when its shortcut-array bit `0x2` is present.
-Inventory-only LOAD messages leave the bar untouched. Skills, item instances,
-recipes and text/alias buttons retain all 100 slots; native enum commands are
-preserved but do not gain speculative execution behavior.
+Inventory-only LOAD messages leave the bar untouched. All 100 slots support
+skills, item instances, recipes, and text or alias buttons. The December 16
+review of `gmShortcutUI::CheckShortcut` (`00437410`) confirmed that retail
+clears type `40000004`. The HUD now frees that slot when importing an old bar
+or applying the server profile and sends the native empty-slot update if needed.
 
 Primary references: Legions `gmShortcutUI::SetShortcut` at `00437E70` (Admin
 `00437620`), `gmCWInterface::SetShortcut` at `00452210` (Admin `004510D0`),
@@ -856,8 +858,8 @@ The test proxy and disposable server were stopped after validation.
 
 ## Timed skill cooldown displays — 2026-11-09
 
-Accepted casts now send the native SkillInfo last-use timestamp and shared
-recovery qualities. The hotbar animates the existing DAT crosshatched
+Accepted casts send the native SkillInfo last-use timestamp. Actions that
+start shared recovery also send its duration and timestamp. The hotbar animates the existing DAT crosshatched
 `TimeLeftMeter` against synchronized server time, using the skill's authored
 reset duration. It chooses the skill or shared recovery timer with more time
 remaining and uses that timer's duration for the fill. Duplicate shortcuts,
@@ -870,8 +872,7 @@ Skill advancement and full skill-list refreshes preserve the last-use stamp;
 re-entering the world restores both per-skill and shared recovery state.
 Timestamps are recorded only after the authoritative ability commit. They
 remain session state, matching the existing ability runtime: restarting the
-server clears cooldowns. The existing one-second global recovery policy is
-unchanged. Requested and active attack markers were subsequently added above.
+server clears cooldowns. Ordinary casts no longer start a shared one-second timer. Requested and active attack markers were subsequently added above.
 Item cooldowns and complete retail cast-interruption/refund rules remain
 separate work.
 
@@ -887,10 +888,11 @@ The duration is sent before the timestamp notification. DAT layout `22000001`
 supplies the bottom-fill meter and bitmap `410016EA`. RetailProbe now exposes
 inherited method listings and byte-offset inspection for this evidence.
 
-This verifies the recovered format and UI behavior against available retail
-files, not a running retail client. Retail bytecode also has a shared-reset
-exception whose full gameplay policy has not been recovered; the displayed
-shared timer currently follows this server's enforced policy. The remaining
+Retail ActiveSkill method `022c00da` checks field 70 bit `0x40000`
+(`1088bc` in Legions and `10c87c` in 7230). Skills `0x5c2–0x5c7`
+carry this exemption in the checked data. They retain their own reset
+during shared recovery. See the [capture and loopback tests](../Network/README.md#motion-combat)
+for the recovered travel timers. The remaining
 seconds tooltip is authored English presentation text.
 
 Validation: Editor and standalone Development builds, release server and
@@ -1695,6 +1697,21 @@ eight-member scrolling, long inspections and live refresh. Rendered tests use
 actual Slate input and native server replies for skill training, raising,
 untraining/cancellation, chat resizing, quest tabs/expansion and group creation.
 
+## Quest notifications and countdowns — 2026-12-16
+
+The client now treats a quest update and its optional sound or particle effect
+as separate signals. Admin 7148 `gmJournalQuestsUI::RecvNotice_UpdateQuests`
+(`0043F1E0`) marks the toolbar when the journal is closed and selects the
+appropriate tab. Legions `gmJournalQuestsUI::Update` (`0043F240`) expands the
+updated row and scrolls it into view. A profile load starts quiet. Repeated
+replies and timer refreshes preserve the player's scroll position and read state.
+
+Legions `TimeDisplay::ComputeTimeLeft` (`0043E600`) uses the four `ID_Time_*`
+templates in table `25000012`. The journal converts remaining durations into
+local countdowns. Examine node `40000008` carries an end time on the synchronized
+server clock. Both displays switch units at 61 minutes, two days and two
+31-day months. The maximum-solutions label applies only to finished quests.
+
 ## Quest conversations and native journal layout — 2026-11-02
 
 The wiki conversation catalogue describes many quests without executing them.
@@ -1731,7 +1748,7 @@ not implemented; its full-area border cannot intercept slot drags. This is a
 bounded layout correction, not certification that every window matches retail.
 
 The Notebook/Captain continuation is now implemented in the section above.
-The Dantry introduction remains unavailable pending Drudge Potion Raid.
+Drudge Potion Raid now leads to Dantry. See [Warder missions](DAT_COMPATIBILITY_REVIEW.md#warder-missions-and-esper-vault).
 The authored content file records native identities, cached guide provenance,
 deadlines, rewards and reconstruction policy. NPCs outside implemented quest
 handlers can still provide information only.

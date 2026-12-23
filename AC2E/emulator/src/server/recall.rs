@@ -39,6 +39,7 @@ pub(super) fn begin(
     store: &Store,
     scene: &mut Scene,
     now: u64,
+    server_time: f64,
 ) -> io::Result<Vec<Delivery>> {
     let saved = store
         .characters
@@ -49,6 +50,9 @@ pub(super) fn begin(
                 && peer.session.phase == (Phase::InWorld { character })
         })
         .ok_or_else(|| invalid("Wait until you arrive."))?;
+    if saved.skills.shared_remaining(crate::skills::LIFESTONE_RECALL, server_time) > 0. {
+        return Err(invalid("Lifestone Recall is still recovering."));
+    }
     if peer.combat || !saved.progression.alive() {
         return Err(invalid("Recall while alive and out of combat."));
     }
@@ -90,6 +94,7 @@ pub(super) fn tick(
     encounters: &mut Option<crate::encounters::Encounters>,
     bootstrap: &mut Option<crate::bootstrap::Bootstrap>,
     now: u64,
+    server_time: f64,
 ) -> io::Result<Vec<Delivery>> {
     let Some(mut cast) = peer.recall.take() else {
         return Ok(vec![]);
@@ -166,6 +171,14 @@ pub(super) fn tick(
     };
     match travel {
         Ok(moved) => {
+            // A failed destination or interrupted charge spends no reset.
+            let skill = crate::skills::LIFESTONE_RECALL;
+            let book = &mut store.characters.get_mut(&id).unwrap().skills;
+            if let Some(entry) = book.get(skill) {
+                let resets = crate::ui::skill_started(skill, entry, server_time).map_err(other)?;
+                book.record_use(skill, server_time);
+                peer.queue_ordered_batch(resets)?;
+            }
             updates.extend(moved);
             peer.entering_world_fx = true;
         }
@@ -278,7 +291,7 @@ mod tests {
         for request in [None, Some(47)] {
             fixture(|store, peer, scene| {
                 peer.last_world_use_ms = Some(1000);
-                let initial = begin(peer, 1, request, store, scene, 1000).unwrap();
+                let initial = begin(peer, 1, request, store, scene, 1000, 1.0).unwrap();
                 for recipient in [1, 2] {
                     let actions: Vec<_> = initial
                         .iter()
@@ -294,11 +307,11 @@ mod tests {
                     );
                 }
                 assert!(charging(peer) && !glowing(peer));
-                assert!(begin(peer, 1, request, store, scene, 1001).is_err());
-                assert!(tick(peer, store, scene, &mut None, &mut None, 8999)
+                assert!(begin(peer, 1, request, store, scene, 1001, 1.001).is_err());
+                assert!(tick(peer, store, scene, &mut None, &mut None, 8999, 8.999)
                     .unwrap()
                     .is_empty());
-                let release = tick(peer, store, scene, &mut None, &mut None, 9000).unwrap();
+                let release = tick(peer, store, scene, &mut None, &mut None, 9000, 9.0).unwrap();
                 for recipient in [1, 2] {
                     let actions: Vec<_> = release
                         .iter()
@@ -334,7 +347,7 @@ mod tests {
                     }
                 }
                 assert!(!charging(peer) && glowing(peer));
-                assert!(tick(peer, store, scene, &mut None, &mut None, 10999)
+                assert!(tick(peer, store, scene, &mut None, &mut None, 10999, 10.999)
                     .unwrap()
                     .is_empty());
                 assert_eq!(scene.player_placement(1), Some(Placement::HUMAN_START));
@@ -342,7 +355,7 @@ mod tests {
                     let mut bootstrap = Some(
                         crate::bootstrap::Bootstrap::load_profile(std::path::Path::new(&dir), true).unwrap(),
                     );
-                    tick(peer, store, scene, &mut None, &mut bootstrap, 11000).unwrap();
+                    tick(peer, store, scene, &mut None, &mut bootstrap, 11000, 11.0).unwrap();
                     assert_eq!(store.placement(1), store.characters[&1].binding);
                     assert_eq!(scene.player_placement(1), store.characters[&1].binding);
                     assert!(peer.recall.is_none() && glowing(peer));
@@ -361,10 +374,11 @@ mod tests {
     #[test]
     fn released_cast_cancels_on_combat_and_preserves_location() {
         fixture(|store, peer, scene| {
-            begin(peer, 1, Some(42), store, scene, 0).unwrap();
-            tick(peer, store, scene, &mut None, &mut None, 8000).unwrap();
+            begin(peer, 1, Some(42), store, scene, 0, 0.0).unwrap();
+            tick(peer, store, scene, &mut None, &mut None, 8000, 8.0).unwrap();
             peer.combat = true;
-            let stop = tick(peer, store, scene, &mut None, &mut None, 8001).unwrap();
+            let stop = tick(peer, store, scene, &mut None, &mut None, 8001, 8.001).unwrap();
+            assert_eq!(store.characters[&1].skills.shared_reset(), None);
             assert!(!glowing(peer) && !charging(peer));
             assert_eq!(scene.player_placement(1), Some(Placement::HUMAN_START));
             assert!(stop.iter().any(|d| d.recipient == 2

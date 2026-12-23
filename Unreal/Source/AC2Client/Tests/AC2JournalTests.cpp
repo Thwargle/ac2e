@@ -9,13 +9,29 @@ bool FAC2SkillActionsTest::RunTest(const FString&)
 {
     FAC2SkillData Skills;TestTrue(TEXT("Native skill catalogue"),Skills.Open(AC2::ResolveDatDirectory(TEXT(""))));
     FAC2SkillContext C;C.Race=1;C.Level=50;C.Credits=30;C.AvailableXp=100000;
-    for(uint32 Race:{1u,2u,4u})for(uint32 Id:{3u,4u,5u,9u,10u,11u,14u,15u,16u}){
+    for(uint32 Race:{1u,2u,4u,8u,16u})for(uint32 Id:{3u,4u,5u,9u,10u,11u,14u,15u,16u}){
         TestTrue(TEXT("Nine shared mastery skills support each playable race"),Skills.Supported(Id,Race));
         TestTrue(TEXT("Shared mastery is included in the catalogue"),Skills.All(Race).Contains(Id));
     }
     TestFalse(TEXT("Race-zero kingdom grants are not blanket-enabled"),Skills.Supported(0x11,1));
     TestFalse(TEXT("Other racial skills stay restricted"),Skills.Supported(0x59,2));
-    TestFalse(TEXT("Unimplemented race profile stays restricted"),Skills.Supported(4,16));
+    TestFalse(TEXT("Unknown race stays restricted"),Skills.Supported(4,32));
+    for(uint32 Race:{8u,16u}){
+        const auto Available=Skills.All(Race);
+        for(int32 Category=0;Category<3;++Category){
+            const uint32 Starter=FAC2SkillData::Starter(Race,Category);
+            if(Race==8 && Category!=0){
+                TestEqual(TEXT("No Drudge ranged starter"),Starter,0u);
+                continue;
+            }
+            const auto& Basic=Skills.Get(Starter);
+            TestTrue(TEXT("Starter is a native racial grant"),Basic.Valid && Basic.Kind==0x44 &&
+                Basic.Race==Race && Basic.Level==1 && Basic.Credits==0 && !Available.Contains(Starter));
+        }
+        for(uint32 Skill:{0x623u,0x620u,0x61bu,0x789u,0x781u,0x838u,0x83au,0x82eu,0x831u,0x824u,0x837u,0x839u})
+            TestEqual(*FString::Printf(TEXT("Phantom setup tree %x for race %u"),Skill,Race),
+                Available.Contains(Skill),Race==(Skill>=0x800?8u:16u));
+    }
     TestTrue(TEXT("Common mastery can be trained"),Skills.Actions(4,C).Train.IsEmpty());
     TestTrue(TEXT("Missing prerequisite identifies the required mastery"),Skills.Actions(3,C).Train.Contains(Skills.Get(4).Name));
     C.Known.Add(4,0);

@@ -8,9 +8,27 @@ import runpy
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 launcher = runpy.run_path(str(Path(__file__).with_name('Play-AC2')))
 number = '0.11.4'
+
+
+class LaunchOptions(unittest.TestCase):
+    def test_vr_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict('os.environ', XDG_CONFIG_HOME=temp, XDG_DATA_HOME=temp):
+            data = Path(temp)
+            (data / 'VERSION').write_text(number)
+            for name in ('portal.dat', 'cell_1.dat', 'local_English.dat'):
+                (data / name).touch()
+            for flags, expected in [([], '-nohmd'), (['--vr'], '-vr'), (['-vr'], '-vr')]:
+                with self.subTest(flags=flags), mock.patch('sys.argv', ['Play-AC2', '--dat-dir', temp, *flags]), \
+                        mock.patch.dict(launcher['main'].__globals__, __file__=str(data / 'Play-AC2'), latest=lambda *_: data), \
+                        mock.patch('os.chdir'), mock.patch('os.execv') as launch:
+                    launcher['main']()
+                    argv = launch.call_args.args[1]
+                    self.assertEqual([a for a in argv if a in ('-vr', '-nohmd')], [expected])
+                    self.assertIn('-AC2DatDir=' + temp, argv)
 
 
 class Downloads:

@@ -1,10 +1,11 @@
-# AC2:Unreal — DAT client, controller and account frontend (0.11.2)
+# AC2:Unreal client, controls and sign-in
 
-[Download the Windows installer and see the update guide](https://thwargle.com/ac2-unreal/).
+[Download for Windows or Linux and see the update guide](https://thwargle.com/ac2-unreal/).
 
-Native Unreal Engine 5.9 client foundation for Asheron's Call 2. The active project
-is `AC2Unreal.uproject`; it has no ACEClient dependency. It supports offline exploration
-and native multiplayer through AC2E or Pyrealium. See [network setup](../Network/README.md)
+For PC headsets see the [OpenXR setup and VR controls](VR.md).
+
+The Unreal Engine 5.9 client uses `AC2Unreal.uproject`. Play requires a server
+connection. The sign-in screen offers AC2E and Icefire profiles. See [network setup](../Network/README.md)
 and the [AC2E server project](../AC2E/AC2E-README.md) for capabilities and limits.
 
 The login screen supports saved AC2E/Icefire servers, accounts per server, and
@@ -59,11 +60,9 @@ reported native ramp, the dungeon bridge, and outdoor scenery.
 
 To play on your local server, start `start-ac2e.bat`, then run
 `Launch-AC2.ps1 -Online -Server 127.0.0.1 -Port 9000 -Account local`.
-The client opens a sign-in page first. Connect to a server, or choose **Offline characters**.
-Character selection/creation stays opaque until the chosen character and its destination
-are ready; the world, sky and default avatar are not created behind the initial login page.
-The server stores network characters separately from offline profiles. The controls
-below describe offline mode; network targeting, attacks, item use and chat route to the server.
+Sign in and wait for the server to return your character list. The server manages
+character creation, selection and deletion. Developer smoke tests can load local
+scenes and NPCs without signing in. These tests do not use a player save.
 
 **Auto Target** in Options → Game uses retail's native text and defaults to on.
 An incoming harmful skill selects its attacker only when nothing is selected;
@@ -75,8 +74,9 @@ unselectable, Auto Target picks the nearest eligible living monster within
 75 metres outdoors or 50 indoors. Native XY range, vertical distance penalty
 and unsigned-ID tie ordering are preserved. NPCs, players, pets and known
 corpses are excluded by the current PvE filter. Targeted attack cancellation
-keeps combat stance; selecting alone does not begin repeat attacks. Native
-head/eye look-at, last-target commands and full PK/faction filters remain gaps.
+keeps combat stance. Selecting alone does not begin repeat attacks. The client
+tracks head direction independently of selection. Full PvP and faction filters
+remain incomplete.
 
 Options → Game saves supported character preferences to the server: damage text
 and third-party range, radar categories/coordinates, shortcut lock, number labels
@@ -151,9 +151,12 @@ the newer 0930 decompile is a comparison source, not evidence of matching DAT su
 ## Controls
 
 - W/S move forward and back, A/D strafe, and the arrow keys move or turn. Hold Shift to walk. Space jumps.
-- Drag with the left mouse button to orbit freely. Releasing it while running brings the camera back behind the moving character. Drag with the right button to steer. Hold both buttons to move forward.
+- Drag with the left mouse button to orbit freely. The view stays where you leave it until you press the right mouse button to recenter. Drag with the right button to steer. Hold both buttons to move forward.
 - Tab switches the camera view. F toggles flight where available. Q/E adjust height in flight or deep water. Holding Space swims up.
-- T selects a target, E uses it, and Z switches combat stance. The number keys activate the current shortcut bar.
+- T cycles targets, L selects the previous target and K selects the last attacker.
+  An existing custom binding on K or L takes priority. E uses the target.
+  The grave accent key toggles combat stance and Z returns to peace.
+  The number keys activate the current shortcut bar.
 - M opens the world map, I opens inventory, C opens the character sheet, and Enter opens chat.
 - Map: click the world map or wheel up to zoom; drag or click edge arrows to pan
   (Shift uses a smaller step). Right-click, wheel down, or the detail back button returns
@@ -169,9 +172,9 @@ the newer 0930 decompile is a comparison source, not evidence of matching DAT su
   and draggable sliders. Applied values persist in Unreal's GameUserSettings.ini.
 - Home or `/recall`: request server lifestone recall (resurrection when dead).
   Bind by targeting a nearby lifestone and pressing 2. Server distance, combat and
-  cooldown checks apply. Offline recall returns to the session start and restores vitals.
+  cooldown checks apply.
 - F4 returns to character selection.
-- Enter: open/submit local chat. Escape cancels entry and restores movement.
+- Enter opens or submits chat. Escape cancels entry and restores movement.
   Up/Down recalls sent messages and restores the unsent draft; mouse wheel over chat
   or Page Up/Down while typing scrolls the log. Commands: `/say`, `/s`, `/me`, `/emote`,
   `/help`, `/loc`, `/clear`. Connected sessions also support tells and server chat.
@@ -213,8 +216,10 @@ including highres-only records and portal fallback. The local highres archive ha
 4,353 surface records. The verified body selects 1024x1024 from highres, versus
 512x512 from portal. Texture cache identity includes the archive directory, selected
 surface, resolution and wrap mode. F1 reports actual highres use and grass counts.
-Terrain still uses a baked atlas, now 2048x2048 per block with parallel CPU sampling;
-it does not yet retain the full resolution of every native tiled terrain stage.
+Streamed ground uses the tiled terrain material. Each cell blends up to four
+native surfaces using the tile scale and tint from the DAT. The 2048x2048
+baked atlas remains available for inspection and as a fallback when the
+tiled material is unavailable.
 Full mip chains and texture-group anisotropic filtering are used for environment
 textures. Native bump/detail/road blending remains future work.
 
@@ -316,11 +321,12 @@ collision and all attachment/motion graphs, exact clearance, instancing, all dis
 degrades, roads, terrain alpha masks and detail/bump stages. Some non-visual placed
 entries are still reported as skipped.
 
-Offline NPCs wander, can be selected, retaliate with native attacks, receive local damage,
+In developer smoke tests, NPCs wander, can be selected, retaliate with native attacks, receive local damage,
 play hit/death reactions and despawn after a five-second corpse display
 or travel. Each completed outdoor trip attempts five native test species; interior
-trips attempt three. The templates' PhysObj references identify Drudge, Shreth,
-Reedshark, Beetle and Banderling visuals. Capsules fit their decoded body bounds,
+trips attempt three. Named previews use Drudge, Shreth, Reedshark, Beetle
+and Banderling base visuals shared by both archives. Server objects and numeric
+previews keep the exact visual ID supplied. Capsules fit their decoded body bounds,
 and spawn positions check the resulting capsule against scenery and other actors.
 Wandering checks walls and floor edges. Native idle clips and velocity-driven
 locomotion now play for all five species. The loader evaluates AnimMap locomotion

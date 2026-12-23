@@ -222,7 +222,8 @@ void SAC2GameUI::OpenKeyBindings()
     KeyBindingPreviousFocus = FSlateApplication::Get().GetKeyboardFocusedWidget();
     KeyBindingViewport = Viewport;
     KeyBindingEditor = SNew(SAC2KeyBindingEditor).Controller(PC).OnClose(this, &SAC2GameUI::CloseKeyBindings);
-    Viewport->AddViewportWidgetContent(KeyBindingEditor.ToSharedRef(), 50);
+    if (auto* H=Cast<AAC2HUD>(PC->GetHUD())) H->AddSurface(KeyBindingEditor.ToSharedRef(),50);
+    else Viewport->AddViewportWidgetContent(KeyBindingEditor.ToSharedRef(), 50);
     FInputModeUIOnly Input;
     Input.SetWidgetToFocus(KeyBindingEditor);
     Input.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
@@ -233,7 +234,11 @@ void SAC2GameUI::OpenKeyBindings()
 void SAC2GameUI::RemoveKeyBindings()
 {
     if (KeyBindingViewport.IsValid() && KeyBindingEditor)
-        KeyBindingViewport->RemoveViewportWidgetContent(KeyBindingEditor.ToSharedRef());
+    {
+        auto* PC=Mode.IsValid()?Mode->GetWorld()->GetFirstPlayerController():nullptr;
+        if (auto* H=PC?Cast<AAC2HUD>(PC->GetHUD()):nullptr) H->RemoveSurface(KeyBindingEditor.ToSharedRef());
+        else KeyBindingViewport->RemoveViewportWidgetContent(KeyBindingEditor.ToSharedRef());
+    }
     KeyBindingViewport.Reset();
     KeyBindingEditor.Reset();
 }

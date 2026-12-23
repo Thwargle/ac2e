@@ -1,6 +1,6 @@
 //! Frozen racial starter inventories, grounded in creation/login captures and
 //! matching DAT definitions. Never infer fresh grants from item names alone.
-//! Historical t1/t2 training grants remain immutable; this profile uses t4.
+//! Historical t1/t2 training grants remain immutable; original races use t4 and expansion races use t5.
 use crate::{
     dat::Dat,
     inventory::{Command, Inventory, Item, Location},
@@ -20,6 +20,42 @@ struct Profile {
 }
 include!("starter_gear_data.rs");
 
+fn profiles() -> impl Iterator<Item = &'static Profile> {
+    PROFILES.iter().chain(EXPANSION_PROFILES)
+}
+pub(crate) fn revision(race: u32) -> &'static str {
+    if matches!(
+        race,
+        crate::appearance::DRUDGE | crate::appearance::EMPYREAN
+    ) {
+        "t5"
+    } else {
+        "t4"
+    }
+}
+/// HoldingLocation 2300001a and parent 2300005e. A socket number is
+/// distinct from the inventory slot. Only accept reviewed starter pairs.
+pub(crate) fn extra_socket(item: &Item, slot: u16, location: u32) -> bool {
+    // Shenua's claws use LHand2, independent of which reward is equipped.
+    if slot == 0x80 && location == 0x11 && crate::lessons::islands::claw(item) {
+        return true;
+    }
+    let known = profiles().any(|p| {
+        p.definition == item.definition
+            && p.visual == item.visual
+            && p.mask == item.equipment_mask
+            && p.mask & slot != 0
+            && p.worn == 0
+    });
+    known
+        && match (slot, location) {
+            (0x40, 0x30) | (0x80, 0x20) => item.definition == 0x47003855, // Orb_Right / Orb_Left
+            (0x40, 0x40) => item.definition == 0x47003857,                // Celestrum
+            (0x80, 0x40000006) => weapon_category(item.definition) == Some(0), // LHand4
+            _ => false,
+        }
+}
+
 fn invalid() -> io::Error {
     io::Error::other("unsupported or incompatible starter gear profile")
 }
@@ -29,16 +65,15 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     })
 }
 pub fn is_apparel(definition: u32) -> bool {
-    PROFILES
-        .iter()
+    profiles()
         .any(|profile| profile.definition == definition && profile.worn != 0)
 }
 /// Authored buyback eligibility. Preserve the immutable gear profile and reject quest items.
 pub fn tradable(item:&Item)->bool {
-    item.quantity==1 && item.stack_limit==1 && PROFILES.iter().any(|p|p.definition==item.definition && p.visual==item.visual && p.mask==item.equipment_mask)
+    item.quantity==1 && item.stack_limit==1 && profiles().any(|p|p.definition==item.definition && p.visual==item.visual && p.mask==item.equipment_mask)
 }
 pub fn apparel_slot(item: &Item, race: u32) -> Option<u16> {
-    PROFILES.iter().find(|p| p.race == race && p.definition == item.definition
+    profiles().find(|p| p.race == race && p.definition == item.definition
         && p.visual == item.visual && p.worn != 0 && p.mask == item.equipment_mask
         && item.quantity == 1).map(|p| p.worn)
 }
@@ -53,17 +88,16 @@ pub fn appearance(character: &crate::store::Character) -> Result<Vec<u8>, crate:
             &crate::apparel::aspects(&character.inventory,request.race,request.sex))
 }
 pub fn is_weapon(definition: u32) -> bool {
-    PROFILES
-        .iter()
+    profiles()
         .any(|profile| profile.definition == definition && profile.worn == 0)
 }
 /// DAT-validated racial starter weapons: melee, missile and magic respectively.
 /// These are equipment categories, not client-selected damage or animation IDs.
 pub fn weapon_category(definition: u32) -> Option<usize> {
     match definition {
-        0x470007ee | 0x47000809 | 0x470007f5 => Some(0),
-        0x470007ed | 0x47000807 | 0x470007f6 => Some(1),
-        0x470007e0 | 0x47000808 | 0x470007f7 => Some(2),
+        0x470007ee | 0x47000809 | 0x470007f5 | 0x47003858 | 0x47003e33 | 0x47003e34 => Some(0),
+        0x470007ed | 0x47000807 | 0x470007f6 | 0x47003855 => Some(1),
+        0x470007e0 | 0x47000808 | 0x470007f7 | 0x47003857 => Some(2),
         _ => None,
     }
 }
@@ -72,8 +106,9 @@ pub fn equipped_category(inventory: &Inventory) -> usize {
         .and_then(item_category).unwrap_or(0)
 }
 fn item_category(item: &Item) -> Option<usize> {
-    weapon_category(item.definition).or_else(|| crate::treasure_weapons::profile(item).map(|p| {
-        match p.implement {
+    weapon_category(item.definition).or_else(|| crate::order_cache::instance(item).filter(|s|s.weapon()).map(|s|s.implement)
+        .or_else(||crate::treasure_weapons::profile(item).map(|p|p.implement)).map(|implement| {
+        match implement {
             0x4 | 0x800 | 0x8000 => 1, // bows, thrown vials, javelins
             0x8 | 0x40000 | 0x200000 => 2, // drums, staves/scepters, orbs
             _ => 0,
@@ -84,6 +119,9 @@ pub fn combat_mode(inventory: &Inventory) -> u32 {
     let Some(item) = inventory.items().find(|item| item.location == Location::Equipped(0x40)) else {
         return crate::combat_visual::MARTIAL_ARTS;
     };
+    if crate::lessons::islands::claw(item) {
+        return crate::combat_visual::MARTIAL_ARTS;
+    }
     match item_category(item) {
         Some(1) if item.definition == 0x47000807 => crate::combat_visual::BOULDER,
         Some(1) => crate::combat_visual::MISSILE,
@@ -93,18 +131,18 @@ pub fn combat_mode(inventory: &Inventory) -> u32 {
 }
 pub(crate) fn hand_scale(definition: u32, visual: u32) -> Option<f32> {
     if definition == crate::training_kit::DEFINITION && visual == 0x1f000056 { return Some(1.0); }
-    PROFILES.iter().find(|profile| profile.definition == definition && profile.visual == visual && profile.worn == 0)
+    profiles().find(|profile| profile.definition == definition && profile.visual == visual && profile.worn == 0)
         .map(|profile| if profile.definition == 0x470007ee { 0.8 } else { 1.0 })
 }
 pub(crate) fn quality_matches(definition: u32, bytes: &[u8]) -> bool {
-    PROFILES.iter().any(|profile| profile.definition == definition && fingerprint(bytes) == profile.qualities_hash)
+    profiles().any(|profile| profile.definition == definition && fingerprint(bytes) == profile.qualities_hash)
 }
 pub(crate) fn physical_matches(definition: u32, bytes: &[u8]) -> bool {
-    PROFILES.iter().any(|profile| profile.definition == definition && fingerprint(bytes) == profile.physical_hash)
+    profiles().any(|profile| profile.definition == definition && fingerprint(bytes) == profile.physical_hash)
 }
 pub fn validate(portal: &mut Dat) -> io::Result<BTreeMap<u32, Metadata>> {
     let mut metadata = BTreeMap::new();
-    for profile in PROFILES {
+    for profile in profiles() {
         portal.read(profile.definition)?;
         portal.read(profile.visual)?;
         if fingerprint(&portal.read(0x81000000 | (profile.definition & 0xffffff))?)
@@ -129,8 +167,7 @@ pub fn candidate(
     inventory: &Inventory,
     first: u64,
 ) -> io::Result<Inventory> {
-    if !matches!(request.race, 1 | 2 | 4)
-        || !matches!(request.sex, 0x1000 | 0x2000)
+    if crate::appearance::body(request.race, request.sex).is_none()
         || !inventory.dense_bags()
     {
         return Err(invalid());
@@ -138,14 +175,10 @@ pub fn candidate(
     let mut next = inventory.clone();
     let mut id = first;
     // Worn pieces need only a temporary bag slot, so process them before the
-    // three permanent bag weapons. A full final kit needs no spare fourth slot.
-    let apparel = PROFILES
-        .iter()
-        .filter(|profile| profile.race == request.race && profile.worn != 0);
-    let weapons = PROFILES
-        .iter()
-        .filter(|profile| profile.race == request.race && profile.worn == 0);
-    for profile in apparel.chain(weapons) {
+    // permanent bag items. Slot eligibility and initial placement are distinct.
+    let kit = || profiles().filter(|p| p.race == request.race);
+    let equipped = |p: &Profile| p.worn != 0 && p.definition != 0x47003e35;
+    for profile in kit().filter(|p| equipped(p)).chain(kit().filter(|p| !equipped(p))) {
         if next
             .items()
             .any(|item| item.definition == profile.definition)
@@ -167,7 +200,7 @@ pub fn candidate(
         next = next
             .apply(&Command::Grant(item))
             .map_err(io::Error::other)?;
-        if profile.worn != 0
+        if equipped(profile)
             && !next
                 .items()
                 .any(|item| item.location == Location::Equipped(profile.worn))

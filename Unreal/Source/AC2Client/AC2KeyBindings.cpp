@@ -8,6 +8,8 @@ constexpr const TCHAR* Section = TEXT("AC2.KeyBindings");
 
 FString ShortcutLabel(uint32 Action)
 {
+    if (Action == 0x41000028) return TEXT("Select previous target");
+    if (Action == 0x4100002a) return TEXT("Select last attacker");
     if (Action >= 0x4100005f) return FString::Printf(TEXT("Second row, slot %u"), Action - 0x4100005f + 1);
     if (Action == 0x41000040) return TEXT("Previous shortcut page");
     if (Action == 0x4100003f) return TEXT("Next shortcut page");
@@ -129,6 +131,12 @@ void FAC2KeyBindings::Load(const FString& Ini)
         const FInputChord Chord(FKey(FName(*Key)), Flags & 1, Flags & 2, Flags & 4, Flags & 8);
         if (Chord.Key.IsValid() && Valid(Row, Chord)) Row.Chord = Chord;
     }
+
+    // Previously saved K/L bindings take precedence over newly imported defaults.
+    for (auto& Row : Rows)
+        if ((Row.Shortcut == 0x41000028 || Row.Shortcut == 0x4100002a) && Row.Chord == Row.Default &&
+            Rows.ContainsByPredicate([&](const auto& Other){return &Other != &Row && Other.Chord == Row.Chord && Other.Chord != Other.Default;}))
+            Row.Chord = {};
 
     // Older layouts listed Peace near Use and buried Toggle among the shortcuts.
     // Recover the displaced grave key once, while respecting other custom chords.

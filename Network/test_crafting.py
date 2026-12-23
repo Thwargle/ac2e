@@ -67,7 +67,10 @@ def buy_pair(p):
     for definition in [MUCOR,TALLOW]:
         offer=next(o for o in shop['offers'] if o['entity']==definition)
         time.sleep(.3);mark=len(p.events);p.send('shop_buy',vendor=VENDOR,offer=offer['id'])
-        item=until(p,mark,'object',lambda e:e.get('entity')==definition and e.get('container')==p.id)
+        # The offer uses a server template. Patched client DATs can use a
+        # different template for the same item. Follow the purchase IID.
+        receipt=until(p,mark,'inventory_acquired',lambda e:e['owner']==p.id and e['status']==0)
+        item=until(p,mark,'object',lambda e:e['id']==receipt['id'] and e.get('container')==p.id)
         until(p,mark,'chat',lambda e:'Bought ' in str(e));items.append(item['id'])
     p.send('shop_close',vendor=VENDOR);until(p,mark,'shop_close');time.sleep(1.1)
     return items
@@ -88,7 +91,9 @@ def prepare_practice(p):
         mark=len(p.events);p.send('attack',id=iid)
         until(p,mark,'quality',lambda e:e.get('id')==iid and e['key']==0x102 and e['value']==0)
     mark=len(p.events);p.send('combat',enabled=False);until(p,mark,'combat',lambda e:not e['enabled'])
-    talk(p,'Training combat complete')
+    at(p,59,240)
+    time.sleep(1.1);mark=len(p.events);p.send('use',item=MENTOR,target='0')
+    until(p,mark,'chat',lambda e:'Training combat complete' in str(e) or 'Training complete. You received 120 experience' in str(e))
     talk(p,'Field Supplies:')
     buy_pair(p)
     talk(p,'Field Supplies complete')

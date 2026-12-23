@@ -1,7 +1,14 @@
 #include "AC2Animation.h"
+#include "AC2PhysicsActions.h"
 
 float FAC2AnimatorInput::Slider(uint32 Id) const
 {
+    if (State && State->EffectSliders)
+        if (const auto* Track = State->EffectSliders->Tracks.Find(Id)) return float(Track->Current);
+    if (State && State->InheritedSliders)
+        if (const auto* Track = State->InheritedSliders->Tracks.Find(Id)) return float(Track->Current);
+    if (State && State->NetworkSliders)
+        if (const auto* Track = State->NetworkSliders->Tracks.Find(Id)) return float(Track->Current);
     switch (Id)
     {
     case 0x40000001:
@@ -16,7 +23,7 @@ float FAC2AnimatorInput::Slider(uint32 Id) const
     case 0x40000008: return Look.Y;
     case 0x40000009: return Look.Z;
     default:
-        return 0;
+        return FAC2NetworkSliders::Initial(Id);
     }
 }
 
@@ -321,10 +328,10 @@ float FAC2Animator::JumpDelay(const FAC2AnimatorInput& Input) const
     TArray<FWeighted> Clips;Gather(Root.Get(),Input,1,Clips);
     const FWeighted* Best=nullptr;
     for(const auto& C:Clips)if(C.Node->Clip && (!Best || C.Weight>Best->Weight))Best=&C;
-    float Phase=1;
-    if(!Best || Best->Node->Clip->JumpTriggers.IsEmpty())return 0;
-    for(float Trigger:Best->Node->Clip->JumpTriggers)Phase=FMath::Min(Phase,Trigger);
-    return Phase*Period(Input);
+    if(!Best)return 0;
+    float Phase=2;
+    for(const auto& Cue:Best->Node->Clip->Impulses)if(Cue.Jump)Phase=FMath::Min(Phase,Cue.Phase);
+    return Phase<=1?Phase*Period(Input):0;
 }
 TArray<FTransform> FAC2Animator::Sample(float Phase, const FAC2AnimatorInput &Input,
                                         const TArray<FTransform> &Rest, ELayer Layer) const

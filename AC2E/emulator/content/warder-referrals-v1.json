@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "policy": "Native quest and NPC identities; reconstructed conversation transitions from archived guide evidence. Cragstone requires completed Drudge Outcast Camp; the Corporal and Scout referrals can begin independently. Blank guide deadlines are treated as unlimited. Completion and the next eligible referral happen in the same conversation. Rewards are paid once per accepted run. This profile covers the first three introductions. Notebook and Captain continuation use warder-notebook-v1; Dantry remains excluded because Potion Raid is not implemented.",
+  "policy": "Native quest and NPC identities; reconstructed conversation transitions from archived guide evidence. Cragstone requires completed Drudge Outcast Camp; the Corporal and Scout referrals can begin independently. January 22 recordings 1485104940, 1485105947, 1485106531 and 1485107775 show 48-hour introductions and no XP at any of the three completions. Completion and the next eligible referral happen in the same conversation. Rewards are paid once per accepted run. This profile covers the first three introductions. Notebook and Captain continuation use warder-notebook-v1; Dantry remains excluded because Potion Raid is not implemented.",
   "quests": [
     {
       "id": 1073742031,
@@ -10,7 +10,7 @@
       "giver_name": "Esper Warder",
       "recipient_name": "Warder of Cragstone",
       "level": 3,
-      "limit": 0,
+      "limit": 172800,
       "repeat": 72000,
       "xp": 0,
       "direction": "Speak to the Warder of Cragstone at 32.8N, 12.7W. The gateway to Cragstone requires level 6.",
@@ -101,7 +101,7 @@
       "giver_name": "Warder of Cragstone",
       "recipient_name": "Warder Corporal",
       "level": 1,
-      "limit": 0,
+      "limit": 172800,
       "repeat": 72000,
       "xp": 0,
       "direction": "Speak to the Warder Corporal near Rithwic at 23.9N, 4.3E. The Rithwic gateway is at 32.0N, 12.4W in Cragstone.",
@@ -154,7 +154,7 @@
       "level": 1,
       "limit": 172800,
       "repeat": 72000,
-      "xp": 30,
+      "xp": 0,
       "direction": "Speak to the Warder Scout near Molwirth at 14.0N, 0.6E within 48 hours.",
       "prerequisite": null,
       "native_fields": [

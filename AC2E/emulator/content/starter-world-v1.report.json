@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "source_sha256": "c4dec71f4f3b0706e321c8ea3d1a5bc652a7c5dc0851f3f0802825dd850dfe46",
-  "manifest_sha256": "32ad9c26f550ea0c6b6a4344ee222ded1ea5f690976be612d2b135eb250eba01",
-  "routes_sha256": "1d380104624103b5f201735276fc84ef50ad6333c1fbc7b8f063e014a6b3de7f",
-  "actors": 59,
-  "routes": 7,
+  "source_sha256": "3ff19b909125adb4630a52e8acc9233f985dcb37a160577a58a46b3faef71942",
+  "manifest_sha256": "31893e2abf50c77c5c6ce4b6b52d0f91e738baa3d1425fd2f0122f58a644c5f9",
+  "routes_sha256": "53a0f24ee95f79649167b4a1f69f8d7a5beb1e7ef19e4905c709576a9b374706",
+  "actors": 80,
+  "routes": 12,
   "validation": "AC2.Data.StarterClearance; UE cooked DAT collision and capsule clearance",
-  "policy": "Captured anchors and reconstructed actors in the three supported racial Shelter instances. Native meshes are retained; the Tumerok descent stair is an explicitly documented AC2E geometry repair."
+  "policy": "Captured anchors and reconstructed actors in the three racial Shelters and the Empyrean tower and vault. Native meshes are retained. The Tumerok descent stair is an explicitly documented AC2E geometry repair."
 }

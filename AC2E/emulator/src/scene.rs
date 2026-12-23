@@ -181,6 +181,7 @@ pub struct Scene {
     content: crate::content::Content,
     chest_viewers: BTreeMap<u64,u64>,
     next_chest_check: u64,
+    mill: Option<(u64, u16, std::time::Instant)>,
 }
 impl Scene {
     pub fn validate_drop(&mut self,dropped:&crate::store::DroppedItem) -> std::io::Result<()> {
@@ -198,7 +199,7 @@ impl Scene {
         let (id, cell) = (object.id, object.placement.cell);
         self.content.insert_live(object, active)?;
         if !active { return Ok(Vec::new()); }
-        let spawn = self.content.object(id).map(|o| o.spawn.clone()).unwrap();
+        let spawn = self.content.object(id).map(|o| self.spawn_for_observer(o)).unwrap();
         Ok(self.neighbor_ids(cell, 0).map(|recipient| Delivery { recipient, data: spawn.clone() }).collect())
     }
     pub fn check_content_live(&self, removed: &[u64], added: &[crate::content::Object]) -> std::io::Result<()> {
@@ -380,7 +381,7 @@ impl Scene {
         let instance = self.next_item_instance(owner, item)?;
         let body = &self.bodies[&owner];
         if (equipped && world::hand_parent(spawn)? != (owner, body.instance))
-            || (!equipped && (spawn.len() != 56 || spawn[20..24] != 0u32.to_le_bytes()))
+            || (!equipped && (!world::inventory_spawn_length(spawn,56) || spawn[20..24] != 0u32.to_le_bytes()))
             || spawn[..4] != world::CREATE_OBJECT.to_le_bytes()
             || spawn[4..12] != item.to_le_bytes()
             || spawn[24..26] != instance.to_le_bytes()
@@ -488,9 +489,12 @@ impl Scene {
         self.player_placement(player)?.distance(self.content_placement(creature)?)
     }
     pub fn move_creature(&mut self,id:u64,placement:Placement,now:u64) -> std::io::Result<Vec<Delivery>> {
+        self.creature_sample(id,placement,now,crate::movement::CreatureStep::Ground)
+    }
+    pub(crate) fn creature_sample(&mut self,id:u64,placement:Placement,now:u64,motion:crate::movement::CreatureStep) -> std::io::Result<Vec<Delivery>> {
         self.prepare_cell(placement.cell)?;
         let previous=self.bodies.keys().filter(|observer|self.receives(**observer,id)).copied().collect::<BTreeSet<_>>();
-        let wire=self.content.move_creature(id,placement,now)?;
+        let wire=self.content.creature_sample(id,placement,now,motion)?;
         let current=self.bodies.keys().filter(|observer|self.receives(**observer,id)).copied().collect::<BTreeSet<_>>();
         let object=self.content.object(id).unwrap();
         let mut deliveries=Vec::new();
@@ -645,6 +649,39 @@ impl Scene {
             })
             .collect())
     }
+    // The source spawn keeps its standard physics offsets. Only expand
+    // VisualDesc on the outgoing copy, including for late arrivals.
+    fn spawn_for_observer(&self, obj: &crate::content::Object) -> Arc<[u8]> {
+        if obj.entity != crate::windmill::WINDMILL || obj.visual != 0x1f000d95 {
+            return obj.spawn.clone();
+        }
+        let repaired = self.mill.is_some_and(|(id, instance, _)| id == obj.id && instance == obj.instance_stamp());
+        let mut wire = obj.spawn.to_vec();
+        wire.splice(12..20, crate::combat_visual::mill_descriptor(repaired));
+        wire.into()
+    }
+
+    pub(crate) fn repair_mill(&mut self, id: u64, owner: u64, now: std::time::Instant)
+        -> std::io::Result<Vec<Delivery>> {
+        let data: Arc<[u8]> = self.content.mill_update(id, true)?.into();
+        let obj = self.content.object(id).unwrap();
+        // January 16 #23604 to #23770 = 20.012 seconds. Repeated
+        // repairs restart the interval without queuing a stale reset.
+        self.mill = Some((id, obj.instance_stamp(), now + std::time::Duration::from_secs(20)));
+        Ok(self.neighbor_ids(obj.placement.cell, owner)
+            .map(|recipient| Delivery { recipient, data: data.clone() }).collect())
+    }
+
+    pub(crate) fn expire_mill(&mut self, now: std::time::Instant) -> std::io::Result<Vec<Delivery>> {
+        let Some((id, instance, _)) = self.mill.filter(|&(_, _, until)| now >= until) else {
+            return Ok(Vec::new());
+        };
+        self.mill = None;
+        let Some(cell) = self.content.cell(id).filter(|_| self.content.object(id)
+            .is_some_and(|o| o.instance_stamp() == instance)) else { return Ok(Vec::new()) };
+        let data: Arc<[u8]> = self.content.mill_update(id, false)?.into();
+        Ok(self.neighbor_ids(cell, 0).map(|recipient| Delivery { recipient, data: data.clone() }).collect())
+    }
     pub fn content_effect(&mut self,id:u64,fx:u32) -> std::io::Result<Vec<Delivery>> {
         self.content_effect_action(id,fx,false)
     }
@@ -680,7 +717,7 @@ impl Scene {
         for recipient in self.neighbor_ids(object.placement.cell, 0) {
             events.push(Delivery {
                 recipient,
-                data: object.spawn.clone(),
+                data: self.spawn_for_observer(object),
             });
             for data in object.updates() {
                 events.push(Delivery {
@@ -782,7 +819,7 @@ impl Scene {
         {
             deliveries.push(Delivery {
                 recipient: body.id,
-                data: object.spawn.clone(),
+                data: self.spawn_for_observer(object),
             });
             for data in object.updates() {
                 deliveries.push(Delivery {
@@ -910,7 +947,7 @@ impl Scene {
         {
             deliveries.push(Delivery {
                 recipient: id,
-                data: object.spawn.clone(),
+                data: self.spawn_for_observer(object),
             });
             for data in object.updates() {
                 deliveries.push(Delivery {
@@ -1034,6 +1071,35 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mill_repair_reaches_observers_and_refreshes_one_reset_deadline() {
+        use std::time::{Instant, Duration};
+        let id = 0x8140d500470015ce;
+        let home = Placement {cell: 0x8ebb000b, coordinates: [34.097698,50.1366,148.144], heading: 0};
+        let object = crate::content::Object::resource(id,crate::windmill::WINDMILL,0x1f000d95,home).unwrap();
+        let mut scene = Scene::default();
+        scene.insert_content_live(object, true).unwrap();
+        let check = |rows: Vec<Delivery>, on| {
+            let row = rows.iter().find(|e| e.data[4..12] == id.to_le_bytes() &&
+                e.data[..4] == world::CREATE_OBJECT.to_le_bytes()).unwrap();
+            assert_eq!(row.data[12..48], crate::combat_visual::mill_descriptor(on));
+        };
+        check(scene.enter(body(1,home.cell)).unwrap(), false);
+        scene.enter(body(2,home.cell)).unwrap();
+        let now = Instant::now();
+        let updates = scene.repair_mill(id, 1, now).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].recipient, 2);
+        assert_eq!(&*updates[0].data, crate::combat_visual::mill_update(id,1,1,true).unwrap());
+        check(scene.enter(body(3,home.cell)).unwrap(), true);
+        scene.repair_mill(id,2,now + Duration::from_secs(4)).unwrap();
+        assert!(scene.expire_mill(now + Duration::from_secs(20)).unwrap().is_empty());
+        let stop = scene.expire_mill(now + Duration::from_secs(24)).unwrap();
+        assert_eq!(stop.len(), 3);
+        assert_eq!(&*stop[0].data, crate::combat_visual::mill_update(id,1,3,false).unwrap());
+        check(scene.enter(body(4,home.cell)).unwrap(), false);
+        assert!(scene.expire_mill(now + Duration::from_secs(25)).unwrap().is_empty());
+    }
     #[test]
     fn moving_creature_changes_observers_and_cell_index_and_respawns_at_home() {
         let id=crate::content::NAMESPACE+1;

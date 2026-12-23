@@ -6,6 +6,8 @@ AC2:Unreal is a Windows and Linux client for Asheron’s Call 2 built with Unrea
 
 ## Play
 
+For the optional [VR preview](Unreal/VR.md), start your OpenXR runtime, connect your headset and controllers, then select **Play in VR (OpenXR)** on Windows or run `./Play-AC2 --vr` on Linux. Desktop play remains the default.
+
 On Linux x86_64, extract the download and run `./Play-AC2 --dat-dir "/path/to/your/DATs"` from the extracted folder. Subsequent launches use `./Play-AC2`. For updates use `./Play-AC2 --update`, or opt in with `./Play-AC2 --auto-update on`. Linux requires Vulkan, Python 3 and the ALSA runtime.
 
 1. On 64-bit Windows 10 or 11, run the setup program. Use a DirectX 12 graphics adapter with Shader Model 6 support. The installer offers Microsoft runtime prerequisites where needed.
@@ -15,7 +17,7 @@ On Linux x86_64, extract the download and run `./Play-AC2 --dat-dir "/path/to/yo
 
 ## What works today
 
-AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. Two extended gameplay checks remain open for rain emission at block 5667 and a scripted attack at C654. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.10/RELEASE-NOTES.txt)
+AC2E supports accounts, persistent characters, combat and skills, inventory and corpse loot, crafting, travel, chat, social groups, and playable quest routes. Coverage varies by creature, skill and quest. The atlas distinguishes guide evidence from implemented routes. AC2E and Icefire run different server implementations, so support on one can differ from the other. This is a community preview. The local UE 5.9 checkout passed the rain and scripted combat checks from blocks 5667 and C654 with both DAT profiles. See the [offline test results and remaining gaps](Docs/DAT_COMPATIBILITY_REVIEW.md#december-16-client-parity-review) for the scope of these checks. Players upgrading from 0.11.0 should run the current installer once to switch the launcher to Thwargle’s update service. [Release notes](https://thwargle.com/downloads/ac2/v0.11.10/RELEASE-NOTES.txt)
 
 - [Client behavior, renderer and controls](Unreal/README.md)
 - [Server setup, gameplay coverage and hosting](AC2E/AC2E-README.md)

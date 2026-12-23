@@ -3,6 +3,7 @@
 #include "GameFramework/Character.h"
 #include "Components/SceneComponent.h"
 #include "AC2Assets.h"
+#include "AC2CameraEffects.h"
 #include "AC2Explorer.generated.h"
 
 class UCameraComponent;
@@ -20,12 +21,16 @@ class AAC2Explorer : public ACharacter
     virtual void CalcCamera(float DeltaTime,FMinimalViewInfo& OutResult) override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
     bool ApplyAvatar(uint32 Physics, float Height, float Build, const FAC2Appearance &Appearance = {});
-    bool PlayBehavior(uint32 Behavior,uint32 Mode=0,float Rate=1,bool Hold=false);
+    bool PlayBehavior(uint32 Behavior,uint32 Mode=0,float Rate=1,bool Hold=false,uint32 Effect=0,uint32 Script=0,const FAC2BehaviorTarget& TargetInfo={});
     bool HitVisibleBody(const FVector& Start,const FVector& End,double& Fraction) const
     {
         return bThirdPerson && Model && Model->HitModel(Start,End,Fraction);
     }
     bool HandlingItem() const {return Model && Model->HandlingItem();}
+    bool InteractionCylinder(double& Radius, double& Height) const
+    {
+        return Model && Model->InteractionCylinder(Radius, Height);
+    }
     bool ReleasedHeldItem(uint32 Holding, TOptional<uint32> Implement = {}) const {return Model && Model->ReleasedHeldItem(Holding,Implement);}
     bool HoldingStreakActive(uint32 Holding) const {return Model && Model->HoldingStreakActive(Holding);}
     bool PlayEffect(uint32 Effect,float Strength=1,USceneComponent* Target=nullptr) {return Model && Model->PlayEffect(Effect,Strength,Target);}
@@ -42,10 +47,13 @@ class AAC2Explorer : public ACharacter
     uint64 BehaviorInstance(uint32 Behavior) const;
     bool CompletedHoldCycles(uint32 Behavior,uint32 Cycles) const;
     TArray<float> StoryHookDelays(uint32 Behavior) const {return Model?Model->StoryHookDelays(Behavior):TArray<float>();}
-    float StoryBehaviorDuration(uint32 Behavior) const {return Model?Model->BehaviorDuration(Behavior):0;}
+    TOptional<uint32> StoryHookCount(uint64 Instance) const {return Model?Model->StoryHookCount(Instance):TOptional<uint32>();}
     void SetNativeMode(uint32 Mode);
     uint32 GetNativeMode() const { return NativeMode; }
-    void SetMotionParameter(const FString& Parameter,double Value);
+    void SetNetworkSliders(TSharedPtr<const struct FAC2NetworkSliders> Sliders);
+    TSharedPtr<const FAC2NetworkSliders> ChildEffectSliders() const {return Model?Model->ChildEffectSliders():nullptr;}
+    void SetMotionParameter(const FString& Parameter,double Value,uint32 Terrain=0);
+    FAC2CameraEffects CameraEffects;
     void ResetMotionParameters();
     void SetDead(bool Dead);
     bool IsDead() const { return bDead; }
@@ -56,6 +64,13 @@ class AAC2Explorer : public ACharacter
     bool AuditAttachments(FString& Error) const { return Model && Model->AuditAttachments(Error); }
     bool HoldingTransform(uint32 Location,FTransform& Out) const
     { if(!Model || !Model->AnimatedHoldingLocation(Location,Out)) return false; Out=Out*Body->GetComponentTransform();return true; }
+    bool HeldGrip(uint32 Location,FVector& LocalGrip) const
+    {
+        FTransform Socket;FVector Origin;
+        if(!Model || !Model->AnimatedHoldingLocation(Location,Socket,&Origin))return false;
+        LocalGrip=Socket.InverseTransformPosition(Origin);
+        return true;
+    }
     bool HeldItemTransform(uint32 Location,const FVector& ItemScale,FTransform& Out) const
     { return Model && Model->HeldItemTransform(Location,Body->GetComponentTransform(),ItemScale,Out); }
     void ToggleView();
@@ -95,6 +110,9 @@ class AAC2Explorer : public ACharacter
 
   private:
     friend class AAC2PlayerController;
+    friend class FAC2VR;
+    bool VRPresentation = false;
+    bool VRMoving = false;
     TFunction<bool(FVector&, FVector&)> ShardCameraSockets;
     double ShardCameraUntil = 0;
     TSharedPtr<SAC2StoryScene> ShardScene;
@@ -117,9 +135,12 @@ class AAC2Explorer : public ACharacter
     bool bLocalHold=false, bServerMovementLocked=false;
     uint32 NativeMode=AC2Motion::Peace;
     uint32 GlobalModifier=0,MotionDescriptor=0;
+    TMap<uint32,uint32> TerrainModifiers;
+    float HoverOverride=-1, BodyBaseZ=-103;
     float VelocityScale=1,AccelerationScale=1,JumpScale=1;
     float GroundTime=0;
-    float PendingJump=-1;
+    uint64 PendingJump=0;
+    bool ImmediateJump=false;
     void Forward(float V);
     void Right(float V);
     void Up(float V);

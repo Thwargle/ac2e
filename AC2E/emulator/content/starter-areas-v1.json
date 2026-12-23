@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "policy": "Captured anchors and reconstructed actors in the three supported racial Shelter instances. Native meshes are retained; the Tumerok descent stair is an explicitly documented AC2E geometry repair.",
+  "policy": "Captured anchors and reconstructed actors in the three racial Shelters and the Empyrean tower and vault. Native meshes are retained. The Tumerok descent stair is an explicitly documented AC2E geometry repair.",
   "source": "https://www.20oz.net/index.php/Rescue_the_Shelter_Hold.html",
   "areas": [
     {
@@ -928,10 +928,15 @@
       "overworld": {
         "cell": 1958346760,
         "position": [
-          5.11786,
-          154.12,
-          266.168
-        ]
+          5.11785888671875,
+          154.12005615234375,
+          266.0050964355469
+        ],
+        "heading": 95,
+        "capture": {
+          "file": "human.porting.from.shardroom.to.lost.wish.elog",
+          "message_sha256": "39b3675cc28be403d5fc862ed49175a457a1adc2c02168d527290e9d4ccdded3"
+        }
       }
     },
     {
@@ -1810,5 +1815,429 @@
       }
     }
   ],
-  "capture_archive": "Saved/PacketCorpus/extracted/896e60d43e617c38/Packets"
+  "capture_archive": "Saved/PacketCorpus/extracted/896e60d43e617c38/Packets",
+  "empyrean": {
+    "race": 16,
+    "name": "Empyrean",
+    "start": {
+      "cell": 64487954,
+      "position": [
+        -3.0500969886779785,
+        -68.02316284179688,
+        16.317520141601562
+      ],
+      "evidence": "70000390 list 40000007, instance 03D8. Grounded Z from the recorded server position.",
+      "capture": {
+        "file": "creating.empyrian.starter.dungeon.elog",
+        "message_sha256": "12ee85b129cbc1554508bbd2f50213f26eca7c4bc04414d34113173be3765085"
+      }
+    },
+    "actors": [
+      {
+        "id": "814091739695d88b",
+        "role": "exit-warning",
+        "entity": 1191187887,
+        "visual": 520094452,
+        "cell": 64487975,
+        "position": [
+          -26.311729431152344,
+          -58.665061950683594,
+          11.621452331542969
+        ],
+        "orientation": [
+          4.371138828673793e-08,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "capture": {
+          "object": "4003d80000000030",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "ea97a630225cab0d39848deb39df22bff0fd8018fa9cddd7865a74b4188024f1"
+        }
+      },
+      {
+        "id": "8140b8ca1030d936",
+        "role": "warning-skull",
+        "entity": 1191187846,
+        "visual": 520094108,
+        "cell": 64487975,
+        "position": [
+          -26.730581283569336,
+          -65.48933410644531,
+          12.544743537902832
+        ],
+        "orientation": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "capture": {
+          "object": "4003d80000000031",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "07181be1123d7a32326421893bdfc662f747d66a0ed9b9f0eb3978d6e966148c"
+        },
+        "approach": [
+          -26.0,
+          -63.6,
+          11.62145
+        ]
+      },
+      {
+        "id": "8140000000034072",
+        "role": "shortcut-portal",
+        "entity": 1191187537,
+        "visual": 520094494,
+        "cell": 64487975,
+        "position": [
+          -30.267086029052734,
+          -62.07555389404297,
+          12.621454238891602
+        ],
+        "orientation": [
+          1.0541098305338892e-07,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "capture": {
+          "object": "4003d80000000032",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "3000d689e3750733f8a4f9aac0d38ddbd4749b4a72fb9857e41c5b29f4b90a8c"
+        }
+      },
+      {
+        "id": "8140000000034001",
+        "role": "servitor",
+        "entity": 1191198277,
+        "visual": 520100682,
+        "cell": 64487835,
+        "position": [
+          -3.019587516784668,
+          -42.407962799072266,
+          11.965766906738281
+        ],
+        "orientation": [
+          4.371138828673793e-08,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "capture": {
+          "object": "805000014da56a2c",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "7d0c043f3b12044c01558fd2283084ce3c3deb3cfdcf2739566070c20a59181b"
+        }
+      },
+      {
+        "id": "8140c6cee87d12ed",
+        "role": "training-stone",
+        "entity": 1191187827,
+        "visual": 520094452,
+        "cell": 64487724,
+        "position": [
+          -9.051685333251953,
+          -35.85116195678711,
+          12.103842735290527
+        ],
+        "orientation": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "capture": {
+          "object": "4003d8000000000d",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "f5c0d3f0e3dfc14e02aa7bfab248ff90b84b9cebe3dd0179621867aa3d5fe094"
+        }
+      },
+      {
+        "id": "814091cd222f1341",
+        "role": "training-stone",
+        "entity": 1191187828,
+        "visual": 520094452,
+        "cell": 64487721,
+        "position": [
+          -1.2587745189666748,
+          6.577343940734863,
+          15.101265907287598
+        ],
+        "orientation": [
+          1.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "capture": {
+          "object": "4003d8000000002c",
+          "file": "creating.empyrian.starter.dungeon.elog",
+          "message_sha256": "eae7433110247c3b12693ae25eecdffd0c78839204b27150eec294fa728a03c9"
+        }
+      },
+      {
+        "id": "8140000000034002",
+        "role": "bester",
+        "entity": 1191198279,
+        "visual": 520100682,
+        "cell": 64487683,
+        "position": [
+          -3,
+          -2,
+          35.524
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034022",
+        "role": "training-stone",
+        "entity": 1191187829,
+        "visual": 520094452,
+        "cell": 64487688,
+        "position": [
+          6.668184097369958,
+          -0.6960293881734834,
+          35.51127410888672
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034023",
+        "role": "training-stone",
+        "entity": 1191187830,
+        "visual": 520094452,
+        "cell": 64487689,
+        "position": [
+          16.66818409736996,
+          -0.6960293881734834,
+          35.51127410888672
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034024",
+        "role": "training-stone",
+        "entity": 1191187831,
+        "visual": 520094452,
+        "cell": 64487700,
+        "position": [
+          25.474231689936786,
+          -3.3814496698463334,
+          35.71558684235612
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034040",
+        "role": "straw-drudge",
+        "entity": 1191187375,
+        "visual": 520097013,
+        "cell": 64487700,
+        "position": [
+          27,
+          -2,
+          35.667
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034025",
+        "role": "training-stone",
+        "entity": 1191187832,
+        "visual": 520094452,
+        "cell": 64487720,
+        "position": [
+          17,
+          -31,
+          35.519
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034003",
+        "role": "calatin",
+        "entity": 1191198280,
+        "visual": 520100682,
+        "cell": 64487844,
+        "position": [
+          -15.26,
+          -6.995,
+          65.512
+        ],
+        "evidence": "Calatin telepad 517 in corresponding 03D8 room"
+      },
+      {
+        "id": "8140000000034005",
+        "role": "grub",
+        "entity": 1191198318,
+        "visual": 520097865,
+        "cell": 64487846,
+        "position": [
+          -8,
+          -15,
+          65.511
+        ],
+        "evidence": "Reconstructed on native floor"
+      },
+      {
+        "id": "8140000000034006",
+        "role": "security-portal",
+        "entity": 1191187537,
+        "visual": 520094494,
+        "cell": 64487971,
+        "position": [
+          -5.0914,
+          -7.1763,
+          66.901
+        ],
+        "evidence": "Native portal pedestal 47000398. Recorded departure is the return destination."
+      }
+    ],
+    "overworld": {
+      "cell": 1958346760,
+      "position": [
+        5.11785888671875,
+        154.12005615234375,
+        266.0050964355469
+      ],
+      "heading": 95,
+      "capture": {
+        "file": "human.porting.from.shardroom.to.lost.wish.elog",
+        "message_sha256": "39b3675cc28be403d5fc862ed49175a457a1adc2c02168d527290e9d4ccdded3"
+      }
+    },
+    "evidence": "Quick Exit names Arwic. Both Empyrean exits reuse the captured Human Arwic landing by inference. Servitors after Aleax, their facing, spawners and portal pivots are reconstructed.",
+    "upper": {
+      "name": "Hall of Many Partings",
+      "start": {
+        "cell": 64487973,
+        "position": [
+          -7.993000030517578,
+          9.49974250793457,
+          95.57369995117188
+        ],
+        "capture": {
+          "file": "empyrian.starter.dungeon.first.portal.elog",
+          "message_sha256": "61103cf00a0e2112232916280aa5e3ffbdc41dd5ebe93a2e636f80f604b0156d"
+        },
+        "heading": 127
+      },
+      "actors": [
+        {
+          "id": "8140000000034004",
+          "role": "devlin",
+          "orientation": [0.272183715, 0, 0, -0.962245304],
+          "entity": 1191198281,
+          "visual": 520100682,
+          "cell": 64487973,
+          "position": [
+            -10.525768414472113,
+            13.618550243140199,
+            95.64374273994308
+          ],
+          "evidence": "Near Devlin telepad 519"
+        },
+        {
+          "id": "8140000000034007",
+          "role": "worker",
+          "entity": 1191198319,
+          "visual": 520098139,
+          "cell": 64487892,
+          "position": [
+            -43,
+            -32,
+            92.524
+          ],
+          "evidence": "Reconstructed on native floor"
+        },
+        {
+          "id": "8140000000034008",
+          "role": "return-portal",
+          "entity": 1191187537,
+          "visual": 520094494,
+          "cell": 64487973,
+          "position": [
+            -7.9295,
+            19.4268,
+            96.877
+          ],
+          "evidence": "Native pedestal. Return route inferred from Hall of Quickening Steps text."
+        },
+        {
+          "id": "8140000000034009",
+          "role": "sundering-portal",
+          "entity": 1191184461,
+          "visual": 520094494,
+          "cell": 64487973,
+          "position": [
+            -5.5,
+            15,
+            95.66
+          ],
+          "evidence": "Reconstructed near Devlin from localized glyph directions"
+        }
+      ]
+    },
+    "return": {
+      "cell": 64487971,
+      "position": [
+        -12.032573699951172,
+        -7.042290210723877,
+        65.50479888916016
+      ],
+      "capture": {
+        "file": "empyrian.starter.dungeon.first.portal.elog",
+        "message_sha256": "ee59d69196fda06aec546151c0aff34dfd928bf2ff0fdcda8e7071d4573296fd"
+      },
+      "heading": 63
+    },
+    "vault": {
+      "name": "Vault of the Sundering",
+      "start": {
+        "cell": 64487942,
+        "position": [
+          -26.5889,
+          78.9768,
+          40.254
+        ],
+        "evidence": "Telepad 522 translated into 03D8 and grounded"
+      },
+      "actors": [
+        {
+          "id": "814000000003400a",
+          "role": "exodus",
+          "orientation": [0.164596625, 0, 0, -0.986360964],
+          "entity": 1191198282,
+          "visual": 520100682,
+          "cell": 64487942,
+          "position": [
+            -29,
+            86,
+            40.15
+          ],
+          "evidence": "Reconstructed near vault entrance"
+        },
+        {
+          "id": "814000000003400b",
+          "role": "shard",
+          "entity": 1191184282,
+          "visual": 520094492,
+          "cell": 64487942,
+          "position": [
+            -26.5,
+            219,
+            46.508
+          ],
+          "evidence": "Reconstructed along the central axis beyond the paired landmarks",
+          "orientation": [
+            1,
+            0,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  }
 }

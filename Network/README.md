@@ -279,8 +279,11 @@ standalone panel roots where the AC2E data has left/right wrapper panels.
 Controls are kept clear of the bottom toolbar where the panel fits. Native
 error 54/91 is shown as “Item use interrupted”; idle movement heartbeats no
 longer set the cancel-moveto flag. A live training-stone use completed during
-five seconds of idle heartbeats. Automatic walking to distant interaction
-targets is not yet implemented, so approach an NPC before using it.
+five seconds of idle heartbeats. When the server sends a native MoveTo request the client can approach an object,
+turn to face it or follow a path of positions with local offsets. Manual movement
+cancels the approach. A stop can share the start's stamp and supersede it by
+packet order, as in the recorded Scout hand-in. The client does not repeat the
+item transfer on arrival. Move-away paths and callback offsets remain unsupported.
 
 Bridge event output is ordered and bounded to 8 MiB, including an in-flight
 write. A background writer prevents slow Unreal asset loading from blocking UDP
@@ -335,7 +338,7 @@ The auto-target preference is native game-options bit `0x20`; it never replaces
 an existing selection on incoming hits or starts an attack. No new UDP protocol was introduced.
 
 Removal/unselectability uses the native targeted `StopAttacking` request
-(`0x82040020` on Icefire, `0x82040025` on Legions and AC2E). All carry one
+(`0x82040020` on Icefire and AC2E 7230, `0x82040025` on Legions and AC2E 7148). All carry one
 tagged 64-bit IID and are exposed internally as `stop_target`.
 It stops that target's attack without leaving combat stance; a delayed stop for
 another target is ignored. The existing `stop_attack` IPC remains explicit peace
@@ -375,7 +378,7 @@ pacing. A missing reply cancels logout instead of reporting the preferences as
 saved. The full acceptance check is `python Network/test_shortcuts.py`; it uses
 a disposable world and stops its own server.
 
-WASD/Shift/Space move. Enter opens server chat (`/say`, `/me`, `/tell Name, message`, `/r message` to reply to the last incoming tell, `/rt message` to message the last explicit tell recipient, and `/cg message` for General). T cycles nearby server objects. The grave accent key toggles combat stance. Z returns to peace. Escape stops combat after any active dialog is dismissed. A single click selects a creature. Double-clicking a living monster starts a basic attack with the equipped weapon, and double-clicking its corpse opens it for looting. The numbered keys activate their assigned shortcut. The equipped weapon selects the native melee, missile or magic stance. Equip a matching weapon to use the racial starter melee, magic or missile maneuvers. `/cast <hex skill ID>` sends a learned active skill request; unsupported skills are rejected by the server. `/stop` ends combat. E or `/use` uses the selected world object, including mentors, portals and lifestone binding. Home or `/recall` requests native lifestone recall; Icefire automatically receives a resurrection request when it reports the character’s death. The server chooses the destination. I opens the native inventory; double-click an item to use/equip it (unequip the current hand item before replacing it). C displays server stats. F4 or Escape → Leave World logs out to character selection. Escape on selection disconnects to sign-in. `/loot` sends the native loot-container request when supported by the connected server.
+WASD/Shift/Space move. Enter opens server chat (`/say`, `/me`, `/tell Name, message`, `/r message` to reply to the last incoming tell, `/rt message` to message the last explicit tell recipient, and `/cg message` for General). T cycles nearby server objects. L selects the previous target and K selects the last attacker. The grave accent key toggles combat stance. Z returns to peace. Escape stops combat after any active dialog is dismissed. A single click selects a creature. Double-clicking a living monster starts a basic attack with the equipped weapon, and double-clicking its corpse opens it for looting. The numbered keys activate their assigned shortcut. The equipped weapon selects the native melee, missile or magic stance. Equip a matching weapon to use the racial starter melee, magic or missile maneuvers. `/cast <hex skill ID>` sends a learned active skill request; unsupported skills are rejected by the server. `/stop` ends combat. E or `/use` uses the selected world object, including mentors, portals and lifestone binding. Home or `/recall` requests native lifestone recall; Icefire automatically receives a resurrection request when it reports the character’s death. The server chooses the destination. I opens the native inventory; double-click an item to use/equip it (unequip the current hand item before replacing it). C displays server stats. F4 or Escape → Leave World logs out to character selection. Escape on selection disconnects to sign-in. `/loot` sends the native loot-container request when supported by the connected server.
 
 The cursor starts visible. Hold RMB to look/steer, drag LMB to orbit, and hold both
 to run; release to restore the pointer. Click a visible creature to select it, then
@@ -391,7 +394,7 @@ The AC2E initial ruleset tests **automatic loot grants** on supported mob kills.
 
 The Legions profile grants DAT-validated racial starter clothes and three weapons once per character. Equipment acknowledgments update native inventory, and held models follow animated holding locations. Clothing changes rebuild the native avatar appearance while preserving face/body traits and colours; current observers, later arrivals, selection and re-entry receive the saved result. Seven additional armor definitions support Human/Lugian torso, legs and feet and a Tumerok torso, including sex-specific appearance tables and server armor values. Unequip the current piece before wearing its replacement. Additional training Drudges drop these profiles after the relevant quest item has been collected; this is an authored loot policy.
 
-Starter attack IDs and animation modes come from DAT tables; damage, vigor cost, range and timing remain development rules. The client runs native animation FX triggers and timed 0x57 FX scripts, plays particle variants and temporary effect models, and retains target references. AC2E sends native arrow/boulder/javelin and racial auto-magic entities through CreateObject/InitializeMissile. Release is currently an authored 350ms delay and flight uses an authored 22m/s speed; damage is revalidated and applied after flight. Starter magic skills use direct cast/impact scripts. Distance-driven DAT trail emitters now run even with a zero timed birth rate. Objects are removed from every original recipient at impact, including after a disconnect or area change. Native ballistic parameters, sound/light/streak effects and full spellbook parity remain incomplete.
+Starter attack IDs and animation modes come from DAT tables; some damage, vigor costs and ranges remain development rules. The client runs native animation FX triggers and timed 0x57 FX scripts, plays particle variants and temporary effect models, and retains target references. AC2E sends native arrow/boulder/javelin and racial auto-magic entities through CreateObject/InitializeMissile. Reviewed animations and DAT missile speeds determine release and flight as described in [Motion combat](#motion-combat). AC2E revalidates damage after flight. Starter magic skills use direct cast/impact scripts. Distance-driven DAT trail emitters now run even with a zero timed birth rate. Objects are removed from every original recipient at impact, including after a disconnect or area change. Native ballistic parameters, sound/light/streak effects and full spellbook parity remain incomplete.
 
 Animation playback keeps native clip periods, normalizes sparse blend-cube timing,
 uses DAT start/stop ramps, and blends interrupted actions from their outgoing pose.
@@ -532,8 +535,8 @@ The two-client gameplay test also checks that a rejected attack restores peace
 on both the player's model and the observing client.
 
 `Network/test_cooldown_ui.py` runs an isolated server on port 19391 and verifies
-native SkillInfo last-use timestamps and shared recovery qualities on accepted
-casts, rejected repeats, skill advancement and world re-entry. It then runs ten
+native SkillInfo last-use timestamps on accepted casts, rejected repeats, skill
+advancement and world re-entry. An ordinary cast leaves the shared timer alone. It then runs ten
 rendered client stages checking requested markers, active animation highlights,
 accepted/rejected completion,
 decreasing cooldown fill, duplicate shortcuts, page changes and expiry. A local
@@ -671,3 +674,72 @@ UDP regression on ports 19540/19541.
 ## Sources and licenses
 
 AC2E derives from Pyrealium commit `7c2e856840b04302d1c78f057dcf8094326472a4`. The separate bridge and both upstream projects are AGPL-3.0-only. Their original notices and licenses are preserved. AC2E's account backend serves the corresponding server source at `/source.zip`; rebuild it after source changes. The original game DATs are read-only local inputs and are excluded from the source archive. See `AC2E/AC2E-README.md` and `Network/Bridge/NOTICE.md`.
+
+## Motion combat
+
+The [VR controls](../Unreal/VR.md#motion-combat) use the existing movement,
+target, attack (`0x82040008`), skill (`0x8204000b`) and targeted stop calls.
+The client sends the avatar's position, heading and motion before attacking.
+No hand tracking data crosses the network. The bridge passes the attacker's
+story flags, target when present and skill request counter to Unreal.
+
+Run `python -B Network/test_vr_captures.py` from the checkout with the
+extracted retail recordings under `Saved/PacketCorpus/extracted`, or pass
+the extraction directory as an argument. It checks nine recordings including
+both targeted stop selectors, the attack and skill requests, animated stories,
+skill resets, a rejection, orb impacts and Lifestone Recall. One retail bow sequence starts at +397 ms,
+repeats at +1982 ms and first hits at +2928 ms relative to the attack request.
+This explains why a single VR release stops repeat on the first matching
+animation. Those observed delays include travel and network time and are
+unsuitable as fixed cooldowns.
+
+For loopback tests, build the bridge and AC2E and set `AC2_TEST_SERVER` to
+the server executable. Set `AC2_DAT_DIRECTORY` to the Legions directory
+for AC2E's 7148 profile. Run `python -B Network/test_vr_combat.py` and
+`python -B Network/test_active_skills.py`. Repeat both with the original
+7230 server DATs in `AC2_DAT_DIRECTORY` and append
+`--later --client-data "path to patched Icefire DATs"`. These checks use
+temporary local accounts and two bridge sessions. The VR test checks what
+the other player receives during movement, equipment changes, swings, a
+single arrow, a cast, an early retry and a retry after recovery. It binds a
+lifestone, recalls, checks that both recall and a spell are blocked, then
+casts again after expiry. Add `--orb` to the VR test on either profile for
+an Empyrean and observer in the tower, with a target seven metres away.
+The active
+skill check covers a trained Flame Bolt. The rendered [VR smoke test](../Unreal/VR.md#local-checks)
+checks the separate controller-to-command path.
+
+`combat_timing.rs` records the clip periods and first action hooks at
+playback rate 1. Compare against the `VR cue` lines in the rendered smoke
+logs for each DAT release. AC2E schedules contact and projectile release
+on its 100 ms encounter tick. The basic Empyrean orb, Strike and Volley use
+a synchronized attachment track. See the [DAT map and marker details](../Docs/DAT_COMPATIBILITY_REVIEW.md#expansion-skill-timing).
+The importer reads ActiveSkill hook field 24 as metres per second. It found
+a single positive speed for 400 Legions and 398 7230 skill records. Unknown
+animations retain a 350 ms development delay. When a skill lacks a usable
+speed AC2E uses its projectile family's speed, falling back to 22 m/s for
+unknown families. The 100–4000 ms limit on server missile lifetime remains
+an AC2E rule. It does not change the velocity sent to observers.
+
+The capture test measures animation start to hit and subtracts the DAT cue
+divided by the captured playback rate. It compares the remainder to distance
+between the last two actor positions at animation start divided by speed.
+Each pair is in the same landblock. Motion, server batching and network
+latency affect this comparison. These are not isolated launch timestamps.
+
+| Recorded action | Range | Speed | Predicted flight | Time after scaled cue |
+| --- | ---: | ---: | ---: | ---: |
+| Orb `0x5d7` | 5.38 m | 35 m/s | 154 ms | 146 ms |
+| Orb Volley `0x61b` | 21.18 m | 35 m/s | 605 ms | 663 and 675 ms |
+| Flame Bolt `0x59` | 24.14 m | 20 m/s | 1207 ms | 1194 ms |
+
+The captured basic orb shares its E2 track and speed with the starter
+`0x5d3`. The starter and Strike timing checks use both DATs and local UDP
+sessions. These examples do not establish a direct retail hit for Strike.
+
+Shared recovery is keyed to native SkillInfo `0x8214000d` and a matching
+TIME `0x12f`. The observed starters are `0x343`, `0x366–368`, `0x39d–39f`,
+`0x3e7` and `0x415`. A successful Lifestone Recall sets FLOAT `0xbb8`
+to 30 seconds. This list does not implement the other travel skills.
+Ordinary attacks retain individual skill resets. The client checks the DAT
+exemption before choosing the longer remaining timer. See [cooldown evidence](../Docs/NATIVE_GAMEPLAY_PASS.md#timed-skill-cooldown-displays--2026-11-09).

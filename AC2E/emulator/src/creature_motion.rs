@@ -38,12 +38,15 @@ pub struct Profile {
     pub radius: f32,
     pub height: f32,
     pub grounded: bool,
+    pub air_terminal: f32,
+    pub air_drag: f32,
+    pub air_gravity: bool,
 }
 impl Default for Profile {
     // Compatibility for synthetic/no-DAT fixtures only. The live server loads
     // every combat actor from its actual visual before starting simulation.
     fn default() -> Self {
-        Self {descriptor:0,scale:1.,peace:Pace{speed:2.,acceleration:12.},combat:Pace{speed:2.,acceleration:12.},radius:0.35,height:2.,grounded:true}
+        Self {descriptor:0,scale:1.,peace:Pace{speed:2.,acceleration:12.},combat:Pace{speed:2.,acceleration:12.},radius:0.35,height:2.,grounded:true,air_terminal:50.,air_drag:0.,air_gravity:true}
     }
 }
 #[derive(Default)]
@@ -118,7 +121,11 @@ impl Catalog {
             }
         }
         let ground=desc.desired_motion_values(0x40000001,crate::combat_visual::PEACE,0,0x80000001,None);
-        Ok(Some(Profile{descriptor:did.raw(),scale:total,peace:pace(crate::combat_visual::PEACE)?,combat:pace(0x41000012)?,
+        let air=desc.desired_motion_values(0x40000002,crate::combat_visual::PEACE,0,0x80000001,None);
+        if !air.terminal_velocity.is_finite() || !air.drag.is_finite() || !(0.0..=1.0).contains(&air.drag) {
+            return Err(invalid("Invalid native air locomotion limits"));
+        }
+        Ok(Some(Profile{air_terminal:air.terminal_velocity,air_drag:air.drag,air_gravity:air.gravity,descriptor:did.raw(),scale:total,peace:pace(crate::combat_visual::PEACE)?,combat:pace(0x41000012)?,
             radius:radius.max(0.1),height:height.max(0.2),grounded:ground.gravity && ground.hover_height.abs()<0.001}))
     }
 }
@@ -127,7 +134,7 @@ impl Catalog {
 mod tests {
     use super::*;
     #[test]
-    fn player_inline_scale_replaces_inherited_scale_on_all_six_bodies() {
+    fn player_inline_scale_replaces_inherited_scale_on_all_playable_bodies() {
         let Ok(dir)=std::env::var("AC2_TEST_GAME_DATA") else{return};
         let mut dat=Dat::open(std::path::Path::new(&dir).join("portal.dat")).unwrap();
         let mut catalog=Catalog::default();
@@ -144,7 +151,7 @@ mod tests {
             }
             count+=1;
         }
-        assert_eq!(count,6);
+        assert_eq!(count,10);
     }
     #[test]
     fn acceleration_is_time_based_and_respects_stationary_profiles() {

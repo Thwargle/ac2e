@@ -21,6 +21,9 @@ PORT = 19536
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--arwic', action='store_true')
+    parser.add_argument('--later', action='store_true')
+    parser.add_argument('--client-data', default=str(DAT_DIRECTORY))
     parser.add_argument('--prepared', type=Path, help='Reuse a prepared production world manifest')
     parser.add_argument('--shard', default='1/1', help='One-based I/N partition by quest giver')
     parser.add_argument('--aerie', action='store_true', help='Play the four Aerie hunts and their courier follow-up on one character')
@@ -37,6 +40,14 @@ def main():
     revisions = {r['id']: r for r in json.loads(catalog.read_text())['quests']}
     points = json.loads((catalog.parent/'quest-point-rewards-v1.json').read_text())
     referral = json.loads((catalog.parent/'hunting-content-v5.json').read_text())['referral']
+    if args.arwic:
+        if args.aerie:
+            parser.error('Choose one region')
+        pack['quests'] = [q for q in pack['quests'] if 0x4000fc2b <= q['id'] <= 0x4000fc2e]
+    for q in pack['quests']:
+        if 0x4000fc2b <= q['id'] <= 0x4000fc2e:
+            index = q['id'] - 0x4000fc2b
+            q.update(id=0x800000b2 + index, xp_cap=(100, 150, 200, 315)[index])
     if args.aerie:
         if count != 1:
             parser.error('--aerie requires the four givers on one character')
@@ -114,14 +125,14 @@ def main():
                 '--content',str(content),'--encounters',str(rules),'--initialize-ui','true',
                 '--portals','false','--lifestones','false',
                 '--test-map-travel','true','--seconds','3600'],stdout=log,stderr=log,creationflags=0x08000000,
-                env=dict(os.environ,PYREALIUM_UNREAL_LEGIONS_DATA='1',AC2_TEST_LOOT_SEED='17'))
+                env=dict(os.environ,PYREALIUM_UNREAL_LEGIONS_DATA='0' if args.later else '1',AC2_TEST_LOOT_SEED='17'))
             time.sleep(1)
             assert p.poll() is None,(run/'server.log').read_text()
             return p
 
         def login(identity='1'):
             p = Peer(); peers.append(p); p.id = identity
-            p.send('connect',host='127.0.0.1',port=args.port,account='local'); p.wait('characters')
+            p.send('connect',host='127.0.0.1',port=args.port,account='local',version='7230' if args.later else '7148',dat_directory=args.client_data); p.wait('characters')
             p.send('enter',id=identity); p.wait('player'); p.send('ready')
             p.wait('status',lambda e:e['phase']=='world'); until(p,0,'inventory')
             return p
@@ -150,7 +161,15 @@ def main():
         def journal(p,mark,q,count,completed=False):
             status=0x30000000 if completed else 0x10000000
             phase=0 if completed else count+1
-            return until(p,mark,'quests',lambda e:any(i['id']==q and i['status']==status and i['phase']==phase for i in e['items']))
+            event = until(p,mark,'quests',lambda e:any(i['id']==q and i['status']==status and i['phase']==phase for i in e['items']))
+            if 0x800000b2 <= q <= 0x800000b5:
+                row = next(item for item in event['items'] if item['id']==q)
+                assert row['level'] == (5,6,7,7)[q-0x800000b2] and not row['expires'] and row['remaining']==-1, row
+                if not event['replace']:
+                    assert event['update'] == (0x20000000 | phase if phase > 1 else status), event
+                if completed:
+                    assert 0 < row['retry'] <= 72000, row
+            return event
 
         def quality(p, key):
             return int(next(e['value'] for e in reversed(p.events)
@@ -193,7 +212,7 @@ def main():
                     journal(hero,mark,q['id'],n+1)
                     hero.send('combat',enabled=False); until(hero,mark,'combat',lambda e:not e['enabled'])
                     changed_hunts=[item['id'] for e in hero.events[mark:] if e['event']=='quests'
-                                   for item in e['items'] if item['id'] >> 8 == 0x4000fc]
+                                   for item in e['items'] if item['id'] >> 8 == 0x4000fc or 0x800000b2 <= item['id'] <= 0x800000b5]
                     assert changed_hunts==[q['id']], ('Unchanged hunts retransmitted', changed_hunts)
                     if i==0 and n==3:
                         leave(hero); stop(); process=start(); hero=login()
@@ -202,6 +221,9 @@ def main():
                 mark=use(hero,q['npc'])
                 journal(hero,mark,q['id'],q['goal'],True)
                 until(hero,mark,'quality',lambda e:e.get('id') is None and e['key']==0x12c and int(e['value'])==before+q['xp_cap'])
+                if 0x800000b2 <= q['id'] <= 0x800000b5:
+                    receipt = until(hero, mark, 'chat', lambda e:e['text'].get('key')==0xdaa117f4)
+                    assert f" {q['xp_cap']} " in receipt['text']['resolved'], receipt
                 award = points.get(f"{q['id']:08x}", {}).get('points', 0)
                 if award:
                     until(hero,mark,'quality',lambda e:e.get('id') is None and e['key']==0x7ac20003 and int(e['value'])==before_points+award)

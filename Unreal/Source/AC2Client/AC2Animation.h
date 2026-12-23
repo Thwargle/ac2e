@@ -15,6 +15,8 @@ struct FAC2Setup
     struct FSphere { FVector Center; float Radius=0; };
     TArray<FCylinder> Cylinders;
     TArray<FSphere> Spheres;
+    // CharacterSetup dimensions in cm. Zero is a valid point target.
+    float InteractionHeight = -1, InteractionRadius = -1;
     bool Decode(uint32 Id, TConstArrayView<uint8> Bytes);
     TArray<FMatrix> World(const TArray<FTransform> &Pose, bool IncludeScale = true) const;
 };
@@ -34,11 +36,31 @@ struct FAC2HoldLoop
         return Remainder>0 ? Start+Remainder : End;
     }
 };
+// ImpulseTrigger::StreamPack (7148 00689210). Jump markers omit the vector.
+struct FAC2AnimationImpulse
+{
+    bool Jump=false;
+    FVector Velocity=FVector::ZeroVector;
+    uint32 Number=0;
+    float Phase=0;
+    static void ReadList(FAC2AssetReader& R,TArray<FAC2AnimationImpulse>& Out,bool Script=false);
+    // ImpulseTrigger::operator== (00689180) ignores trigger number.
+    bool Equivalent(const FAC2AnimationImpulse& Other) const
+    {
+        return Jump==Other.Jump && Phase==Other.Phase &&
+            (Velocity-Other.Velocity).GetAbsMax()<.0002;
+    }
+    bool Crossed(double From,double To) const
+    {
+        return To>From && (Phase>From || (From==0 && Phase<=0)) && Phase<=To;
+    }
+};
+
 struct FAC2Animation
 {
     struct FEffect {uint32 Id=0; float Phase=0, Probability=1, Intensity=1, Variation=0; bool Stop=false,Play=true; uint64 SourceAction=0;};
     TArray<FEffect> Effects;
-    TArray<float> JumpTriggers;
+    TArray<FAC2AnimationImpulse> Impulses;
     TArray<float> StoryTriggers;
     TOptional<float> MissileReleasePhase;
     FAC2HoldLoop HoldLoop;
@@ -60,6 +82,7 @@ struct FAC2FXScript
 {
     float Period=0;
     TArray<FAC2Animation::FEffect> Effects;
+    TArray<FAC2AnimationImpulse> Impulses;
     bool Decode(uint32 Id,TConstArrayView<uint8> Bytes);
     TArray<FAC2Animation::FEffect> EffectsBetween(float From, float To) const;
 };
@@ -75,6 +98,8 @@ struct FAC2AnimatorState
         float Ramp=0;
         bool Initialized=false, Active=false;
     };
+    TSharedPtr<const struct FAC2NetworkSliders> NetworkSliders,InheritedSliders;
+    TSharedPtr<struct FAC2NetworkSliders> EffectSliders;
     FRandomStream Random{1337};
     TMap<uint32,FRandomChoice> Choices;
     struct FTilt

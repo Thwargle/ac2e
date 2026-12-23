@@ -18,11 +18,12 @@ class AAC2HUD;
 class SAC2GameUI : public SCompoundWidget
 {
   public:
-    SLATE_BEGIN_ARGS(SAC2GameUI) : _Frontend(false)
+    SLATE_BEGIN_ARGS(SAC2GameUI) : _Frontend(false), _VR(false)
     {
     }
     SLATE_ARGUMENT(AAC2GameMode *, Mode)
     SLATE_ARGUMENT(bool, Frontend)
+    SLATE_ARGUMENT(bool, VR)
     SLATE_EVENT(FSimpleDelegate, OnClose)
     SLATE_END_ARGS() void Construct(const FArguments &Args);
     virtual ~SAC2GameUI();
@@ -40,6 +41,12 @@ class SAC2GameUI : public SCompoundWidget
     virtual FReply OnKeyDown(const FGeometry &, const FKeyEvent &) override;
     virtual bool SupportsKeyboardFocus() const override { return OptionConfirmationOpen() || OpenOptionChoice!=INDEX_NONE; }
     bool OptionConfirmationOpen() const { return OptionConfirmation!=EOptionConfirmation::None; }
+    friend class FAC2VR;
+    friend class SAC2VRPanel;
+    bool VRPresentation = false;
+    TOptional<TPair<FVector,FVector>> VRReleaseRay;
+    const TCHAR* WindowPositions() const {return VRPresentation?TEXT("AC2.VR.Windows"):TEXT("AC2.Windows");}
+    const TCHAR* WindowSizes() const {return VRPresentation?TEXT("AC2.VR.WindowSizes"):TEXT("AC2.WindowSizes");}
     void BeginChat();
     void EndChat();
     bool ChatActive() const
@@ -235,10 +242,11 @@ class SAC2GameUI : public SCompoundWidget
     TSet<uint32> ExpandedQuests;
     void DragJournal(float Y);
     bool AllowsPanelButton(FName Name,FVector2D Point) const;
-    uint32 SelectedSkill=0,SelectedQuest=0,SkillPanel=0;
+    uint32 SelectedSkill=0,AutoExpandedQuest=0,SkillPanel=0;
     FLinearColor SkillLineColor=FLinearColor::White;
     FAC2SkillData SkillData;
     void LayoutExamination(const TArray<FAC2Network::FExaminationRow>& Nodes,FIntRect List);
+    void PrepareJournal();
     void BuildJournal();
     void BuildCrafting();
     void BuildIngredients();

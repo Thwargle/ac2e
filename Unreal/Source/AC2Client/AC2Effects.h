@@ -24,6 +24,7 @@ struct FAC2ParticleRepulsor
 class FAC2Effects
 {
   public:
+    static constexpr float RainCeilingCm = 1300.f;
     ~FAC2Effects();
     void Open(UWorld *World, const FString &Directory, bool InWorldScene = true);
     bool NativeBurst(uint32 Id, const FVector &Position);

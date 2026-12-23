@@ -23,7 +23,7 @@ if (!$UseBuiltBridges) {
     $path = (& wsl.exe -d $Distribution -- wslpath -a ($root.Replace('\','/'))).Trim()
     if ($LASTEXITCODE -ne 0 -or !$path) { throw 'Cannot resolve the checkout in WSL.' }
     $mounts = @()
-    foreach ($source in 'Network','Audio','References/AC2_Rusted','Release','AC2E/emulator/content/professions-v1.json') {
+    foreach ($source in 'Network','Audio','References/AC2_Rusted','Release','AC2E/emulator/content/professions-v1.json','AC2E/emulator/content/order-caches-v1.json','AC2E/emulator/content/kill-equipment-7230.json') {
         $mounts += @('-v', ('{0}/{1}:/src/{1}:ro' -f $path,$source))
     }
     Run 'wsl.exe' (@('-d',$Distribution,'--','docker','run','--rm') + $mounts + @(

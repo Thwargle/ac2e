@@ -5,25 +5,37 @@ use crate::{inventory::Item,script,world::WorldError};
 use std::{collections::BTreeMap,io};
 
 mod vault_glyphs;
+mod kill_equipment;
 
 // gmCWInterface::UpdateOpen(true/false). Normal corpse opening arrives as Use.
 pub const OPEN:u32=0x820e0047;
 pub const CLOSE:u32=0x820e000c;
 pub const ALL:u32=0x820e0068;
 pub const TRANSMUTE:u32=0x820e006c;
+const ICEFIRE_TRANSMUTE: u32 = 0x820e0065;
+
+// The same client build can have two WLibs. Keep the validated package
+// with the request, including while it is waiting for a reach animation.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum BulkProfile { Legions, Icefire }
 pub fn handles(function:u32)->bool {
-    [OPEN,CLOSE,ALL,TRANSMUTE].contains(&function)
+    [OPEN,CLOSE,ALL,TRANSMUTE,ICEFIRE_TRANSMUTE].contains(&function)
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Request {Open(u64),Close(u64),Take{container:u64,player:u64,item:Option<u64>},Transmute{container:u64,player:u64}}
+pub enum Request {Open(u64),Close(u64),Take{container:u64,player:u64,item:Option<u64>,profile:BulkProfile},Transmute{container:u64,player:u64,profile:BulkProfile}}
 fn words(b:&[u8])->Vec<u32>{b.chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect()}
 fn iid(w:&[u32],i:usize)->u64{u64::from(w[i])|(u64::from(w[i+1])<<32)}
 fn write(out:&mut Vec<u8>,w:impl IntoIterator<Item=u32>){for x in w{out.extend(x.to_le_bytes());}}
 pub fn decode(function:u32,b:&[u8])->Result<Request,WorldError>{
     let bad=WorldError::InvalidValue;
     let w=words(b);
-    if function==TRANSMUTE {
-        if b.len()!=104 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..7]!=[0x44000100,0,0x234b0000,15]{return Err(bad)}
+    if matches!(function, TRANSMUTE | ICEFIRE_TRANSMUTE) {
+        let (profile, package) = if function == ICEFIRE_TRANSMUTE {
+            (BulkProfile::Icefire, 0x1b590000)
+        } else {
+            (BulkProfile::Legions, 0x234b0000)
+        };
+        if b.len()!=104 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..7]!=[0x44000100,0,package,15]{return Err(bad)}
         let f=&w[7..22];let container=iid(f,8);let player=iid(f,13);
         let mut expected=[0u32;15];expected[2]=u32::MAX;expected[3]=1;expected[10]=u32::MAX;
         for i in [8,9,13,14]{expected[i]=f[i];}
@@ -31,14 +43,19 @@ pub fn decode(function:u32,b:&[u8])->Result<Request,WorldError>{
         let valid_tags=tags==[2,2,1,2,2,2,2,2,0x84,0xcd,1,2,2,0x84,0xcd];
         if f!=expected || !valid_tags || b[103]!=0
             || [0,u64::MAX,player].contains(&container) || [0,u64::MAX].contains(&player){return Err(bad)}
-        return Ok(Request::Transmute{container,player});
+        return Ok(Request::Transmute{container,player,profile});
     }
     if function==OPEN || function==CLOSE {
         if b.len()!=12 || w[0]!=2 || [0,u64::MAX].contains(&iid(&w,1)){return Err(bad)}
         return Ok(if function==OPEN{Request::Open(iid(&w,1))}else{Request::Close(iid(&w,1))});
     }
     if function==ALL {
-        if b.len()!=100 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..7]!=[0x44000100,0,0x20ef0000,14]{return Err(bad)}
+        if b.len()!=100 || w[..2]!=[5,1] || w[2]==u32::MAX || w[3..5]!=[0x44000100,0] || w[6]!=14 {return Err(bad)}
+        let profile = match w[5] {
+            0x20ef0000 => BulkProfile::Legions,
+            0x1b580000 => BulkProfile::Icefire,
+            _ => return Err(bad),
+        };
         let f=&w[7..21];let container=iid(f,6);let player=iid(f,12);
         let mut expected=[0u32;14];expected[2]=1;expected[8]=u32::MAX;expected[11]=u32::MAX;
         for i in [6,7,12,13]{expected[i]=f[i];}
@@ -46,7 +63,7 @@ pub fn decode(function:u32,b:&[u8])->Result<Request,WorldError>{
         let valid_tags=tags==[2,2,2,2,2,2,0x84,0xcd,1,2,2,1,0x84,0xcd];
         if f!=expected || !valid_tags || b[98..]!=[0,0]
             || [0,u64::MAX,player].contains(&container) || [0,u64::MAX].contains(&player){return Err(bad)}
-        return Ok(Request::Take{container,player,item:None});
+        return Ok(Request::Take{container,player,item:None,profile});
     }
     Err(bad)
 }
@@ -68,7 +85,7 @@ impl BulkStatus {
 }
 
 /// Completed operations carry linked IID lists. An early rejection can leave both references null.
-pub fn bulk_done(container:u64, player:u64, taken:&[u64], remaining:&[u64], gold:Option<u32>, status:BulkStatus)->Result<Vec<u8>,WorldError> {
+pub fn bulk_done(profile: BulkProfile, container:u64, player:u64, taken:&[u64], remaining:&[u64], gold:Option<u32>, status:BulkStatus)->Result<Vec<u8>,WorldError> {
     use ac2_net::protocol::*;
     // Bound allocations by the wire envelope. Retail chest receipts include up to
     // 40 IIDs in the retained captures; the authored corpse size is separate.
@@ -83,7 +100,11 @@ pub fn bulk_done(container:u64, player:u64, taken:&[u64], remaining:&[u64], gold
         object.slots[4]=amount;
         object.tags[8]=0x84;
         object.tags[13]=0x84;
-        (0x820e006d,r,[(2,taken),(10,remaining)])
+        let reply = match profile {
+            BulkProfile::Legions => 0x820e006d,
+            BulkProfile::Icefire => { object.pkg_id = 0x1b59; 0x820e006a }
+        };
+        (reply,r,[(2,taken),(10,remaining)])
     } else {
         let mut r=InvTakeAllDesc::new(container,player).to_reference();
         let PackedEntry::Heap{object,..}=&mut r.entries[0] else {unreachable!()};
@@ -91,7 +112,11 @@ pub fn bulk_done(container:u64, player:u64, taken:&[u64], remaining:&[u64], gold
         object.slots[5]=status.result;
         object.tags[6]=0x84;
         object.tags[12]=0x84;
-        (0x820e006a,r,[(8,remaining),(11,taken)])
+        let reply = match profile {
+            BulkProfile::Legions => 0x820e006a,
+            BulkProfile::Icefire => { object.pkg_id = 0x1b58; 0x820e006c }
+        };
+        (reply,r,[(8,remaining),(11,taken)])
     };
     if status.detail == 0 && status.result != 0 && taken.is_empty() && remaining.is_empty() {
         return script::private_call(function,&pack_values(&[PackValue::Reference(r)]));
@@ -122,7 +147,7 @@ pub fn closed(container:u64)->Result<Vec<u8>,WorldError>{
     let mut b=script::integer(0);b.extend(script::identity(container));script::private_call(0x820e0060,&b)
 }
 #[derive(Clone)]
-pub struct Reward {pub owner:u64,pub items:Vec<Item>,pub expires:u64,pub quest_run:Option<u64>,recipients:Vec<u64>,reserved:Vec<u64>}
+pub struct Reward {pub prices:BTreeMap<u64,u32>,pub owner:u64,pub items:Vec<Item>,pub expires:u64,pub quest_run:Option<u64>,recipients:Vec<u64>,reserved:Vec<u64>}
 type Bundles = Vec<(u32, Vec<Item>)>;
 
 fn loot_area(cell: u32) -> Option<u32> {
@@ -146,6 +171,8 @@ fn observed_bundle<'a>(table: &'a Bundles, random: &mut u64) -> &'a [Item] {
 #[derive(Default)]
 pub struct Catalog {
     supported: BTreeMap<u32, Item>,
+    cache_only: BTreeMap<u32, Item>,
+    drudge_armor: BTreeMap<u32,Bundles>,
     transmutation: BTreeMap<u32, (bool, Option<u32>)>,
     custom: BTreeMap<crate::world_rules::Target, Bundles>,
     tables: BTreeMap<u32, Bundles>,
@@ -154,11 +181,12 @@ pub struct Catalog {
     // Ordinary captured items that only have evidence on their exact creature.
     exact_treasure: std::collections::BTreeSet<u32>,
     use_levels: BTreeMap<u32, u32>,
-    trophies: crate::native_trophies::Trophies,
+    pub(crate) trophies: crate::native_trophies::Trophies,
     limits: crate::loot_limits::Limits,
     weapons: std::collections::BTreeSet<u32>,
     treasure: Vec<Item>,
     levels: BTreeMap<u32, u16>,
+    stock_levels: BTreeMap<u32, u16>,
 }
 impl Catalog {
     /// Resolve the two item properties against the same DAT used for play.
@@ -200,18 +228,26 @@ impl Catalog {
     }
 
     pub(crate) fn transmute_items(&self, items: &[Item]) -> io::Result<(Vec<(u64, u32)>, u32, BulkStatus)> {
+        self.transmute_loot(&BTreeMap::new(),items)
+    }
+    pub(crate) fn transmute_loot(&self,prices:&BTreeMap<u64,u32>, items:&[Item])->io::Result<(Vec<(u64,u32)>,u32,BulkStatus)> {
         let mut ids = Vec::new();
         let mut total = 0u32;
         let mut detail = 0;
         for item in items {
+            // Two instances of the same template can have different recorded prices.
+            let roll=prices.get(&item.id).copied();
             let Some(&(quest, value)) = self.transmutation.get(&item.definition) else { continue };
-            if quest || matches!(item.definition, crate::shelter::TOOL | crate::shelter::GLYPH)
+            if quest || crate::lessons::islands::trophy(item.definition)
+                || crate::lessons::islands::ITEMS.contains(&item.definition)
+                || matches!(item.definition, crate::lessons::islands::KEY | crate::lessons::islands::BOOK)
+                || crate::warder_missions::protected(item.definition) || matches!(item.definition, crate::shelter::TOOL | crate::shelter::GLYPH | crate::sundering::HEART | crate::sundering::EYE | crate::sundering::GLYPH)
                 || self.foundry_key_requirement(item.definition).is_some() {
                 detail = 1105;
                 continue;
             }
             // Unknown and valueless items stay in place.
-            let Some(unit) = value.or_else(|| crate::merchants::sale_value(item).map(|(_, unit)| unit))
+            let Some(unit) = roll.or(value).or_else(|| crate::merchants::sale_value(item).map(|(_, unit)| unit))
                 .filter(|v| (1..=i32::MAX as u32).contains(v)) else { continue };
             let overflow = || io::Error::other("Transmutation value exceeds the supported amount.");
             let amount = unit.checked_mul(item.quantity).ok_or_else(overflow)?;
@@ -232,36 +268,8 @@ impl Catalog {
         Self::load_with_rules(dat,metadata,&crate::world_rules::Rules::default())
     }
     pub fn load_with_rules(dat:&mut crate::dat::Dat,metadata:&mut BTreeMap<u32,Option<crate::inventory_request::Metadata>>,rules:&crate::world_rules::Rules)->io::Result<Self> {
-        let mut items=BTreeMap::new();let mut rejected=0;
         let mut catalog=Self::default();
-        for line in include_str!("../content/loot-items.tsv").lines().skip(1).filter(|l|!l.is_empty() && !l.starts_with('#')) {
-            let f=line.split('\t').collect::<Vec<_>>();if f.len()!=3{return Err(io::Error::other("loot item row"))}
-            let hex=|s|u32::from_str_radix(s,16).map_err(io::Error::other);
-            let definition=hex(f[0])?;let visual=hex(f[1])?;
-            let qualities=crate::inventory_request::Metadata::load_with_ints(dat,definition).ok();
-            let Some(info)=qualities.as_ref().map(|(info,_)|*info).or_else(||metadata.get(&definition).copied().flatten())
-                else {rejected+=1;continue};
-            let Ok(entity)=dat.read(definition) else{rejected+=1;continue};
-            if dat.read(visual).is_err(){rejected+=1;continue}
-            let item=Item{roll:None,id:crate::inventory::ITEM_NAMESPACE+1,definition,visual,quantity:1,stack_limit:1,
-                equipment_mask:crate::apparel::recovered_slot(definition,visual).unwrap_or(info.equipment.map_or(0,|e|e.valid as u16 & 0x7ff)),location:crate::inventory::Location::Bag(0)};
-            if crate::item_services::acquired(7,&item,info).is_err(){rejected+=1;continue}
-            // gmEntityDesc flags 0x8b: id, entity type, data parent, and properties.
-            // 0x47002689 is the installed parent of the captured uncut gems.
-            let gem = entity.starts_with(&[0x8b,definition,0x40000002,0x47002689].map(u32::to_le_bytes).concat());
-            let jewelry = info.implement == Some(1) && info.physical == 0x4700026a && info.icon == 0x20000021
-                && info.equipment.is_some_and(|e| matches!((e.valid,e.preferred),(0x300,0x100)|(0x400,0x400)));
-            let shield = info.implement == Some(16)
-                && info.equipment.is_some_and(|e| (e.valid,e.preferred,e.primary,e.secondary) == (0x80,0x80,2,1));
-            let minimum=qualities.as_ref().and_then(|(_,ints)|ints.get(&0x2bc)).copied().unwrap_or(1);
-            if minimum>1 {catalog.use_levels.insert(definition,minimum);}
-            let unrestricted_equipment = (jewelry || shield) && minimum==1 && qualities.is_some_and(|(_,ints)|
-                !ints.keys().any(|k| matches!(*k,0x2bd..=0x2cc|0x2d8)));
-            if gem || unrestricted_equipment {
-                catalog.exact_treasure.insert(definition);
-            }
-            metadata.insert(definition,Some(info));items.insert(definition,item);
-        }
+        let (items,rejected)=catalog.read_items(dat,metadata,false)?;
         let mut missing=0;
         for line in include_str!("../content/observed-loot.tsv").lines().skip(1).filter(|l|!l.is_empty() && !l.starts_with('#')) {
             let f=line.split('\t').collect::<Vec<_>>();if f.len()!=5{return Err(io::Error::other("loot bundle row"))}
@@ -286,11 +294,16 @@ impl Catalog {
             catalog.tables.entry(entity).or_default().push((count,bundle.clone()));
             if profile!=0 {catalog.profiles.entry(profile).or_default().push((count,bundle));}
         }
-        println!("Observed loot: {} creature tables, {} native profiles, {} compatible items; {rejected} unsupported items and {missing} incomplete bundles withheld. Random affixes and retail weights remain unrecovered.",catalog.tables.len(),catalog.profiles.len(),items.len());
+        println!("Observed loot: {} creature tables, {} native profiles, {} compatible items; {rejected} unsupported items and {missing} incomplete bundles withheld. Inferred equipment uses paired death and first-open observations where available.",catalog.tables.len(),catalog.profiles.len(),items.len());
         // Only supported usable profiles enter the generic inferred treasure pool.
         // Captured quest/special items remain tied to their observed creature.
         catalog.weapons=crate::treasure_weapons::compatible(dat,metadata);
-        catalog.treasure=items.values().filter(|i|catalog.weapons.contains(&i.definition) || (crate::apparel::recovered_slot(i.definition,i.visual).is_some() && crate::apparel::tradable(i))
+        // Dented Helms, Rags and Stinky Cloth were observed only on specific creatures.
+        // Keep them out of the general pool and unrelated profile siblings.
+        catalog.exact_treasure.extend(items.values().filter(|i|
+            crate::apparel::required_race(i.definition)==Some(8)).map(|i|i.definition));
+        catalog.treasure=items.values().filter(|i|catalog.weapons.contains(&i.definition) || (crate::apparel::recovered_slot(i.definition,i.visual).is_some() && crate::apparel::tradable(i)
+            && crate::apparel::required_race(i.definition)!=Some(8))
             ||matches!(i.definition,crate::item_services::POTION_DEFINITION|crate::crafting::VIGOR_OUTPUT|crate::crafting::MUCOR)).cloned().collect();
         for line in include_str!("../content/creature-combat.tsv").lines()
             .chain(include_str!("../content/inferred-creature-combat-v1.tsv").lines())
@@ -310,12 +323,121 @@ impl Catalog {
         }
         catalog.trophies=crate::native_trophies::Trophies::load(dat,metadata)?;
         catalog.limits=crate::loot_limits::Limits::load(dat)?;
+        catalog.cache_only=catalog.read_items(dat,metadata,true)?.0;
         catalog.supported=items;
         catalog.set_world_rules(rules)?;
         if !catalog.custom.is_empty() {println!("World rules: {} custom loot tables.",catalog.custom.len());}
         Ok(catalog)
     }
-    /// Whether the DAT-backed catalog was loaded (corpse loot enabled).
+    fn unrestricted_accessory(info:crate::inventory_request::Metadata, ints:&BTreeMap<u32,u32>)->bool {
+        let jewelry = info.implement == Some(1) && info.physical == 0x4700026a && info.icon == 0x20000021
+            && info.equipment.is_some_and(|e| matches!((e.valid,e.preferred),(0x300,0x100)|(0x400,0x400)));
+        let shield = info.implement == Some(16)
+            && info.equipment.is_some_and(|e| (e.valid,e.preferred,e.primary,e.secondary) == (0x80,0x80,2,1));
+        (jewelry || shield) && ints.get(&0x2bc).copied().unwrap_or(1)==1 &&
+            !ints.keys().any(|k| matches!(*k,0x2bd..=0x2cc|0x2d8))
+    }
+    fn read_items(&mut self,dat:&mut crate::dat::Dat,metadata:&mut BTreeMap<u32,Option<crate::inventory_request::Metadata>>,cache_only:bool)
+        ->io::Result<(BTreeMap<u32,Item>,usize)> {
+        let mut items=BTreeMap::new();let mut rejected=0;
+
+        let mut rows=Vec::new();
+        if cache_only {
+            rows.extend(crate::order_cache::definitions());
+        }else{
+            for line in include_str!("../content/loot-items.tsv").lines().skip(1).filter(|l|!l.is_empty() && !l.starts_with('#')) {
+                let f=line.split('\t').collect::<Vec<_>>();if f.len()!=3{return Err(io::Error::other("loot item row"))}
+                let hex=|s|u32::from_str_radix(s,16).map_err(io::Error::other);
+                rows.push((hex(f[0])?,hex(f[1])?));
+            }
+        }
+        for (definition,visual) in rows {
+            let qualities=crate::inventory_request::Metadata::load_with_ints(dat,definition).ok();
+            let Some(info)=qualities.as_ref().map(|(info,_)|*info).or_else(||metadata.get(&definition).copied().flatten())
+                else {rejected+=1;continue};
+            let Ok(entity)=dat.read(definition) else{rejected+=1;continue};
+            if dat.read(visual).is_err(){rejected+=1;continue}
+            let item=Item{roll:None,id:crate::inventory::ITEM_NAMESPACE+1,definition,visual,quantity:1,stack_limit:1,
+                equipment_mask:crate::apparel::recovered_slot(definition,visual).unwrap_or(info.equipment.map_or(0,|e|e.valid as u16 & 0x7ff)),location:crate::inventory::Location::Bag(0)};
+            if crate::item_services::acquired(7,&item,info).is_err(){rejected+=1;continue}
+            metadata.insert(definition,Some(info));
+            items.insert(definition,item);
+            // Cache templates must never extend the eligible creature treasure pool.
+            if cache_only { continue; }
+            // gmEntityDesc flags 0x8b: id, entity type, data parent, and properties.
+            // 0x47002689 is the installed parent of the captured uncut gems.
+            let gem = entity.starts_with(&[0x8b,definition,0x40000002,0x47002689].map(u32::to_le_bytes).concat());
+            let minimum=qualities.as_ref().and_then(|(_,ints)|ints.get(&0x2bc)).copied().unwrap_or(1);
+            if minimum>1 {self.use_levels.insert(definition,minimum);}
+            let unrestricted_equipment=qualities.is_some_and(|(_,ints)|Self::unrestricted_accessory(info,&ints));
+            if gem || unrestricted_equipment {
+                self.exact_treasure.insert(definition);
+            }
+        }
+        Ok((items,rejected))
+    }
+    // Original 7230 has a limited set of exact observations and Order Cache
+    // templates. Do not enable the general Legions generator on this profile.
+    pub(crate) fn load_cache(&mut self,dir:&std::path::Path,metadata:&mut BTreeMap<u32,Option<crate::inventory_request::Metadata>>)->io::Result<()> {
+        let mut dat=crate::dat::Dat::open(dir.join("portal.dat"))?;
+        self.cache_only=self.read_items(&mut dat,metadata,true)?.0;
+        let mut sale_ids:std::collections::BTreeSet<_>=crate::order_cache::definitions().map(|(k,_)|k).collect();
+        if crate::data_profile::unconverted_7230() {
+            let mut templates=BTreeMap::new();
+            for (item,info) in crate::apparel::drudge_treasure(&mut dat)? {
+                metadata.insert(item.definition,Some(info));
+                templates.insert(item.definition,item);
+            }
+            // Each row records a specific creature, armor definition, hit
+            // count and number of nonempty corpses. Include the misses once.
+            let mut totals=BTreeMap::new();
+            for row in include_str!("../content/drudge-armor-loot.tsv").lines() {
+                let mut fields=row.split_whitespace();
+                let mut next=|base|u32::from_str_radix(fields.next().unwrap(),base).unwrap();
+                let (mob,did,count,total)=(next(16),next(16),next(10),next(10));
+                assert_eq!(*totals.entry(mob).or_insert(total),total);
+                self.drudge_armor.entry(mob).or_default().push((count,vec![templates[&did].clone()]));
+            }
+            // A paired kill can identify a new Drudge drop even where no
+            // complete bundle was convertible by the older importer.
+            for mob in kill_equipment::drudge_species() {
+                totals.entry(mob).or_insert(0);
+                self.drudge_armor.entry(mob).or_default();
+            }
+            for (mob,mut total) in totals {
+                let table=self.drudge_armor.get_mut(&mob).unwrap();
+                if let Some((kills,counts))=kill_equipment::drudge_counts(mob,table) {
+                    total=kills;
+                    *table=counts.into_iter().map(|(d,n)|(n,vec![templates[&d].clone()])).collect();
+                }
+                let hits=table.iter().map(|v|v.0).sum::<u32>();
+                assert!(hits<=total);
+                if total>hits {table.push((total-hits,vec![]));}
+            }
+            self.load_stock_equipment(&mut dat,metadata)?;
+            self.trophies.island_trophies(&mut dat, metadata)?;
+            sale_ids.extend([crate::lessons::islands::NEST,crate::lessons::islands::AMULET]);
+            sale_ids.extend(self.tables.values().flatten().flat_map(|(_,bundle)|bundle.iter().map(|i|i.definition)));
+        }
+        // This profile does not load the Legions treasure generator. Retain
+        // only the location-specific starter elixirs from observed-loot.tsv.
+        // No profile-wide fallback to other Vermin sharing the same AI.
+        for (entity, definition, visual, blocks) in [
+            (0x47001072, 0x47000f42, 0x1f000e53, &[0x76ba, 0x8eba][..]),
+            (0x47000f7e, 0x47000f43, 0x1f000e52, &[0x8eb2][..]),
+        ] {
+            dat.read(visual)?;
+            let info = crate::inventory_request::Metadata::load(&mut dat, definition)?;
+            let item = Item { id: crate::inventory::ITEM_NAMESPACE + 1, definition, visual,
+                equipment_mask: 0, quantity: 1, stack_limit: 1, roll: None,
+                location: crate::inventory::Location::Bag(0) };
+            metadata.insert(definition, Some(info));
+            for &block in blocks {
+                self.areas.insert((entity, block << 16), vec![(1, vec![item.clone()])]);
+            }
+        }
+        self.load_transmutation(dir,sale_ids.into_iter())
+    }
     pub fn loaded(&self)->bool {!self.supported.is_empty()}
     /// Operator tables may use any validated loot item; others are refused and the
     /// current tables stay. Corpses already rolled keep their loot.
@@ -344,9 +466,12 @@ impl Catalog {
             // An authored table replaces every native/inferred source, trophies included.
             return observed_bundle(table,random).to_vec();
         }
+        let has_observed_level = level.is_some() && self.loaded() && kill_equipment::has_samples(entity);
         let level=level.map(|n|n.clamp(1,150) as u16).or_else(||self.levels.get(&entity).copied())
+            .or_else(||self.stock_levels.get(&entity).copied())
             .or_else(||self.limits.0.get(&entity).map(|q|q.level)).unwrap_or(1);
         let area = cell.and_then(loot_area).and_then(|a| self.areas.get(&(entity, a)));
+        let mut paired=false;
         let mut items=if let Some(quantity)=self.limits.0.get(&entity) {
             // Native bounds apply to generic treasure, separately from trophy and
             // quest slots. The original quantity distribution remains unavailable.
@@ -354,9 +479,19 @@ impl Catalog {
             let mut drops=Vec::with_capacity(count);
             self.fill_generic(&mut drops,count,entity,level,area,ai,random);
             drops
-        } else if self.levels.contains_key(&entity) {self.inferred_roll(entity,level,area,ai,random)}else{self.observed_roll(entity,area,ai,random)};
+        } else if self.levels.contains_key(&entity) || has_observed_level {
+            if let Some(drops)=self.sampled_equipment(entity,level,area,ai,random) {
+                paired=true;
+                drops
+            } else {
+                self.inferred_roll(entity,level,area,ai,random)
+            }
+        } else {self.observed_roll(entity,area,ai,random)};
+        if let Some(table)=self.drudge_armor.get(&entity) {
+            items.extend_from_slice(observed_bundle(table,random));
+        }
         items.retain(|i|self.eligible(i,level));
-        self.roll_stats(&mut items,level,random);
+        self.roll_stats(&mut items,level,random,paired || self.stock_levels.contains_key(&entity) || self.drudge_armor.contains_key(&entity));
         self.trophies.apply(entity,&mut items,random);
         self.trophies.apply_excavation(entity,cell,&mut items,random);
         items
@@ -421,7 +556,7 @@ impl Catalog {
         // Fixed-stat equipment still cannot bypass the generated tier's budget.
         crate::apparel::item_armor(item.definition).is_none_or(|armor|armor<=u32::from(level)*2+2)
     }
-    fn roll_stats(&self,items:&mut [Item],level:u16,random:&mut u64) {
+    fn roll_stats(&self,items:&mut [Item],level:u16,random:&mut u64,paired:bool) {
         use crate::creature_ai::random as draw;
         for item in items {
             if self.weapons.contains(&item.definition) {
@@ -429,7 +564,12 @@ impl Catalog {
             } else if crate::apparel::recovered_slot(item.definition,item.visual).is_some() {
                 let base=crate::apparel::item_armor(item.definition).unwrap_or(u32::from(level)*2+2);
                 let armor=((base as f32)*(0.75+draw(random)*0.5)).round().clamp(1.,1000.) as u16;
-                item.roll=Some(crate::inventory::Roll{armor,tint:(draw(random)*1001.) as u16,level,..Default::default()});
+                let tint=(draw(random)*1001.) as u16;
+                // Enchantments must not advance the existing drop, stat and
+                // trophy stream. Branch after the unique tint roll for this piece.
+                let mut enchantment_rng=*random ^ u64::from(item.definition);
+                let magic=crate::armor_magic::roll(item.equipment_mask, level, &mut enchantment_rng, paired);
+                item.roll=Some(crate::inventory::Roll{armor,tint,level,magic,..Default::default()});
             }
         }
     }
@@ -444,12 +584,12 @@ impl Catalog {
     }
 }
 #[derive(Default)]
-pub struct Loot {rewards:BTreeMap<u64,Reward>,sequence:u64,pub catalog:Catalog,random:u64}
+pub struct Loot {rewards:BTreeMap<u64,Reward>,sequence:u64,pub catalog:Catalog,random:u64,cache_seed:u64}
 impl Loot {
     /// Reproducible isolated integration runs; never accepted from a client.
     pub fn seed_for_test(&mut self,seed:u64)->io::Result<()> {
         if seed==0||!self.rewards.is_empty(){return Err(io::Error::other("invalid test loot seed"));}
-        self.random=seed;Ok(())
+        self.random=seed;self.cache_seed=seed;Ok(())
     }
     pub fn add(&mut self,container:u64,owner:u64,now:u64,entity:u32,ai:crate::creature_ai::Profile)->usize {
         self.add_with_quest(container,owner,now,entity,ai,None)
@@ -457,11 +597,19 @@ impl Loot {
     pub fn add_with_quest(&mut self,container:u64,owner:u64,now:u64,entity:u32,ai:crate::creature_ai::Profile,quest:Option<Item>)->usize {
         self.add_with_quest_at_level(container,owner,now,entity,None,ai,quest,None)
     }
+    pub fn mucor_claw_roll(&mut self,container:u64)->bool{
+        self.initialize_random(container);
+        // Degenerate Mucor, 0x410002fc / 0x410002fd.
+        crate::creature_ai::random(&mut self.random)<0.5
+    }
+    fn initialize_random(&mut self,container:u64){
+        if self.random==0 {self.random=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 ^ container;}
+    }
     pub fn add_with_quest_at_level(&mut self,container:u64,owner:u64,now:u64,entity:u32,level:Option<u32>,ai:crate::creature_ai::Profile,quest:Option<Item>,spawn:Option<crate::movement::Placement>)->usize {
         if let Some(reward)=self.rewards.get(&container).filter(|r|r.expires>now){return reward.items.len()}
-        if self.random==0 {self.random=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 ^ container;}
+        self.initialize_random(container);
         let mut items=self.catalog.roll_at_level(container,entity,level,spawn.map(|p|p.cell),ai,&mut self.random);
-        items.retain(|i|!matches!(i.definition,crate::shelter::TOOL|crate::shelter::GLYPH|crate::esper_camp::BONE|crate::warder_notebook::NOTEBOOK|crate::arwic_mines::HAMMER|crate::omishan_collection::RAWHIDE|crate::omishan_collection::LEATHER));
+        items.retain(|i|!matches!(i.definition,crate::shelter::TOOL|crate::shelter::GLYPH|crate::sundering::HEART|crate::sundering::EYE|crate::sundering::GLYPH|crate::esper_camp::BONE|crate::warder_notebook::NOTEBOOK|crate::arwic_mines::HAMMER|crate::omishan_collection::RAWHIDE|crate::omishan_collection::LEATHER));
         if let Some(spawn) = spawn.filter(|_| !ai.loot_proof && self.catalog.loaded()) {
             use crate::world_rules::Target;
             if !self.catalog.custom.contains_key(&Target::Actor(container)) && !self.catalog.custom.contains_key(&Target::Entity(entity)) {
@@ -472,6 +620,7 @@ impl Loot {
                 }
             }
         }
+        items.retain(|item| !crate::warder_missions::protected(item.definition));
         let quest=quest.filter(|_|!ai.loot_proof);
         let definition=quest.as_ref().map(|item|item.definition);
         if let Some(item)=quest {items.retain(|i|i.definition!=item.definition);items.truncate(31);items.push(item);}
@@ -479,12 +628,34 @@ impl Loot {
         if let Some(reward)=self.rewards.get_mut(&container){reward.reserved=reward.items.iter().filter(|i|Some(i.definition)==definition).map(|i|i.id).collect();}
         count
     }
+    pub fn transient_id(&mut self)->u64 {
+        self.sequence+=1;
+        0x8191000000000000|self.sequence
+    }
     fn insert(&mut self,container:u64,owner:u64,now:u64,mut items:Vec<Item>)->usize {
         self.rewards.retain(|_,r|r.expires>now);
         if let Some(reward)=self.rewards.get(&container){return reward.items.len()}
         if self.rewards.len()>=4096 || items.len()>32{return 0}
-        for item in &mut items {self.sequence+=1;item.id=0x8191000000000000|self.sequence;}
-        let count=items.len();self.rewards.insert(container,Reward{owner,items,expires:now.saturating_add(60000),quest_run:None,recipients:vec![owner],reserved:Vec::new()});count
+        for item in &mut items {item.id=self.transient_id();}
+        let count=items.len();self.rewards.insert(container,Reward{prices:BTreeMap::new(),owner,items,expires:now.saturating_add(60000),quest_run:None,recipients:vec![owner],reserved:Vec::new()});count
+    }
+    // A keyed cache opens once, is reserved to the opener and relocks
+    // on close. Allocate and validate every native item before using the key.
+    pub fn prepare_order_cache(&mut self,site:&crate::order_cache::Site,owner:u64,now:u64)->io::Result<Vec<Item>> {
+        let container=site.0;
+        if self.contains(container,now){return Err(io::Error::other("The Order Cache is already open."));}
+        if self.cache_seed==0 {
+            self.cache_seed=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 ^ container;
+        }
+        let roll=crate::order_cache::roll(site.1,&self.catalog.cache_only,&mut self.cache_seed)?;
+        let (items,prices):(Vec<_>,Vec<_>)=roll.into_iter().unzip();
+        if items.is_empty() || self.insert(container,owner,now,items)!=prices.len(){
+            return Err(io::Error::other("Order Cache is unavailable."));
+        }
+        let reward=self.rewards.get_mut(&container).unwrap();
+        reward.expires=now.saturating_add(300000);
+        reward.prices=reward.items.iter().zip(prices).filter(|(_,p)|*p>0).map(|(item,p)|(item.id,p)).collect();
+        Ok(reward.items.clone())
     }
     pub fn bind_quest_run(&mut self,container:u64,started:u64) {
         if let Some(r)=self.rewards.get_mut(&container) {if r.quest_run.is_none(){r.quest_run=Some(started);}}
@@ -698,10 +869,18 @@ mod tests {
         let Ok(directory)=std::env::var("AC2_TEST_GAME_DATA") else{return};
         let mut dat=crate::dat::Dat::open(std::path::Path::new(&directory).join("portal.dat")).unwrap();
         let catalog=Catalog::load(&mut dat,&mut BTreeMap::new()).unwrap();
+        for (id,visual) in crate::order_cache::definitions() {
+            assert_eq!(catalog.cache_only.get(&id).map(|i|i.visual),Some(visual),"cache template {id:08x}");
+        }
         assert_eq!(catalog.limits.0.len(),312);
         assert_eq!(catalog.weapons.len(),69);
         assert_eq!(catalog.areas.len(),497);
-        assert_eq!(catalog.exact_treasure.len(),45); // 24 uncut gems, 10 rings/talismans, 11 shields.
+        let mut originals = catalog.exact_treasure.clone();
+        for did in [0x47003dff, 0x47003e06, 0x47003e08] {
+            assert!(originals.remove(&did));
+            assert!(!catalog.treasure.iter().any(|i| i.definition == did));
+        }
+        assert_eq!(originals.len(),45); // 24 uncut gems, 10 rings/talismans, 11 shields.
         for did in [0x47002567,0x470010cd,0x470010d8,0x47000ff3] {
             assert!(catalog.exact_treasure.contains(&did));
             assert!(!catalog.treasure.iter().any(|i|i.definition==did));
@@ -715,6 +894,7 @@ mod tests {
         let boss=0x4700390b; // Baron Colier: native 3..6 generic treasure slots.
         let quantity=catalog.limits.0.get(&boss).unwrap();assert_eq!((quantity.minimum,quantity.maximum),(3,6));
         let mut loot=Loot{catalog,random:42,..Default::default()};let mut seen=std::collections::BTreeSet::new();
+        let mut enchanted = 0;
         for corpse in 100..200 {
             loot.add(corpse,7,0,boss,crate::creature_ai::Profile::default());
             let reward=loot.get(corpse,7,0).unwrap();
@@ -725,6 +905,13 @@ mod tests {
             assert_eq!(loot.random,random);assert!(loot.get(corpse,8,1).is_none());
             for item in original {
                 if let Some(roll)=item.roll {assert_eq!(roll.level,56);seen.insert((item.definition,roll.armor,roll.tint));
+                    if roll.magic.spells[0] != 0 {
+                        assert!(roll.magic.valid(&item, roll));
+                        let mut description = Vec::new();
+                        roll.magic.describe(&mut description);
+                        assert!(description.iter().any(|line| line.contains("spellcraft")));
+                        enchanted += 1;
+                    }
                     // Claiming replaces the temporary corpse IID with a journal-owned IID.
                     let mut owned=item.clone();owned.id=crate::inventory::ITEM_NAMESPACE+1;
                     let command=crate::inventory::Command::Grant(owned.clone());
@@ -736,6 +923,7 @@ mod tests {
             }
             assert_eq!(loot.add(corpse,7,2,boss,crate::creature_ai::Profile::default()),0);
         }
+        assert!(enchanted > 0, "Legions armor must include sampled enchantments");
         assert!(seen.len()>50,"gear must carry varied durable stats");
     }
     #[test]
@@ -795,7 +983,7 @@ mod tests {
     }
     #[test]
     fn malformed_container_requests_cannot_supply_inventory_authority(){
-        for f in [OPEN,CLOSE,ALL,TRANSMUTE] {for n in 0..300{assert!(decode(f,&vec![0;n]).is_err());}}
+        for f in [OPEN,CLOSE,ALL,TRANSMUTE,ICEFIRE_TRANSMUTE] {for n in 0..300{assert!(decode(f,&vec![0;n]).is_err());}}
         let b=script::identity(21);assert_eq!(decode(OPEN,&b).unwrap(),Request::Open(21));
         assert!(decode(OPEN,&script::identity(0)).is_err());
     }
@@ -811,8 +999,8 @@ mod tests {
         let transmute=fixture(include_str!("../tests/fixtures/InvTransmuteAllDesc.txt"));
         let take=fixture(include_str!("../tests/fixtures/InvMoveDesc.txt"));
         assert!(handles(ALL) && handles(TRANSMUTE));
-        assert_eq!(decode(ALL,&all).unwrap(),Request::Take{container,player,item:None});
-        assert_eq!(decode(TRANSMUTE,&transmute).unwrap(),Request::Transmute{container,player});
+        assert_eq!(decode(ALL,&all).unwrap(),Request::Take{container,player,item:None,profile:BulkProfile::Legions});
+        assert_eq!(decode(TRANSMUTE,&transmute).unwrap(),Request::Transmute{container,player,profile:BulkProfile::Legions});
         assert!(decode(0x820e0036,&take).is_err());
         for (wrapper,args) in [(0x820e0069,&all),(0x820e006e,&transmute)] {
             assert!(!handles(wrapper));
@@ -852,7 +1040,13 @@ mod tests {
                     crate::script::Request::InventoryDrop(_) | crate::script::Request::ChestMove(_) | crate::script::Request::InventoryGive(_)));
                 compared+=1;continue;
             }
-            let transmute=match object.pkg_id {0x20ef=>false,0x234b=>true,_=>continue};
+            let (profile, transmute) = match object.pkg_id {
+                0x20ef => (BulkProfile::Legions, false),
+                0x234b => (BulkProfile::Legions, true),
+                0x1b58 => (BulkProfile::Icefire, false),
+                0x1b59 => (BulkProfile::Icefire, true),
+                _ => continue,
+            };
             if b[..4]==0x10053u32.to_le_bytes() {
                 assert!(decode(f,&b[12..]).is_ok());compared+=1;continue;
             }
@@ -866,7 +1060,7 @@ mod tests {
             let s=&object.slots;
             let (source,owner,taken,left)=if transmute {(8,13,2,10)} else {(6,12,11,8)};
             let status=BulkStatus{detail:s[0],result:s[if transmute {7} else {5}]};
-            let mut wire=bulk_done(iid(s,source),iid(s,owner),list(taken),list(left),transmute.then_some(s[4]),status).unwrap();
+            let mut wire=bulk_done(profile,iid(s,source),iid(s,owner),list(taken),list(left),transmute.then_some(s[4]),status).unwrap();
             // Only the handle table and linked handle values are VM-local.
             let handles_end=20+r.ids.len()*4;
             wire[20..handles_end].copy_from_slice(&b[20..handles_end]);
@@ -883,7 +1077,7 @@ mod tests {
             compared+=1;
         }
         assert!(compared>0);
-        println!("Compared {compared} stock requests and replies");
+        println!("Compared {compared} inventory requests and replies");
     }
 
     #[test]
@@ -891,7 +1085,14 @@ mod tests {
         let mut b=Vec::new();write(&mut b,[5,1,1,0x44000100,0,0x234b0000,15]);
         write(&mut b,[0,0,u32::MAX,1,0,0,0,0,21,0,u32::MAX,0,0,7,0]);
         b.extend([2,2,1,2,2,2,2,2,0x84,0xcd,1,2,2,0x84,0xcd,0]);
-        assert_eq!(decode(TRANSMUTE,&b).unwrap(),Request::Transmute{container:21,player:7});
+        assert_eq!(decode(TRANSMUTE,&b).unwrap(),Request::Transmute{container:21,player:7,profile:BulkProfile::Legions});
+        assert!(decode(ICEFIRE_TRANSMUTE, &b).is_err());
+        let mut ice = b.clone();
+        ice[20..24].copy_from_slice(&0x1b590000u32.to_le_bytes());
+        assert!(decode(TRANSMUTE, &ice).is_err());
+        assert_eq!(decode(ICEFIRE_TRANSMUTE,&ice).unwrap(),Request::Transmute{container:21,player:7,profile:BulkProfile::Icefire});
+        ice[28+4*4] = 1;
+        assert!(decode(ICEFIRE_TRANSMUTE, &ice).is_err());
         for slot in [0,1,4,5,6,7,10,11,12]{let mut tampered=b.clone();tampered[28+slot*4]^=1;assert!(decode(TRANSMUTE,&tampered).is_err());}
         b[28+8*4]=7;assert!(decode(TRANSMUTE,&b).is_err());
     }
@@ -983,5 +1184,11 @@ mod tests {
         assert_eq!(drops.iter().filter(|i|!catalog.trophies.contains(legionary,i.definition)).count(),4);
         assert!(drops.iter().any(|i|i.definition==0x47000f0b && (100..=136).contains(&i.roll.unwrap().damage)));
         assert!(drops.iter().any(|i|i.definition==0x470010da));
+        // UDP fixture with an actual two-modifier enchantment and a spare slot.
+        state=337689;
+        let gear=catalog.roll(0,legionary,ai[&legionary],&mut state);
+        let bracers=gear.iter().find(|i|i.definition==0x47000ee3).unwrap().roll.unwrap();
+        assert!(bracers.magic.open);
+        assert_eq!(bracers.magic.spells,[(53<<16)|0x2718,0]);
     }
 }

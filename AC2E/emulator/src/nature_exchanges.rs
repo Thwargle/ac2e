@@ -79,11 +79,14 @@ pub fn validate(
 ) -> io::Result<BTreeMap<u32, crate::inventory_request::Metadata>> {
     use sha2::{Digest, Sha256};
     let g = &content().gathering;
+    // Stock 7230 differs from Legions at word 112. Both still require seven blossoms.
+    let recipe_hash = format!("{:x}", Sha256::digest(dat.read(g.recipe)?));
     if g.recipe != crate::nature_gathering::RECIPE || g.bush.id != crate::nature_gathering::BUSH
         || g.shrine.id != crate::nature_gathering::SHRINE
         || g.yield_quantity != crate::nature_gathering::YIELD
         || g.regrowth_seconds != crate::nature_gathering::REGROWTH
-        || format!("{:x}", Sha256::digest(dat.read(g.recipe)?)) != g.recipe_sha256 {
+        || (recipe_hash != g.recipe_sha256 &&
+            recipe_hash != "57f4e79fa260226e1220c5efe8e58131ee4ca389260d668cf3e5f4e0be1fecbf") {
         return Err(bad("Nature gathering DAT recipe or version-one policy changed"));
     }
     let mut result = BTreeMap::new();

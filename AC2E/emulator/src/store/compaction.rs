@@ -31,7 +31,9 @@ impl Run {
                 // Quest records are replay barriers. Preserve awards recovered from
                 // earlier quests when replaying this ordinary progression checkpoint.
                 let gained = state.quest_points - self.starting_points[id];
-                data.push_str(&format!(",{gained},{},{}", u8::from(state.obelisk_courage), u8::from(state.renewed_focus)));
+                data.push_str(&format!(",{gained},{},{},{}", u8::from(state.obelisk_courage), u8::from(state.renewed_focus), u8::from(state.sound_heart)));
+                data.push_str(if state.tanacha_boon { ",1" } else { ",0" });
+                if state.moarsman_vim { data.push_str(",1"); }
                 format!("{data}\t{:08x}", hash(data.as_bytes()))
             })
             .collect();
@@ -52,10 +54,25 @@ pub(super) fn progression(text: &str, previous: &Progression) -> io::Result<Prog
         return Err(invalid("progression checkpoint size"));
     }
     let f: Vec<_> = text.split(',').collect();
-    if !matches!(f.len(), 5 | 7 | 8 | 9 | 10) {
+    if !matches!(f.len(), 5 | 7 | 8 | 9 | 10 | 11 | 12 | 13) {
         return Err(invalid("progression checkpoint shape"));
     }
     let next = Progression {
+        sound_heart: match f.get(10).copied() {
+            Some("1") => true,
+            Some("0") | None => false,
+            _ => return Err(invalid("checkpoint sound heart")),
+        },
+        tanacha_boon: match f.get(11).copied() {
+            Some("1") => true,
+            Some("0") | None => false,
+            _ => return Err(invalid("checkpoint Tanacha boon")),
+        },
+        moarsman_vim: match f.get(12).copied() {
+            Some("1") => true,
+            Some("0") | None => false,
+            _ => return Err(invalid("checkpoint Moarsman Vim")),
+        },
         renewed_focus: match f.get(9).copied() {
             Some("1") => true,
             Some("0") | None => false,
@@ -94,10 +111,10 @@ mod tests {
     #[test]
     fn progression_checkpoints_preserve_earlier_quest_awards_across_policy_updates() {
         let before = Progression { quest_points: 15, ..Default::default() };
-        for historical in ["0,0,0,100,100", "0,0,0,100,100,100,0", "0,0,0,100,100,100,0,0,0"] {
+        for historical in ["0,0,0,100,100", "0,0,0,100,100,100,0", "0,0,0,100,100,100,0,0,0", "0,0,0,100,100,100,0,0,0,0,0"] {
             assert_eq!(progression(historical, &before).unwrap(), before);
         }
-        let after = Progression { quest_points: 45, renewed_focus: true, vigor: 140, ..before.clone() };
+        let after = Progression { quest_points: 45, moarsman_vim: true, renewed_focus: true, sound_heart: true, tanacha_boon: true, health: 140, vigor: 290, ..before.clone() };
         let mut run = Run::default();
         for _ in 0..10 { run.record(1, before.quest_points, &after, "old ordinary progression record"); }
         let mut lines = Vec::new();

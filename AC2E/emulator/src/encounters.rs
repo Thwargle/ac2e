@@ -17,6 +17,10 @@ fn invalid(text: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
+mod knockback;
+mod sequence;
+use crate::movement::CreatureStep;
+mod auras;
 #[cfg(test)]
 mod skill_tests;
 
@@ -61,6 +65,20 @@ mod locomotion_tests {
 #[cfg(test)]
 mod spawner_tests {
     use super::*;
+    #[test]
+    fn shenua_target_family_follows_the_server_dat() {
+        for (entity, legions, later) in [
+            (0x47001f7d, 1, 2), (0x47001fcd, 1, 2), (0x4700270d, 0, 3),
+            (0x47001b81, 2, 2), (0x470046e9, 2, 2),
+        ] {
+            assert_eq!(native_family(entity, legions, true), later);
+            assert_eq!(native_family(entity, legions, false), legions);
+        }
+        let content = Content::fixture(crate::content::NAMESPACE + 7, Placement::HUMAN_START, None);
+        let sim = Encounters::parse(include_str!("../content/development-encounters.tsv"), &content).unwrap();
+        let rule = &sim.bestiary.native_rules[&0x470046e9];
+        assert_eq!((rule.family, rule.level, rule.health, rule.xp), (2, Some(39), 11000, 40500));
+    }
     #[test]
     fn ac2hero_bestiary_combat_uses_each_native_variant() {
         let id = crate::content::NAMESPACE + 7;
@@ -514,6 +532,8 @@ mod spawner_tests {
 }
 #[derive(Clone, Copy, PartialEq)]
 struct Rule {
+    // Inherited property 410002f9, shared by all placements of a template.
+    family: u32,
     health: u32,
     level: Option<u32>,
     vigor: Option<u32>,
@@ -528,11 +548,13 @@ struct Rule {
 }
 #[derive(Clone)]
 struct Actor {
+    stream_until: u64,
     entity: u32,
     name: Option<String>,
     home: Placement,
     pursuit: bool,
     movement: crate::creature_motion::Profile,
+    flight: Option<knockback::Flight>,
     velocity: f32,
     // Verified steps retraced on disengagement, without inventing a path home.
     route: Vec<Placement>,
@@ -561,6 +583,7 @@ struct Attack {
     repeat: bool,
     category: usize,
     stage: u8,
+    sequence: sequence::Sequence,
     started: u64,
     skill: bool,
     strike: Option<Strike>,
@@ -592,9 +615,63 @@ pub struct Over {
     pub period_ms: u64,
     pub duration_ms: u64,
 }
+// Keep distinct skill casts even for the same recipient, caster and DID.
+// Replaying a component in the same tick must not create a second handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BuffSource {
+    skill: u32,
+    caster: u64,
+    cast: Option<u64>,
+}
+
+impl BuffSource {
+    fn new(skill: u32, caster: u64, did: u32, now: u64) -> Self {
+        let separate = caster != 0 && skill != 0 && crate::buff_priority::has_category(did);
+        Self { skill, caster, cast: separate.then_some(now) }
+    }
+
+    fn replaced_by(self, caster: u64, skill: u32, now: u64) -> bool {
+        self.skill == skill && self.caster == caster && self.cast.is_none_or(|start| start == now)
+    }
+}
+
+// Both ledgers retain application order. On an exact priority/rank/time tie
+// EffectRegistry.05 keeps the first candidate, regardless of skill or caster ID.
+type TimedBuff<T> = (u64, BuffSource, T, u64);
+
+fn admit_bundle<T: Copy + PartialEq>(
+    live: &mut Vec<TimedBuff<T>>,
+    caster: u64,
+    recipient: u64,
+    skill: u32,
+    now: u64,
+    components: impl Iterator<Item = (T, u32, u64)>,
+) -> io::Result<()> {
+    let incoming = components.map(|(effect, did, duration)| {
+        (recipient, BuffSource::new(skill, caster, did, now), effect, now.saturating_add(duration))
+    }).collect::<Vec<_>>();
+    let replaces = |&(who, source, _, _): &TimedBuff<T>| {
+        who == recipient && source.replaced_by(caster, skill, now)
+    };
+    let keep = |row: &TimedBuff<T>| row.3 > now && !replaces(row);
+    let retained = live.iter().filter(|row| keep(row)).count();
+    if incoming.len() > MAX_TIMED.saturating_sub(retained) {
+        return Err(invalid("timed effect capacity"));
+    }
+    // An identical same-tick delivery must not reorder an exact tie.
+    if live.iter().filter(|row| replaces(row)).eq(incoming.iter()) {
+        live.retain(|row| row.3 > now);
+    } else {
+        live.retain(keep);
+        live.extend(incoming);
+    }
+    Ok(())
+}
+
 /// Regeneration multipliers from a timed buff (1.0 = unchanged).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Regen {
+    pub rank: u16,
     pub effect: u32,
     pub health: f32,
     pub vigor: f32,
@@ -602,6 +679,7 @@ pub struct Regen {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RatingEffect {
+    pub rank: u16,
     pub ratings: crate::combat::Ratings,
     pub duration_ms: u64,
     pub effect: u32,
@@ -660,10 +738,11 @@ pub enum Event {
     Fx { target: u64, fx: u32 },
     StopFx { target: u64, fx: u32 },
     Loot { actor:u64, player:u64, entity:u32, level:Option<u32>, home:Placement, ai:crate::creature_ai::Profile },
-    Move { actor: u64, placement: Placement },
+    Move { actor: u64, placement: Placement, motion: CreatureStep },
     IdolVisual(u64, crate::combat_visual::IdolAction),
     Swing(u64),
-    Projectile { player: u64, target: u64, profile: crate::projectiles::Profile, flight_ms: u64 },
+    ClawSwing { player: u64, skill: u32, behavior: u32, rate: f32 },
+    Projectile { player: u64, target: u64, profile: crate::projectiles::Profile, flight_ms: u64, speed: f32 },
     /// Signed health on the victim. Negative is damage. The vital update is separate.
     Hit {
         victim: u64,
@@ -707,10 +786,12 @@ pub struct Encounters {
     dice: crate::combat::Dice,
     pet_strikes: BTreeMap<u64, (u64, u64, u16)>,
     burns: Vec<Burn>,
+    hit_marks: crate::hit_combos::Marks,
     status_fx: crate::status_fx::Runtime,
     mends: Vec<Mend>,
-    regen: BTreeMap<(u64,u32,usize), (Regen, u64)>,
-    ratings: Vec<(u64,u32,RatingEffect,u64)>,
+    auras: BTreeMap<(u64, u32), auras::Aura>,
+    regen: Vec<TimedBuff<Regen>>,
+    ratings: Vec<TimedBuff<RatingEffect>>,
     actors: BTreeMap<u64, Actor>,
     spawners: crate::spawners::Spawners,
     bestiary: Bestiary,
@@ -729,12 +810,32 @@ pub struct Encounters {
     next_regen: u64,
     loot_enabled: bool,
 }
-/// Selected-enemy area hooks verified against the Legions and 7230 skill records.
-fn native_area_radius(skill: u32) -> Option<f32> {
-    match skill {
-        0x57 | 0x114 => Some(10.0), // Explosion and Earthquake
-        0x31d => Some(5.0),         // Volley
-        _ => None,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Area {
+    Target(f32),
+    Caster(f32),
+}
+
+impl Area {
+    // Reviewed area skills only. AttackHook[0] is the radius in
+    // metres. ActiveSkill field 70 distinguishes caster-centred variants
+    // (0x2000). A nonzero radius alone does not imply an area attack.
+    fn for_skill(skill: u32) -> Option<Self> {
+        match skill {
+            0x57 | 0x105 | 0x114 | 0x29b => Some(Self::Target(10.0)), // Explosion, Eruption, Earthquake, Charged Air
+            0x31d => Some(Self::Target(5.0)), // Volley
+            0xe8 | 0x116 | 0x142 | 0x14e | 0x14b | 0x14d => Some(Self::Caster(5.0)),
+            0x1ac => Some(Self::Caster(10.0)), // Localized Destruction
+            0x19b | 0x2cf => Some(Self::Caster(6.0)), // Dust Devil, Hurricane
+            _ => None,
+        }
+    }
+
+    fn reach(self, range: f32) -> f32 {
+        match self {
+            Self::Target(radius) => range + radius,
+            Self::Caster(radius) => radius,
+        }
     }
 }
 fn in_range(a: Option<Placement>, b: Option<Placement>, range: f32) -> bool {
@@ -762,6 +863,20 @@ pub(crate) fn approach(from:Placement,target:Placement,stop:f32,budget:f32)->Opt
     let next=from.translated([dx/distance*step,dy/distance*step,0.])?;
     facing(next,target)
 }
+// Contact-only response when the impulse immediately meets the floor.
+fn expel_step(from: Placement, caster: Placement, magnitude: f32, route: &mut Vec<Placement>,
+    mut walk: impl FnMut(Placement, Placement) -> Option<Placement>) -> Option<Placement> {
+    let [x,y,z] = caster.offset_to(from)?;
+    let length = x.hypot(y).hypot(z);
+    if length < 0.0002 || !magnitude.is_finite() || magnitude <= 0. {return None;}
+    let scale = magnitude * 0.1 / length;
+    let goal = from.translated([x*scale,y*scale,0.])?;
+    advance(from, goal, 0., magnitude*0.1, route, |start, mut end| {
+        end.heading = from.heading;
+        walk(start, end)
+    })
+}
+
 /// Spend a distance budget through the same short, collision-checked segments
 /// used before variable speed. Retain every segment for safe homeward retracing.
 fn advance(from:Placement,target:Placement,stop:f32,mut budget:f32,route:&mut Vec<Placement>,
@@ -831,8 +946,9 @@ impl Bestiary {
         let regional=matches!(id & 0xffffffffff000000, 0x8140c00000000000 | 0x8140c10000000000 | 0x8140d30000000000 | 0x8140db0000000000 | 0x8140dc0000000000 | 0x8140dd0000000000);
         let selected=if self.regional_native && regional {&self.native_rules}else{&self.rules};
         let mut rule = selected.get(&entity).copied().or_else(|| custom.and_then(|s| Some(Rule {
-            health: s.health?, damage: s.damage?, level: None, vigor: None, armor: 0, interval: 1500,
+            family: 0, health: s.health?, damage: s.damage?, level: None, vigor: None, armor: 0, interval: 1500,
             range: 3.0, respawn: 30_000, xp: 0, gold: 0, leash: 18. })))?;
+        if let Some(native) = self.native_rules.get(&entity) {rule.family=native.family;}
         let behaviour = self.world.behaviour_for(entity, id);
         let mut ai = self.ai.get(&entity).copied().unwrap_or_default();
         // Only the authored academy placements are practice targets. The same
@@ -861,11 +977,13 @@ impl Bestiary {
         }
         let (rule, ai, patrol) = self.ruled(object.entity, object.id)?;
         Some(Actor {
+            stream_until: 0,
             entity: object.entity,
             name: object.name.clone().or_else(|| self.labels.get(&object.entity).cloned()),
             home: object.placement,
             pursuit: object.supports_pose_updates(),
             movement: crate::creature_motion::Profile::default(),
+            flight: None,
             velocity: 0.,
             route: Vec::new(),
             rule,
@@ -908,6 +1026,22 @@ fn apply_stats(mut rule: Rule, s: crate::world_rules::Stats) -> Rule {
     if let Some(v) = s.respawn_ms { rule.respawn = v; }
     rule
 }
+impl Actor {
+    fn attack_interval(&self,now:u64)->u64 {
+        if self.stream_until>now {(self.rule.interval*10).div_ceil(9)}else{self.rule.interval}
+    }
+}
+
+// Family is quality 410002f9. Three shared templates changed after Legions.
+// Keep the installed profile's value even with a custom damage/health rule.
+fn native_family(entity: u32, imported: u32, later: bool) -> u32 {
+    match (later, entity) {
+        (true, 0x47001f7d | 0x47001fcd) => 2, // Bone Golem, Indomitable Bone Golem
+        (true, 0x4700270d) => 3,              // Drudge Deathdealer
+        _ => imported,
+    }
+}
+
 impl Encounters {
     pub fn load_motion(&mut self,content:&Content,directory:&Path)->io::Result<()> {
         let mut dat=crate::dat::Dat::open(directory.join("portal.dat"))?;
@@ -1017,7 +1151,7 @@ impl Encounters {
                     let entity = u32::from_str_radix(f[1].trim_start_matches("0x"), 16)
                         .map_err(|_| invalid("encounter entity"))?;
                     let rule = Rule {
-                        health: small(2)?,
+                        family: 0, health: small(2)?,
                         level: None,
                         vigor: None,
                         damage: small(3)?,
@@ -1074,6 +1208,7 @@ impl Encounters {
             .chain(include_str!("../content/ac2hero-raid-combat-v1.tsv").lines())
             .chain(include_str!("../content/ac2hero-bestiary-creature-combat-v1.tsv").lines())
             .chain(include_str!("../content/arwic-mines-creature-combat-v1.tsv").lines())
+            .chain(include_str!("../content/drudge-lessons-creature-combat-v1.tsv").lines())
             .chain(include_str!("../content/foundry-creature-combat-v1.tsv").lines())
             .chain(include_str!("../content/the-ossuary-creature-combat-v1.tsv").lines())
             .chain(include_str!("../content/quest-encounters-creature-combat-v1.tsv").lines())
@@ -1114,6 +1249,9 @@ impl Encounters {
                 return Err(invalid("creature combat bounds"));
             }
             let rule = Rule {
+                family: native_family(entity,
+                    if f.len()>=13 && !f[12].is_empty() { small(12)? } else { 0 },
+                    crate::data_profile::unconverted_7230()),
                 health,
                 level: Some(small(6)?).filter(|level| *level>0),
                 vigor: if f.len()==14 && !f[13].is_empty(){Some(small(13)?)}else{None},
@@ -1210,7 +1348,8 @@ impl Encounters {
             regen_vigor,
             regen_interval,
             next_regen: 0,
-            burns: Vec::new(), mends: Vec::new(), regen: BTreeMap::new(), ratings: Vec::new(),
+            burns: Vec::new(), mends: Vec::new(), auras: BTreeMap::new(), regen: Vec::new(), ratings: Vec::new(),
+            hit_marks: crate::hit_combos::Marks::default(),
             status_fx: crate::status_fx::Runtime::default(),
             loot_enabled: false,
             dice:crate::combat::Dice::seeded(),
@@ -1251,6 +1390,7 @@ impl Encounters {
         self.spawn_blockers.remove(id);
         if self.actors.remove(&id).is_none() { return; }
         self.spawners.remove_point(id);
+        self.hit_marks.remove(id);
         self.burns.retain(|b|b.target!=id && b.source!=id);
         self.ratings.retain(|(who,_,_,_)|*who!=id);
         self.pending.retain(|event|!matches!(event,Event::Stats{actor,..} if *actor==id));
@@ -1308,6 +1448,7 @@ impl Encounters {
                 .into_iter().filter_map(move |(stat,value)|value.map(|v|(id,stat,v)))
         })
     }
+    pub fn activate_deacon(&mut self, now: u64) -> bool { self.spawners.activate_deacon(now) }
     pub fn spawners(&self) -> &crate::spawners::Spawners { &self.spawners }
     #[cfg(test)]
     pub(crate) fn spawners_mut_for_test(&mut self) -> &mut crate::spawners::Spawners { &mut self.spawners }
@@ -1326,9 +1467,11 @@ impl Encounters {
     pub fn spawned(&mut self,id:u64)->io::Result<()> {
         if !self.spawners.spawned(id){return Err(invalid("unexpected spawner child"));}
         let actor=self.actors.get_mut(&id).ok_or_else(||invalid("unknown spawner child"))?;
-        actor.health=actor.rule.health;actor.vigor=actor.rule.vigor;actor.target=None;actor.route.clear();actor.next_attack=0;
+        actor.stream_until=0;actor.health=actor.rule.health;actor.vigor=actor.rule.vigor;actor.target=None;actor.route.clear();actor.next_attack=0;
         actor.velocity=0.;
+        actor.flight=None;
         actor.evading=false;actor.wander_goal=None;
+        self.hit_marks.remove(id);
         self.burns.retain(|b|b.target!=id);
         self.ratings.retain(|(who,_,_,_)|*who!=id);
         actor.patrol_next=0;actor.patrol_wait=0;actor.engaged_at=None;
@@ -1337,6 +1480,18 @@ impl Encounters {
     pub fn removed(&mut self,id:u64,now:u64) { self.spawners.removed(id,now); }
     pub fn stop(&mut self, player: u64) {
         self.attacks.remove(&player);
+    }
+    /// A targeted StopAttacking ends repetition. Once the animation was
+    /// published, finish its paid release, flight or paired hit sequence.
+    /// Peace, death, and explicit interruptions still use stop().
+    pub(crate) fn stop_repeating(&mut self, player: u64) {
+        if let Some(action) = self.attacks.get_mut(&player)
+            .filter(|a| a.stage != 0 && a.strike.is_none() && !a.periodic)
+        {
+            action.repeat = false;
+        } else {
+            self.stop(player);
+        }
     }
     pub(crate) fn living_target(&self, id: u64) -> bool {
         self.actors.get(&id).is_some_and(|actor| actor.health > 0 && !actor.evading)
@@ -1458,6 +1613,7 @@ impl Encounters {
                 repeat: true,
                 category,
                 stage: 0,
+                sequence: sequence::Sequence::default(),
                 started: next,
                 skill: false,
                 strike: None,
@@ -1477,7 +1633,7 @@ impl Encounters {
         scene: &Scene,
         store: &Store,
     ) -> io::Result<()> {
-        if self.attacks.get(&player).is_some_and(|a| a.stage != 0) {
+        if self.attacks.get(&player).is_some_and(|a| a.stage != 0 || a.strike.is_some()) {
             return Err(invalid("An attack is already in progress."));
         }
         self.start(player, target, now, scene, store)?;
@@ -1515,9 +1671,16 @@ impl Encounters {
         // on time. Bound catch-up after a stall so no actor leaps across a zone.
         let elapsed=if self.next_tick==0 {0.1}else{(now.saturating_sub(self.next_tick.saturating_sub(100)).min(250) as f32)/1000.};
         self.next_tick = now.saturating_add(100);
+        let active=active.collect::<Vec<_>>();
+        self.hit_marks.retain(now,|source,target| {
+            active.contains(&source) && scene.player_placement(source).is_some()
+                && store.characters.get(&source).is_some_and(|c| !c.deleted && c.progression.alive())
+                && self.actors.get(&target).is_some_and(|a| a.health>0 && !a.evading)
+        });
         self.ratings.retain(|(_,_,_,until)|*until>now);
-        self.regen.retain(|(who,_,_),(_,until)|*until>now && store.characters.get(who).is_some_and(|c|c.progression.alive()) && scene.player_placement(*who).is_some());
+        self.regen.retain(|(who,_,_,until)|*until>now && store.characters.get(who).is_some_and(|c|c.progression.alive()) && scene.player_placement(*who).is_some());
         self.ratings.retain(|(who,_,_,_)|store.characters.get(who).map_or_else(||self.actors.get(who).is_some_and(|a|a.health>0 && !a.evading),|c|c.progression.alive()));
+        self.pulse_auras(now, &active, scene, store, groups);
         self.burns.retain(|b| b.next<=b.until && self.actors.get(&b.target).is_some_and(|a|a.health>0 && !a.evading) && store.characters.get(&b.source).is_some_and(|c|!c.deleted && c.progression.alive()) && scene.player_placement(b.source).is_some());
         let mut events = std::mem::take(&mut self.pending);
         events.extend(self.status_fx.expire(now,|_,target|
@@ -1525,7 +1688,6 @@ impl Encounters {
                 ||self.actors.get(&target).is_some_and(|a|a.health>0 && !a.evading),
                 |c|!c.deleted && c.progression.alive() && scene.player_placement(target).is_some()))
             .into_iter().map(Self::status_fx_event));
-        let active=active.collect::<Vec<_>>();
         let quest_time = crate::recovered_quests::now();
         use crate::exploration_quests::Boon;
         let mut due = self
@@ -1534,10 +1696,11 @@ impl Encounters {
             .filter(|(_, attack)| attack.next <= now)
             .map(|(&id, attack)| (id, attack.clone(), false, None))
             .collect::<std::collections::VecDeque<_>>();
+        let mut impulses = BTreeMap::new();
         for burn in &mut self.burns {
             let ticks = advance_periodic(&mut burn.next, burn.period, burn.until, now);
             if ticks > 0 {
-                due.push_back((burn.source,Attack{target:burn.target,next:now,repeat:false,category:0,stage:2,started:now,skill:false,periodic:true,splash:false,
+                due.push_back((burn.source,Attack{target:burn.target,next:now,repeat:false,category:0,stage:2,sequence:Default::default(),started:now,skill:false,periodic:true,splash:false,
                     strike:Some(Strike{status_fx:Vec::new(),ratings:Vec::new(),skill:burn.skill,bonus:burn.per_tick.saturating_mul(ticks),vigor_damage:burn.vigor_per_tick.saturating_mul(ticks),weapon_damage:false,cost:0,range:0.,behavior:0,fx:0,burn:Vec::new()})},false,None));
             }
         }
@@ -1552,11 +1715,11 @@ impl Encounters {
             let damage = maximum - spread + (self.dice.unit() * f64::from(spread + 1)) as u32;
             let strike = Strike { skill: 0x109, bonus: damage, vigor_damage: 0, weapon_damage: false,
                 cost: 0, range: 30., behavior: 0, fx: 0, burn: Vec::new(), ratings: Vec::new(), status_fx: Vec::new() };
-            let attack = Attack { target, next: now, stage: 2, started: now, repeat: false, category: 0,
+            let attack = Attack { target, next: now, stage: 2, sequence:Default::default(), started: now, repeat: false, category: 0,
                 skill: false, periodic: false, splash: false, strike: Some(strike) };
             due.push_back((owner, attack, true, Some((pet,rank))));
         }
-        while let Some((player, attack, secondary, pet)) = due.pop_front() {
+        while let Some((player, mut attack, secondary, pet)) = due.pop_front() {
             let initiating = !attack.periodic && !secondary;
             if initiating && !self.attacks.contains_key(&player) {
                 continue;
@@ -1600,26 +1763,101 @@ impl Encounters {
             if initiating && attack.strike.as_ref().is_some_and(|s|s.cost>0) && store.characters[&player].progression.vigor==0 {
                 events.push(Event::Note{player,text:"Attack stopped: insufficient vigor.".into()});self.stopped(player,&mut events);continue;
             }
-            if initiating && attack.category != 0 && attack.stage == 0 {
-                let cost = attack.strike.as_ref().map_or(if attack.category == 2 { self.cost.max(6) } else { self.cost }, |s|s.cost.min(store.characters[&player].progression.vigor));
+            let cache_weapon = store.characters[&player].inventory.items()
+                .find(|i|i.location==crate::inventory::Location::Equipped(0x40))
+                .and_then(crate::order_cache::instance).filter(|s|s.weapon());
+            let sting = crate::lessons::islands::wielded(&store.characters[&player].inventory);
+            let claw = crate::lessons::islands::main_claw(&store.characters[&player].inventory);
+            let tachi = crate::lessons::islands::using_tachi(&store.characters[&player].inventory);
+            let normal_cost = if tachi { 15 } else if sting { 6 } else if claw { 4 } else {
+                cache_weapon.map_or(if attack.category == 2 { self.cost.max(6) } else { self.cost }, |s| s.vigor)
+            };
+            // Multi-hit actions share one accepted windup and one vigor debit.
+            // Keep the schedule on the attack itself so existing stop, retarget,
+            // death and disconnect paths discard its remaining releases.
+            let claws = if initiating && claw {
+                crate::lessons::islands::paired_claws(&store.characters[&player].inventory)
+            } else { None };
+            if initiating && attack.stage == 3 && attack.sequence.claws.is_some()
+                && claws != attack.sequence.claws {
+                self.stopped(player, &mut events);
+                continue;
+            }
+            let mut plan = if initiating && attack.stage == 0 {
+                if let Some(s) = &attack.strike {
+                    sequence::Sequence::for_weapons(s.skill, s.behavior, now, claws)
+                } else if claws.is_some() && attack.category == 0 && !attack.skill
+                    && store.characters[&player].creation.as_ref().is_some_and(|r| r.race == crate::appearance::TUMEROK) {
+                    // All three forms occur at similar rates, including consecutive repeats.
+                    let skill = 0x330 + (self.dice.unit() * 3.) as u32;
+                    let behavior = if skill == 0x331 { 0x4100008f } else { 0x41000077 };
+                    sequence::Sequence::for_weapons(skill, behavior, now, claws)
+                } else { None }
+            } else { None };
+            // Match the animation sent to observers. Keep multi-hit plans
+            // and unarmed fallback attacks on their own schedules.
+            let saved = &store.characters[&player];
+            let body = saved.creation.as_ref().and_then(|r| crate::appearance::body(r.race, r.sex));
+            let starter = body.filter(|_| attack.skill && attack.strike.is_none())
+                .and_then(|b| b.starters.get(attack.category)).copied();
+            let timing = body.and_then(|b| {
+                let behavior = if let Some(strike) = &attack.strike {
+                    strike.behavior
+                } else if let Some(id) = starter {
+                    crate::combat_timing::starter_behavior(id)?
+                } else {
+                    let mode = crate::starter_gear::combat_mode(&saved.inventory);
+                    if mode == crate::combat_visual::MARTIAL_ARTS { return None; }
+                    crate::combat_visual::auto_behavior(mode)
+                };
+                crate::combat_timing::timing(b.race, b.sex, behavior)
+            });
+            if initiating && attack.stage == 0 && (attack.category != 0 || plan.is_some()
+                || (attack.strike.is_none() && timing.is_some())) {
+                let cost = attack.strike.as_ref().map_or(normal_cost, |s|s.cost.min(store.characters[&player].progression.vigor));
                 if cost > 0 && store.characters[&player].progression.apply(&Command::SpendVigor(cost)).is_err() {
                     events.push(Event::Note { player, text: "Attack stopped: insufficient vigor.".into() });
                     self.stopped(player, &mut events);
                     continue;
                 }
-                if let Some(strike)=attack.strike.as_ref() { events.push(Event::SkillSwing{player,behavior:strike.behavior,skill:strike.skill}); } else { events.push(Event::Swing(player)); }
+                if let Some((sequence, (skill, behavior))) = plan.as_mut().and_then(|s| s.auto.map(|a| (s, a))) {
+                    let flurry = store.characters[&player].quests.missions.flurry_until > crate::recovered_quests::now();
+                    let rate = sequence.time_auto(now, self.interval, self.dice.unit(), flurry);
+                    events.push(Event::ClawSwing { player, behavior, skill, rate });
+                } else if let Some(strike)=attack.strike.as_ref() {
+                    events.push(Event::SkillSwing{player,behavior:strike.behavior,skill:strike.skill});
+                } else { events.push(Event::Swing(player)); }
                 let queued = self.attacks.get_mut(&player).unwrap();
                 queued.started = now;
+                if let Some(plan) = plan {
+                    queued.next = plan.next().expect("nonempty attack sequence");
+                    queued.sequence = plan;
+                    queued.stage = 3;
+                    continue;
+                }
                 queued.stage = 1;
-                let race = store.characters[&player].creation.as_ref().map_or(1, |r| r.race);
-                let behavior = attack.strike.as_ref().map_or(crate::combat_visual::MISSILE_AUTO, |s| s.behavior);
-                queued.next = now.saturating_add(crate::projectiles::release_ms(race, attack.category, behavior));
+                let delay = timing.map(|cue| cue.release_ms()).unwrap_or(crate::projectiles::RELEASE_MS);
+                queued.next = now.saturating_add(delay);
+                // Reserve the clip on launch, even if a rapid retarget or
+                // Peace cancels the subsequent damage before impact.
+                if let Some(cue) = timing.filter(|_| attack.strike.is_none()) {
+                    let interval = cue.period.max(self.interval);
+                    queued.sequence.auto_interval = Some(interval);
+                    self.cooldowns.insert(player, now.saturating_add(interval));
+                }
                 continue;
             }
             if initiating && attack.category != 0 && attack.stage == 1 {
                 let race = store.characters[&player].creation.as_ref().map_or(1, |r| r.race);
                 let presentation = attack.strike.as_ref().filter(|s|s.behavior!=0)
-                    .map(|s|crate::skill_presentation::profile(s.skill));
+                    .map(|s|crate::skill_presentation::profile(s.skill))
+                    .or_else(|| {
+                        if attack.strike.is_some() || !attack.skill || race != crate::appearance::EMPYREAN {
+                            return None;
+                        }
+                        let body = crate::appearance::body(race, store.characters[&player].creation.as_ref()?.sex)?;
+                        Some(crate::skill_presentation::profile(*body.starters.get(attack.category)?))
+                    });
                 if let Some(p) = presentation.filter(|p|p.release_fx!=0) {
                     events.push(Event::Fx {target:player,fx:p.release_fx});
                 }
@@ -1627,49 +1865,144 @@ impl Encounters {
                     else {crate::projectiles::profile(race, attack.category, attack.skill)};
                 if let Some(profile) = projectile {
                     let distance = scene.combat_distance(player, attack.target).unwrap();
-                    let flight_ms = crate::projectiles::flight_ms(distance);
-                    events.push(Event::Projectile { player, target: attack.target, profile, flight_ms });
+                    let speed = presentation.and_then(|p| p.missile_speed)
+                        .unwrap_or_else(|| crate::projectiles::base_speed(profile));
+                    let flight_ms = crate::projectiles::flight_ms(distance, speed);
+                    events.push(Event::Projectile { player, target: attack.target, profile, flight_ms, speed });
                     let queued = self.attacks.get_mut(&player).unwrap();
                     queued.stage = 2;
                     queued.next = now.saturating_add(flight_ms);
                     continue;
                 }
             }
+            let saved = &store.characters[&player];
+            let equipment = if pet.is_none() && !attack.periodic {
+                crate::armor_magic::worn(&saved.inventory, saved.creation.as_ref().map_or(1, |r| r.race),
+                    attack.strike.as_ref().map_or(0, |s| s.skill))
+            } else { Default::default() };
+            let scheduled = initiating && attack.stage == 3;
+            let mut hit_index = 0;
+            let mut weapon_slot = 64;
+            let mut more = false;
+            let mut catch_up = None;
+            if scheduled {
+                let queued = self.attacks.get_mut(&player).unwrap();
+                let distance = scene.combat_distance(player, attack.target).unwrap();
+                let step = queued.sequence.advance(distance);
+                // The first impact keeps its original cost in the progression
+                // transaction below. Later impacts (including this same tick)
+                // must never debit it again. Releases do not count as impacts.
+                if matches!(step, sequence::Step::Impact(..)) {
+                    if let Some(strike) = &mut queued.strike { strike.cost = 0; }
+                }
+                if let Some(deadline) = queued.sequence.next() {
+                    more = true;
+                    queued.next = deadline;
+                    // A single 100 ms encounter tick can cross several keys.
+                    // Preserve their order and never shift later keys by tick jitter.
+                    if deadline <= now { catch_up = Some(queued.clone()); }
+                }
+                match step {
+                    sequence::Step::Release(flight_ms, speed) => {
+                        let strike = attack.strike.as_ref().expect("projectile skill");
+                        let profile = crate::skill_presentation::profile(strike.skill);
+                        if profile.release_fx != 0 {
+                            events.push(Event::Fx {target: player, fx: profile.release_fx});
+                        }
+                        if let Some(profile) = profile.projectile() {
+                            events.push(Event::Projectile {player, target: attack.target, profile, flight_ms, speed});
+                        }
+                        if let Some(next) = catch_up { due.push_back((player, next, false, None)); }
+                        continue;
+                    }
+                    sequence::Step::Impact(index, slot) => {
+                        weapon_slot = slot;
+                        hit_index = index;
+                        if let Some(strike) = &mut attack.strike {
+                            let rank = saved.skills.get(strike.skill).map_or(1, |s| s.rank.saturating_add(equipment.rank));
+                            strike.bonus = sequence::bonus(strike.skill, index, rank, strike.bonus);
+                        }
+                    }
+                }
+            }
             let actor = &self.actors[&attack.target];
             // Authored starter balance; the client sends only a learned skill/target.
-            let weapon=crate::professions::weapon_damage(&store.characters[&player].inventory).unwrap_or(self.damage);
-            let base = if attack.category == 2 { weapon.saturating_add(4) } else { weapon };
+            let direct = !attack.periodic && !secondary && pet.is_none()
+                && attack.strike.as_ref().is_none_or(|s|s.weapon_damage);
+            let direct_weapon=cache_weapon.filter(|_| direct);
+            let weapon = if let Some(s) = direct_weapon {
+                s.damage(self.dice.unit())
+            } else if direct && sting {
+                crate::lessons::islands::damage(self.dice.unit())
+            } else if direct && claw {
+                crate::lessons::islands::claw_hit(&store.characters[&player].inventory,weapon_slot,actor.rule.family,self.dice.unit())
+            } else if direct && tachi {
+                147 + ((self.dice.unit()*50.) as u32).min(49)
+            } else {
+                crate::professions::weapon_damage(&store.characters[&player].inventory).unwrap_or(self.damage)
+            };
+            // The compound damage modifier belongs to direct weapon hits.
+            // Secondary area hits already carry the primary hit's bonus.
+            let weapon = if secondary {weapon} else {weapon.saturating_add(equipment.damage)};
+            let base = if attack.category == 2 && !(direct && (sting || claw || tachi)) { weapon.saturating_add(4) } else { weapon };
             let raw_damage = attack.strike.as_ref().map_or(base, |s|s.bonus.saturating_add(if s.weapon_damage {base} else {0}));
+            let raw_damage = match attack.strike.as_ref() {
+                Some(s) if initiating && matches!(s.skill, 0xa3 | 0xaf | 0xae | 0xa7) => scene
+                    .player_placement(player).zip(scene.content_placement(attack.target))
+                    .map_or(raw_damage, |(caster, victim)| sequence::directional_damage(s.skill, raw_damage, caster, victim)),
+                _ => raw_damage,
+            };
             let damage = if raw_damage > 0 && initiating && store.characters[&player].quests.exploration.boon(Boon::Vengeance, quest_time).is_some() {
                 raw_damage.saturating_add(crate::exploration_quests::VENGEANCE_DAMAGE)
             } else { raw_damage };
             let damage=damage.saturating_mul(crate::esper_camp::damage_multiplier(&store.characters[&player].inventory,actor.entity,attack.periodic || secondary,attack.strike.as_ref().is_none_or(|s|s.weapon_damage)));
             let armor=if attack.periodic {0} else {crate::combat::adjusted(actor.rule.armor,self.ratings_for(attack.target).armor)};
-            let cost = attack.strike.as_ref().map_or(if attack.category == 2 { self.cost.max(6) } else { self.cost }, |s|s.cost.min(store.characters[&player].progression.vigor));
+            let armor = attack.strike.as_ref().map_or(armor, |s| {
+                sequence::absorbable(s.skill, armor, damage, s.bonus)
+            });
+            let cost = if scheduled && attack.sequence.auto.is_some() && hit_index != 0 {
+                0
+            } else {
+                attack.strike.as_ref().map_or(normal_cost, |s|s.cost.min(store.characters[&player].progression.vigor))
+            };
             let chance = if let Some((id, rank)) = pet {
                 events.push(Event::IdolVisual(id, crate::combat_visual::IdolAction::Swing));
                 crate::combat::hit_chance(u32::from(rank) * 8, crate::combat::adjusted(
                     actor.rule.level.unwrap_or(1) * 8, self.ratings_for(attack.target).creature_defense()))
             } else { self.direct_hit_chance(&store.characters[&player], attack.target, actor, attack.category) };
             let hit = attack.periodic || self.dice.roll(chance);
-            let dealt = if !hit || damage == 0 {0} else {damage
-                .saturating_sub(armor)
-                .max(1)
-                .min(actor.health)};
+            // Resolve each eligible contact against this life before the
+            // kill transaction. Periodic ticks cannot create new marks.
+            let first_contact = hit && (!scheduled || !self.attacks[&player].sequence.applied_hit_effects);
+            let mut combo = crate::hit_combos::Impact::default();
+            // Localized Destruction checks Pin separately on each actual
+            // area victim, including when its selected target was missed.
+            let eligible_contact = initiating || (secondary && !attack.periodic
+                && attack.strike.as_ref().is_some_and(|s| s.skill == 0x1ac));
+            if let Some(strike) = attack.strike.as_ref().filter(|_| hit && eligible_contact) {
+                let rank = saved.skills.get(strike.skill).map_or(1, |s| s.rank.saturating_add(equipment.rank));
+                combo = self.hit_marks.evaluate(player, attack.target, now, strike.skill, rank, hit_index, first_contact);
+            }
+            let base_hit = if !hit || damage==0 {0} else {damage.saturating_sub(armor).max(1)};
+            // A conditional type-21 child changes health directly.
+            let dealt = base_hit.saturating_add(combo.extra).min(actor.health);
             let drained = if hit { attack.strike.as_ref().map_or(0, |s| s.vigor_damage).min(actor.vigor.unwrap_or(0)) } else { 0 };
             let killed = dealt == actor.health;
             let mut commands = if cost > 0 { vec![Command::SpendVigor(cost)] } else { Vec::new() };
+            let reward = if killed {
+                self.hit_marks.kill_xp(attack.target, now, &combo, actor.rule.xp)
+            } else { 0 };
             let (kill_xp, shares) = match (killed, groups) {
-                (true, Some(groups)) => groups.split_kill_xp(player, actor.rule.xp, |id| {
+                (true, Some(groups)) => groups.split_kill_xp(player, reward, |id| {
                     active.contains(&id)
                         && scene.combat_distance(id, attack.target)
                             .is_some_and(|distance| distance <= crate::groups::XP_SHARE_RANGE)
                         && store.characters.get(&id).is_some_and(|c| {
                             !c.deleted && c.progression.alive()
-                                && c.progression.xp <= (i64::MAX as u64).saturating_sub(actor.rule.xp)
+                                && c.progression.xp <= (i64::MAX as u64).saturating_sub(reward)
                         })
                 }),
-                (true, None) => (actor.rule.xp, Vec::new()),
+                (true, None) => (reward, Vec::new()),
                 (false, _) => (0, Vec::new()),
             };
             if kill_xp > 0 {
@@ -1720,12 +2053,32 @@ impl Encounters {
                     book: store.characters[&player].quests.clone(),
                 });
             }
+            if killed {
+                self.hit_marks.remove(attack.target);
+            } else if hit && eligible_contact {
+                self.hit_marks.commit(player,attack.target,&combo);
+                if combo.impulse > 0. {
+                    if let Some(origin) = scene.player_placement(player) {
+                        impulses.insert(attack.target, (origin, combo.impulse));
+                    }
+                }
+                if let Some(strike) = &mut attack.strike {
+                    if let Some(periodic) = combo.periodic { strike.burn.push(periodic); }
+                    if let Some(effect) = combo.status { strike.status_fx.push(effect); }
+                }
+            }
+            if scheduled && hit {
+                self.attacks.get_mut(&player).unwrap().sequence.applied_hit_effects=true;
+            }
+            for fx in combo.fx {
+                events.push(Event::Fx {target:attack.target,fx});
+            }
             // The native hook hits each creature independently, even if the selected enemy evades.
-            let native_radius = attack.strike.as_ref().and_then(|s| native_area_radius(s.skill));
-            if let Some(radius) = native_radius.filter(|_| initiating) {
+            let native_area = attack.strike.as_ref().and_then(|s| Area::for_skill(s.skill));
+            if let Some(area) = native_area.filter(|_| initiating) {
                 let primary = attack.strike.as_ref().unwrap();
-                let range = primary.range.max(self.range) + radius;
-                for target in self.splash_targets(scene, geometry.as_deref_mut(), player, attack.target, range, radius, 32) {
+                let range = area.reach(primary.range.max(self.range));
+                for target in self.splash_targets(scene, geometry.as_deref_mut(), player, attack.target, range, area, 32) {
                     let mut impact = primary.clone();
                     impact.cost = 0;
                     impact.range = range;
@@ -1734,7 +2087,7 @@ impl Encounters {
             } else if initiating && attack.splash && dealt > 0 && raw_damage >= 2 {
                 let primary = attack.strike.as_ref().unwrap();
                 let range = primary.range.max(self.range);
-                let targets = self.splash_targets(scene, geometry.as_deref_mut(), player, attack.target, range, 4.0, 3);
+                let targets = self.splash_targets(scene, geometry.as_deref_mut(), player, attack.target, range, Area::Target(4.0), 3);
                 for target in targets {
                     let impact = Strike {
                         skill: primary.skill, bonus: raw_damage / 2, vigor_damage: 0,
@@ -1746,18 +2099,29 @@ impl Encounters {
                     }, true, None));
                 }
             }
-            if initiating {
-            let until = if attack.category == 0 { now.saturating_add(self.interval) }
-                else { attack.started.saturating_add(self.interval).max(now.saturating_add(100)) };
-            self.cooldowns.insert(player, until);
-            self.attacks.get_mut(&player).unwrap().next = until;
-            self.attacks.get_mut(&player).unwrap().stage = 0;
-            self.attacks.get_mut(&player).unwrap().skill = false;
-                self.attacks.get_mut(&player).unwrap().strike=None;
-                self.attacks.get_mut(&player).unwrap().splash=false;
+            // Resolve this impact's area victims before advancing to any
+            // other marker crossed by this tick.
+            if let Some(next) = catch_up { due.push_back((player, next, false, None)); }
+            if initiating && !more {
+                // Flurry graphs 6F00020B and 6F001A9F scale attack speed by 1.2.
+                let interval = if let Some(ms) = attack.sequence.auto_interval {
+                    ms
+                } else if store.characters[&player].quests.missions.flurry_until > crate::recovered_quests::now() {
+                    (self.interval*5).div_ceil(6)
+                } else {self.interval};
+                let until = if attack.category == 0 && attack.stage == 0 { now.saturating_add(interval) }
+                    else { attack.started.saturating_add(interval).max(now.saturating_add(100)) };
+                self.cooldowns.insert(player, until);
+                let queued = self.attacks.get_mut(&player).unwrap();
+                queued.next = until;
+                queued.stage = 0;
+                queued.sequence = Default::default();
+                queued.skill = false;
+                queued.strike = None;
+                queued.splash = false;
             }
-            if initiating && attack.category == 0 { if let Some(strike)=attack.strike.as_ref() {events.push(Event::SkillSwing{player,behavior:strike.behavior,skill:strike.skill});} else {events.push(Event::Swing(player));} }
-            if initiating && attack.category == 0 {
+            if initiating && attack.stage == 0 && attack.category == 0 {
+                if let Some(strike)=attack.strike.as_ref() {events.push(Event::SkillSwing{player,behavior:strike.behavior,skill:strike.skill});} else {events.push(Event::Swing(player));}
                 if let Some(p)=attack.strike.as_ref().filter(|s|s.behavior!=0).map(|s|crate::skill_presentation::profile(s.skill)).filter(|p|p.release_fx!=0) {
                     events.push(Event::Fx{target:player,fx:p.release_fx});
                 }
@@ -1773,11 +2137,13 @@ impl Encounters {
             if let Some(strike)=attack.strike.as_ref() {
                 if !attack.periodic {
                     if strike.fx!=0 && !strike.status_fx.iter().any(|effect|effect.fx==strike.fx) {events.push(Event::Fx{target:attack.target,fx:strike.fx});}
-                    if hit {
+                    // A second impact must not replay or extend a cast-wide
+                    // status visual past the mark that gave rise to it.
+                    if first_contact && !strike.status_fx.is_empty() {
                         events.extend(self.status_fx.apply(player,attack.target,strike.skill,&strike.status_fx,now)?
                             .into_iter().map(Self::status_fx_event));
                     }
-                    if hit { self.add_ratings(attack.target,strike.skill,&strike.ratings,now)?; }
+                    if hit { self.add_ratings_from(player,attack.target,strike.skill,&strike.ratings,now)?; }
                     if hit && !strike.burn.is_empty() {
                         self.burns.retain(|b|!(b.source==player && b.target==attack.target && b.skill==strike.skill));
                         for burn in &strike.burn {
@@ -1789,6 +2155,19 @@ impl Encounters {
                     }
                 }
             }
+            if hit && !killed && dealt>0 {
+                // Field 31 on the three successful-hit child graphs is 0.1 in
+                // both releases. Treat it as an estimated trigger chance.
+                if let Some((s,chance))=direct_weapon.and_then(|s|s.trigger_chance().map(|chance|(s,chance))) {
+                    if self.dice.roll(chance) {
+                        if s.slows() {
+                            self.actors.get_mut(&attack.target).unwrap().stream_until=now.saturating_add(15000);
+                        } else if let Some((health,vigor))=s.on_hit() {
+                            self.refresh_weapon_effect(player,attack.target,health,vigor,now);
+                        }
+                    }
+                }
+            }
             let actor = self.actors.get_mut(&attack.target).unwrap();
             actor.health -= dealt;
             if drained > 0 {
@@ -1796,13 +2175,32 @@ impl Encounters {
                 *vigor -= drained;
                 events.push(Event::Vigor { actor: attack.target, vigor: *vigor });
             }
-            if let Some(dealt) = i32::try_from(dealt).ok().filter(|value| *value > 0) {
-                events.push(Event::Hit {
-                    victim: attack.target,
-                    attacker: pet.map_or(player, |(id, _)| id),
-                    health_change: -dealt,
-                    skill: attack.strike.as_ref().map(|s|s.skill),
+            // Victim-owned impact stories are visible to nearby players.
+            // A missed maneuver still identifies the attacker and target,
+            // without a health delta, damage popup or fabricated hit.
+            let maneuver = attack.strike.as_ref().map(|s| s.skill).or(starter)
+                .or_else(|| attack.sequence.auto.map(|(id, _)| id))
+                .or_else(|| {
+                    let main = store.characters[&player].inventory.items()
+                        .find(|i| i.location == crate::inventory::Location::Equipped(0x40))?;
+                    match main.definition {
+                        0x470007ee => Some(0x7a), // Human sword Auto1
+                        0x47003855 => Some(0x5d3), // Empyrean missile orb Auto1
+                        0x470007ed => Some(0xc7), // Human bow Auto1
+                        0x470007e0 => Some(0x3e), // Human stave Auto1
+                        0x470007f6 => Some(0x2ed), // Tumerok javelin Auto1
+                        _ => None,
+                    }
                 });
+            if let Ok(amount) = i32::try_from(dealt) {
+                if amount > 0 || (!hit && maneuver.is_some()) {
+                    events.push(Event::Hit {
+                        victim: attack.target,
+                        attacker: pet.map_or(player, |(id, _)| id),
+                        health_change: -amount,
+                        skill: maneuver,
+                    });
+                }
             }
             events.push(Event::Health {
                 actor: attack.target,
@@ -1850,7 +2248,10 @@ impl Encounters {
                 }
             // The Straw Drudge family uses NPCTable_DrudgeStraw. These
             // practice dummies take damage but never retaliate.
-            } else if actor.target.is_none() && !matches!(actor.entity, 0x470013af | 0x470026bd | 0x470026be) {
+            // Phantom Blow's description explicitly suppresses retaliation.
+            // Proximity acquisition and a pre-existing target are independent.
+            } else if actor.target.is_none() && !matches!(actor.entity, 0x470013af | 0x470026bd | 0x470026be)
+                && !attack.strike.as_ref().is_some_and(|s|s.skill==0x146) {
                 actor.target = Some(player);
                 if actor.patrol.is_some() {actor.engaged_at=scene.content_placement(attack.target);}
                 actor.next_attack = now.saturating_add(actor.rule.interval);
@@ -1859,23 +2260,34 @@ impl Encounters {
                     crate::combat_visual::IdolAction::Combat,
                 ));
             }
-            if !attack.repeat && initiating {
+            if !attack.repeat && initiating && !more {
                 self.attacks.remove(&player);
             }
         }
-        let mut spell_ratings=BTreeMap::<u64,crate::combat::Ratings>::new();
-        for (who,_,rating,_) in &self.ratings {spell_ratings.entry(*who).or_default().add(rating.ratings);}
-        for who in &active {
-            if store.characters.get(who).and_then(|c| c.quests.exploration.boon(Boon::Ward, quest_time)).is_some() {
-                spell_ratings.entry(*who).or_default().armor += crate::exploration_quests::WARD_ARMOR;
-            }
+        // Resolve the same categories used for attack rolls and Examine.
+        // Ward is persisted in wall-clock seconds. Compare it on this tick's clock.
+        let wards = active.iter().filter_map(|who| {
+            let ward = store.characters.get(who)?.quests.exploration.boon(Boon::Ward, quest_time)?;
+            Some(crate::buff_priority::Grant {
+                recipient: *who,
+                did: Boon::Ward.effect(),
+                rank: 1,
+                start: now.saturating_sub((quest_time * 1000).saturating_sub(ward.start)),
+                value: crate::combat::Ratings { armor: crate::exploration_quests::WARD_ARMOR, ..Default::default() },
+            })
+        });
+        let mut spell_ratings = BTreeMap::<u64, crate::combat::Ratings>::new();
+        for (who, rating) in crate::buff_priority::selected(self.rating_grants(None).chain(wards)) {
+            spell_ratings.entry(who).or_default().add(rating);
         }
         let mut occupied=crate::geometry::Occupancy::default();
         for (&id,actor) in &self.actors {
-            if actor.health>0 {if let Some(p)=scene.content_placement(id) {
-                occupied.insert(id,p,actor.movement.radius,actor.movement.height);
+            if actor.health>0 || actor.flight.is_some() {if let Some(p)=scene.content_placement(id) {
+                let base=actor.flight.map_or(p,|flight|flight.support);
+                occupied.insert(id,base,actor.movement.radius,actor.movement.height+(p.coordinates[2]-base.coordinates[2]).max(0.));
             }}
         }
+        let restraints = self.hit_marks.restraints(now);
         for (&id, actor) in &mut self.actors {
             // A real removal may also come from a script. Refill the owned slot;
             // leaving the client's PVS never removes content from the server.
@@ -1885,7 +2297,28 @@ impl Encounters {
             }
             if actor.health == 0 {
                 actor.velocity=0.;
-                continue;
+                if scene.content_placement(id).is_none() { actor.flight=None; }
+                if actor.flight.is_none() { continue; }
+            }
+            let impulse=impulses.get(&id).copied().filter(|_| actor.health>0 && actor.pursuit && !actor.evading);
+            if actor.flight.is_some() || impulse.is_some() {
+                let base=actor.flight.map(|flight|flight.support);
+                if let (Some(from),Some(world))=(scene.content_placement(id),geometry.as_deref_mut()) {
+                    if let Some((to,motion))=actor.knockback(id,from,impulse,elapsed,world,&occupied) {
+                        let support=actor.flight.map_or(to,|flight|flight.support);
+                        let height=actor.movement.height+(to.coordinates[2]-support.coordinates[2]).max(0.);
+                        occupied.reserve(id,base.unwrap_or(from),support,actor.movement.radius,height);
+                        events.push(Event::Move {actor:id,placement:to,motion});
+                        actor.velocity=0.;
+                        continue;
+                    }
+                }
+                if actor.health==0 || actor.flight.is_some() { continue; }
+            }
+            let restrained = restraints.get(&id).filter(|_| !actor.evading);
+            if let Some(&stunned) = restrained {
+                actor.velocity = 0.;
+                if stunned { continue; }
             }
             if actor.target.is_none() && !actor.evading && now>=actor.next_idle {
                 // Native detection radius, with a staggered 1s scan. Do not
@@ -1901,6 +2334,9 @@ impl Encounters {
                 let center=if actor.patrol.is_some() {scene.content_placement(id)} else {Some(actor.home)};
                 if actor.ai.aggressive() {
                     let mut candidates=nearby.iter().filter(|(_,d)|*d<=actor.ai.perception)
+                        // Peace prevents initial aggression. Retaliation still follows a direct attack.
+                        .filter(|(p,_)| !store.characters.get(p).is_some_and(|c|
+                            crate::lessons::islands::peaceful(actor.entity,&c.inventory)))
                         .filter(|(p,_)|in_range(center,scene.player_placement(*p),actor.rule.leash))
                         .copied().collect::<Vec<_>>();
                     candidates.sort_by(|a,b|a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -1933,6 +2369,7 @@ impl Encounters {
                 }
             }
             let Some(mut target) = actor.target else {
+                if restrained.is_some() { continue; }
                 if let Some(point)=scene.content_placement(id) {
                     if let Some(goal)=actor.wander_goal {
                         if actor.route.len()<2048 {
@@ -1942,7 +2379,7 @@ impl Encounters {
                             if let Some(next)=advance(point,goal,0.2,budget,route,|from,to|
                                 walk_clear(geometry.as_deref_mut(),&occupied,id,actor.movement,from,to)) {
                                 occupied.reserve(id,point,next,actor.movement.radius,actor.movement.height);
-                                events.push(Event::Move{actor:id,placement:next});continue;
+                                events.push(Event::Move{actor:id,placement:next,motion:CreatureStep::Ground});continue;
                             }
                         }
                         actor.wander_goal=None;
@@ -1959,7 +2396,7 @@ impl Encounters {
                     if let Some(next)=retreat(point,budget,&mut actor.route,|from,to|
                         walk_clear(geometry.as_deref_mut(),&occupied,id,actor.movement,from,to)) {
                         occupied.reserve(id,point,next,actor.movement.radius,actor.movement.height);
-                        events.push(Event::Move{actor:id,placement:next});
+                        events.push(Event::Move{actor:id,placement:next,motion:CreatureStep::Ground});
                     } else {actor.velocity=0.;}
                     if actor.route.is_empty(){actor.evading=false;actor.velocity=0.;actor.engaged_at=None;}
                 }
@@ -2009,20 +2446,20 @@ impl Encounters {
             }
             // Apply homesickness before movement. Shared displacement rebases
             // adjacent blocks; native collision resolves the destination cell.
-            if actor.pursuit {
+            if actor.pursuit && restrained.is_none() {
                 if let (Some(from),Some(player))=(scene.content_placement(id),scene.player_placement(target)) {
                     let budget=actor.movement.combat.distance(&mut actor.velocity,elapsed);
                     let step=advance(from,player,(actor.rule.range-0.5).max(0.5),budget,&mut actor.route,|from,to|
                         walk_clear(geometry.as_deref_mut(),&occupied,id,actor.movement,from,to));
                     if let Some(next)=step {
                         occupied.reserve(id,from,next,actor.movement.radius,actor.movement.height);
-                        events.push(Event::Move{actor:id,placement:next});
+                        events.push(Event::Move{actor:id,placement:next,motion:CreatureStep::Ground});
                     } else {
                         actor.velocity=0.;
                         if let Some(turned)=facing(from,player).filter(|p|p.heading!=from.heading) {
                         // Targets can circle inside melee range. Turn in place
                         // without adding a fake walking step to the home route.
-                        events.push(Event::Move{actor:id,placement:turned});
+                        events.push(Event::Move{actor:id,placement:turned,motion:CreatureStep::Ground});
                         }
                     }
                 }
@@ -2043,16 +2480,18 @@ impl Encounters {
             let protection=spell_ratings.get(&target).copied().unwrap_or_default();
             let armor=crate::combat::adjusted(armor,protection.armor);
             let attack=crate::combat::adjusted(actor.rule.level.unwrap_or(1)*8,offense.creature_attack());
-            let defense=crate::combat::adjusted(crate::combat::player_defense(previous.level().number,&store.characters[&target].skills,crate::combat::School::Melee),protection.defense(crate::combat::School::Melee));
+            let (school,hit_skill)=crate::combat::creature_basic_attack(actor.entity);
+            let defender=&store.characters[&target];
+            let defense=crate::combat::defense_against(previous.level().number,&defender.skills,&defender.inventory,protection,school);
             if !self.dice.roll(crate::combat::hit_chance(attack,defense)) {
-                actor.next_attack=now.saturating_add(actor.rule.interval);
+                actor.next_attack=now.saturating_add(actor.attack_interval(now));
                 events.push(Event::IdolVisual(id,crate::combat_visual::IdolAction::Swing));
-                events.push(Event::Hit{victim:target,attacker:id,health_change:0,skill:Some(6)});
+                events.push(Event::Hit{victim:target,attacker:id,health_change:0,skill:Some(hit_skill)});
                 events.push(Event::Note{player:target,text:"The creature's attack misses you.".into()});continue;
             }
             let dealt = actor.rule.damage.saturating_sub(armor).max(1);
             store.progression_command(&account, target, Command::Damage(dealt))?;
-            actor.next_attack = now.saturating_add(actor.rule.interval);
+            actor.next_attack = now.saturating_add(actor.attack_interval(now));
             events.push(Event::IdolVisual(
                 id,
                 crate::combat_visual::IdolAction::Swing,
@@ -2062,9 +2501,7 @@ impl Encounters {
                     victim: target,
                     attacker: id,
                     health_change: -damage,
-                    // Current creature combat is a normal melee attack. Native
-                    // skill 6 (Melee Auto Attack) supplies its harmful flag.
-                    skill: Some(6),
+                    skill: Some(hit_skill),
                 });
             }
             let state = store.characters[&target].progression.clone();
@@ -2108,8 +2545,9 @@ impl Encounters {
                 };
                 let state = &character.progression;
                 let mut commands = Vec::new();
-                let (h,v)=self.regen.iter().filter(|((who,_,_),_)|*who==player).fold((1f32,1f32),|(h,v),(_, (r,_))|((h*r.health).clamp(0.,100.),(v*r.vigor).clamp(0.,100.)));
-                let health = (self.regen_health as f32*h).round() as u32;
+                let (h, v) = self.regeneration_for(player);
+                let health = (self.regen_health as f32 * h
+                    * crate::lessons::islands::health_factor(&character.inventory)).round() as u32;
                 let vigor = (self.regen_vigor as f32*v).round() as u32;
                 if health > 0 && state.health < state.max_health() {
                     commands.push(Command::Heal(health));
@@ -2202,39 +2640,70 @@ impl Encounters {
         Ok(())
     }
 
-    /// Replace this skill's complete bundle atomically. Each native effect keeps
-    /// its own expiration; renewing one bundle never extends another skill.
+    /// Admit the complete cast atomically, preserving earlier native timers.
     pub fn add_ratings(&mut self, entity: u64, skill: u32, effects: &[RatingEffect], now: u64) -> io::Result<()> {
-        if entity == 0 || effects.is_empty() { return Ok(()); }
-        let retained = self.ratings.iter().filter(|(who, id, _, until)| !(*who == entity && *id == skill) && *until > now).count();
-        let incoming = effects.iter().filter(|e| !e.ratings.is_empty() && e.duration_ms > 0).count();
-        if incoming > MAX_TIMED.saturating_sub(retained) {
-            return Err(invalid("timed effect capacity"));
-        }
-        self.ratings.retain(|(who, id, _, until)| !(*who == entity && *id == skill) && *until > now);
-        for &effect in effects {
-            if !effect.ratings.is_empty() && effect.duration_ms > 0 {
-                self.ratings.push((entity, skill, effect, now.saturating_add(effect.duration_ms)));
-            }
-        }
-        Ok(())
+        self.add_ratings_from(entity, entity, skill, effects, now)
     }
+
+    pub(crate) fn add_ratings_from(&mut self, caster: u64, entity: u64, skill: u32, effects: &[RatingEffect], now: u64) -> io::Result<()> {
+        if entity == 0 || effects.is_empty() {
+            return Ok(());
+        }
+        let incoming = effects.iter()
+            .filter(|e| !e.ratings.is_empty() && e.duration_ms > 0)
+            .map(|e| (*e, e.effect, e.duration_ms));
+        admit_bundle(&mut self.ratings, caster, entity, skill, now, incoming)
+    }
+
+    fn rating_grants(&self, entity: Option<u64>) -> impl Iterator<Item = crate::buff_priority::Grant<crate::combat::Ratings>> + '_ {
+        self.ratings.iter().filter_map(move |&(who, _, effect, until)| {
+            if entity.is_some_and(|id| id != who) {
+                return None;
+            }
+            Some(crate::buff_priority::Grant {
+                recipient: who,
+                did: effect.effect,
+                rank: effect.rank,
+                start: until.saturating_sub(effect.duration_ms),
+                value: effect.ratings,
+            })
+        })
+    }
+
     fn ratings_for(&self, entity: u64) -> crate::combat::Ratings {
         let mut total = crate::combat::Ratings::default();
-        for (who, _, ratings, _) in &self.ratings {
-            if *who == entity {
-                total.add(ratings.ratings);
-            }
+        for (_, ratings) in crate::buff_priority::selected(self.rating_grants(Some(entity))) {
+            total.add(ratings);
         }
         total
     }
+
+    fn regeneration_for(&self, player: u64) -> (f32, f32) {
+        let grants = self.regen.iter()
+            .filter(|(who, _, _, _)| *who == player)
+            .map(|&(_, _, effect, until)| crate::buff_priority::Grant {
+                recipient: player,
+                did: effect.effect,
+                rank: effect.rank,
+                start: until.saturating_sub(effect.duration_ms),
+                value: effect,
+            });
+        crate::buff_priority::selected(grants).fold((1., 1.), |(h, v), (_, r)| {
+            ((h * r.health).clamp(0., 100.), (v * r.vigor).clamp(0., 100.))
+        })
+    }
+
     /// Multiply a player's regeneration until the buff expires.
     pub fn boost_regen(&mut self, player: u64, skill:u32, regen: Regen, now: u64) -> io::Result<()> {
-        self.boost_regen_batch(player, skill, &[regen], now)
+        self.boost_regen_from(0, player, skill, &[regen], now)
     }
-    /// Refresh every native component together, preserving its own duration.
+    /// Admit the components together, preserving their individual durations.
     /// Rejection must leave the existing bundle intact.
     pub fn boost_regen_batch(&mut self, player: u64, skill:u32, effects: &[Regen], now:u64) -> io::Result<()> {
+        self.boost_regen_from(player, player, skill, effects, now)
+    }
+
+    pub(crate) fn boost_regen_from(&mut self, caster: u64, player: u64, skill: u32, effects: &[Regen], now: u64) -> io::Result<()> {
         if effects.iter().any(|regen| !(regen.health.is_finite() && regen.vigor.is_finite())
             || regen.health < 0.0
             || regen.vigor < 0.0
@@ -2243,35 +2712,31 @@ impl Encounters {
         {
             return Err(invalid("invalid regeneration buff"));
         }
-        let previous=self.regen.keys().filter(|(who,which,_)|*who==player && *which==skill).count();
-        if self.regen.len()-previous+effects.len()>MAX_TIMED {return Err(invalid("timed effect capacity"));}
-        self.regen.retain(|(who,which,_),_|*who!=player || *which!=skill);
-        for (index,regen) in effects.iter().copied().enumerate() {
-            self.regen.insert((player,skill,index),(regen,now.saturating_add(regen.duration_ms)));
-        }
-        Ok(())
+        let incoming = effects.iter().map(|e| (*e, e.effect, e.duration_ms));
+        admit_bundle(&mut self.regen, caster, player, skill, now, incoming)
     }
     /// Build the owner's strip from the same ledgers that modify gameplay.
     pub fn player_effects(&self, player: u64, now: u64) -> crate::effects::Snapshot {
         let mut result = crate::effects::Snapshot::new();
-        let mut include = |source, skill, definition, start, until| {
+        self.aura_effects(player, &mut result);
+        let mut include = |source: BuffSource, definition, rank, start, until| {
             if definition != 0 && until > now && until > start {
-                result.insert((source, skill, definition), crate::effects::Lifetime { start, until });
+                result.insert((source.caster, source.skill, definition, source.cast.unwrap_or(0)), crate::effects::Lifetime { start, until, rank });
             }
         };
-        for &(entity, skill, effect, until) in &self.ratings {
+        for &(entity, source, effect, until) in &self.ratings {
             if entity == player {
-                include(0, skill, effect.effect, until.saturating_sub(effect.duration_ms), until);
+                include(source, effect.effect, effect.rank, until.saturating_sub(effect.duration_ms), until);
             }
         }
-        for (&(entity, skill, _), &(effect, until)) in &self.regen {
+        for &(entity, source, effect, until) in &self.regen {
             if entity == player {
-                include(0, skill, effect.effect, until.saturating_sub(effect.duration_ms), until);
+                include(source, effect.effect, effect.rank, until.saturating_sub(effect.duration_ms), until);
             }
         }
         for mend in &self.mends {
             if mend.player == player && !mend.instant {
-                include(mend.source, mend.skill, mend.effect, mend.started, mend.until);
+                include(BuffSource { caster: mend.source, skill: mend.skill, cast: None }, mend.effect, 0, mend.started, mend.until);
             }
         }
         result
@@ -2355,7 +2820,7 @@ impl Encounters {
         }
     }
     pub fn admit_status_fx(&self, count:usize)->io::Result<()> {
-        let pending:usize=self.attacks.values().filter_map(|a|a.strike.as_ref()).map(|s|s.status_fx.len()).sum();
+        let pending:usize=self.attacks.values().filter_map(|a|a.strike.as_ref()).map(|s|s.status_fx.len()+crate::hit_combos::extra_capacity(s.skill).1).sum();
         if self.status_fx.len().saturating_add(pending).saturating_add(count)>crate::status_fx::LIMIT {
             return Err(invalid("Timed visual capacity; try again shortly."));
         }
@@ -2369,8 +2834,22 @@ impl Encounters {
         self.status_fx.snapshot(target, now)
     }
     /// Capacity is checked before any progression persistence or queue mutation.
+    // Weapon enchantments have no learned skill. Refresh the matching
+    // resource only. Repeated hits never multiply the per-second loss.
+    fn refresh_weapon_effect(&mut self, player:u64, target:u64, health:u32, vigor:u32, now:u64) {
+        let matches=|b:&Burn| b.source==player && b.target==target && b.skill==0
+            && b.per_tick==health && b.vigor_per_tick==vigor;
+        let until=now.saturating_add(15000);
+        if let Some(b)=self.burns.iter_mut().find(|b|matches(b)) {
+            b.until=until;
+        } else if self.admit_effects(0,1,0,0).is_ok() {
+            self.burns.push(Burn{source:player,target,skill:0,per_tick:health,vigor_per_tick:vigor,
+                period:1000,next:now.saturating_add(1000),until});
+        }
+    }
+
     pub fn admit_effects(&self, rating_count: usize, burn_count: usize, mend_count: usize, regen_count:usize) -> io::Result<()> {
-        let pending: usize = self.attacks.values().filter_map(|a|a.strike.as_ref()).map(|s|s.burn.len()).sum();
+        let pending: usize = self.attacks.values().filter_map(|a|a.strike.as_ref()).map(|s|s.burn.len()+crate::hit_combos::extra_capacity(s.skill).0).sum();
         let pending_ratings: usize = self.attacks.values().filter_map(|a| a.strike.as_ref()).map(|s| s.ratings.len()).sum();
         if self.burns.len().saturating_add(pending).saturating_add(burn_count)>MAX_TIMED || self.mends.len().saturating_add(mend_count)>MAX_TIMED || self.ratings.len().saturating_add(pending_ratings).saturating_add(rating_count)>MAX_TIMED || self.regen.len().saturating_add(regen_count)>MAX_TIMED {
             return Err(invalid("Timed effect capacity; try again shortly."));
@@ -2386,9 +2865,15 @@ impl Encounters {
     }
 
     fn splash_targets(&self, scene: &Scene, geometry: Option<&mut crate::geometry::Geometry>,
-        player: u64, primary: u64, range: f32, radius: f32, limit: usize) -> Vec<u64> {
-        let (Some(center), Some(caster)) = (scene.content_placement(primary), scene.player_placement(player))
-            else { return Vec::new() };
+        player: u64, primary: u64, range: f32, area: Area, limit: usize) -> Vec<u64> {
+        let Some(caster) = scene.player_placement(player) else { return Vec::new() };
+        let (center, radius) = match area {
+            Area::Caster(radius) => (caster, radius),
+            Area::Target(radius) => {
+                let Some(target) = scene.content_placement(primary) else { return Vec::new() };
+                (target, radius)
+            }
+        };
         let mut nearby: Vec<_> = self.actors.iter().filter_map(|(&id, actor)| {
             if id == primary || actor.health == 0 || actor.evading { return None; }
             let point = scene.content_placement(id)?;
@@ -2400,7 +2885,7 @@ impl Encounters {
         let mut geometry = geometry;
         nearby.into_iter().filter_map(|(_, id, point)| {
             geometry.as_deref_mut().map_or(center.cell == point.cell && caster.cell == point.cell, |world| {
-                world.clear(center, point, 1.0) && world.clear(caster, point, 1.0)
+                world.clear(caster, point, 1.0) && (matches!(area, Area::Caster(_)) || world.clear(center, point, 1.0))
             }).then_some(id)
         }).take(limit).collect()
     }
@@ -2415,13 +2900,18 @@ impl Encounters {
         if !scene.combat_distance(player,target).is_some_and(|d|d<=strike.range.max(self.range)) {
             return Err(invalid("Your target is out of skill range."));
         }
-        if self.attacks.get(&player).is_some_and(|a|a.stage!=0) { return Err(invalid("Finish the current attack before casting.")); }
-        self.admit_effects(strike.ratings.len(), strike.burn.len(), 0, 0)?;
-        self.admit_status_fx(strike.status_fx.len())?;
+        // A second command can arrive before the next encounter tick. Do
+        // not replace an admitted skill and skip its entire damage sequence.
+        if self.attacks.get(&player).is_some_and(|a| a.stage != 0 || a.strike.is_some()) {
+            return Err(invalid("Finish the current attack before casting."));
+        }
+        let (burns, visuals) = crate::hit_combos::extra_capacity(strike.skill);
+        self.admit_effects(strike.ratings.len(), strike.burn.len()+burns, 0, 0)?;
+        self.admit_status_fx(strike.status_fx.len()+visuals)?;
         if self.attacks.len()>=64 && !self.attacks.contains_key(&player) {return Err(invalid("Attack capacity."));}
         let repeat=self.attacks.get(&player).is_some_and(|a|a.repeat && a.target==target);
         let category=crate::starter_gear::equipped_category(&store.characters[&player].inventory);
-        self.attacks.insert(player,Attack{target,next:now,repeat,category,stage:0,started:now,skill:true,strike:Some(strike),periodic:false,splash:false});
+        self.attacks.insert(player,Attack{target,next:now,repeat,category,stage:0,sequence:Default::default(),started:now,skill:true,strike:Some(strike),periodic:false,splash:false});
         Ok(())
     }
 

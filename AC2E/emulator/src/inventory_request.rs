@@ -124,6 +124,31 @@ impl GiveRequest {
     }
 
     pub fn completion(&self,definition:u32,metadata:Metadata)->Result<Vec<u8>,WorldError> {
+        self.give_receipt(definition,metadata,None)
+    }
+
+    /// In 1484598119 #15859 the Miller hands back the very same map.
+    /// The sender has no backpack slot. Restore the player's original slot.
+    pub(crate) fn returned_map(&self, metadata: Metadata) -> Result<Vec<u8>, WorldError> {
+        self.returned_item(crate::windmill::MAP, metadata)
+    }
+
+    pub(crate) fn returned_item(&self, definition: u32, metadata: Metadata) -> Result<Vec<u8>, WorldError> {
+        use ac2_net::protocol::{pack_values, PackValue, PackedEntry, InvMoveDesc};
+        let mut r = InvMoveDesc::new(self.item, self.recipient, -1, self.owner, i32::from(self.slot), 1).to_reference();
+        let PackedEntry::Heap { object, .. } = &mut r.entries[0] else { unreachable!() };
+        for (i, v) in [(0,0), (5,1), (6,metadata.icon), (12,36), (13,0), (15,0),
+                       (22,definition), (25,0), (38,metadata.physical),
+                       (39,u32::MAX), (41,1), (46,1)] {
+            object.slots[i] = v;
+        }
+        for i in [2,8,16,28,32,36,44] { object.tags[i] = 0x84; }
+        for i in [1,6,22,26,38] { object.tags[i] = 4; }
+        for i in [11,15,24,25,39,50] { object.tags[i] = 2; }
+        crate::script::private_call(0x820e005e, &pack_values(&[PackValue::Reference(r)]))
+    }
+
+    pub fn give_receipt(&self,definition:u32,metadata:Metadata,split:Option<u64>)->Result<Vec<u8>,WorldError> {
         use ac2_net::protocol::{pack_values, PackValue, PackedEntry, InvMoveDesc};
         let mut r=InvMoveDesc::new(self.item,self.owner,i32::from(self.slot),self.recipient,0,self.quantity).to_reference();
         let PackedEntry::Heap{object,..}=&mut r.entries[0] else {unreachable!()};
@@ -132,6 +157,14 @@ impl GiveRequest {
         for i in [2,8,16,28,32,36,44] {object.tags[i]=0x84;}
         for i in [6,11,15,22,26,38,39,50] {object.tags[i]=4;}
         object.tags[1]=2;object.tags[24]=2;object.tags[25]=2;
+        // 2017-01-16 #18557: splitItemID differs from the surviving stack.
+        if let Some(id) = split {
+            object.slots[23] = 0;
+            object.slots[28] = id as u32;
+            object.slots[29] = (id >> 32) as u32;
+            object.slots[48] = self.quantity as u32;
+            object.tags[48] = 4;
+        }
         crate::script::private_call(0x820e005e,&pack_values(&[PackValue::Reference(r)]))
     }
 }
@@ -435,29 +468,44 @@ pub struct Equipment {
 impl Equipment {
     pub fn hand_slot(self, item: &crate::inventory::Item) -> Option<u16> {
         let slot = match item.location {
-            crate::inventory::Location::Equipped(slot) => u32::from(slot),
-            _ => self.preferred,
+            crate::inventory::Location::Equipped(slot) => slot,
+            _ => u16::try_from(self.preferred).ok()?,
         };
-        // Drum/arrow holding points also belong to recovered treasure weapons.
-        // Validate the complete catalog identity, not just the original starter IDs.
+        self.socket(item, slot).map(|_| slot)
+    }
+
+    /// Resolve both explicit drags and restored hand attachments from the
+    /// same DAT mask and primary/secondary parenting qualities.
+    pub(crate) fn socket(self, item: &crate::inventory::Item, slot: u16) -> Option<u32> {
         if !matches!(slot, 0x40 | 0x80)
-            || self.valid & slot == 0
-            || u32::from(item.equipment_mask) & slot == 0
-            || !matches!(self.primary, 1..=4)
-            || (self.primary >= 3 && !crate::starter_gear::is_weapon(item.definition)
-                && crate::treasure_weapons::profile(item).is_none())
-            || (slot == 0x80 && self.primary != 2)
+            || self.valid & u32::from(slot) == 0
+            || item.equipment_mask & slot == 0
             || item.quantity != 1
         {
             return None;
         }
-        Some(slot as u16)
+        if slot == 0x80 && self.primary != 2 {
+            return crate::starter_gear::extra_socket(item, slot, self.secondary)
+                .then_some(self.secondary);
+        }
+        match self.primary {
+            1 | 2 => Some(self.primary),
+            3 | 4
+                if crate::starter_gear::is_weapon(item.definition)
+                    || crate::treasure_weapons::profile(item).is_some()
+                    || crate::order_cache::instance(item).is_some_and(|s|s.weapon()) =>
+            {
+                Some(self.primary)
+            }
+            _ if crate::starter_gear::extra_socket(item, slot, self.primary) => Some(self.primary),
+            _ => None,
+        }
     }
 }
 impl Metadata {
     /// Read only the authoritative qualities prefix needed by bag acknowledgments.
     /// gmWeenieDesc::StreamPack 006037c0, CBaseQualities::UnPack 005192f0.
-    /// Localized names with substitutions and string quality tables are unsupported.
+    /// Only the verified three-string cache descriptor supports substitutions.
     pub fn load(portal: &mut crate::dat::Dat, definition: u32) -> std::io::Result<Self> {
         Self::load_with_ints(portal, definition).map(|(metadata, _)| metadata)
     }
@@ -503,8 +551,33 @@ impl Metadata {
             if desc & bit != 0 {
                 let table = word()?;
                 word()?;
-                if table == 0 || word()? != 0 {
+                let count = word()?;
+                if table == 0 {
                     return Err(invalid());
+                }
+                if count != 0 {
+                    // Order Cache 47000F1F (470011B4 in the patched archive).
+                    // Type 9 carries a nested localized string. These three
+                    // substitutions are leaves. Never skip unknown payloads.
+                    if !matches!(definition, 0x47000f1f | 0x470011b4) || bit != 4
+                        || table != 0x7556141b || count != 3
+                    {
+                        return Err(invalid());
+                    }
+                    for key in [0xa14a2800, 0xa13e9d40, 0x9d066c50] {
+                        if word()? != key || word()? != 9 {
+                            return Err(invalid());
+                        }
+                        // First two are empty literals, last is a string-table entry.
+                        let nested = [word()?, word()?, word()?];
+                        if key == 0x9d066c50 {
+                            if nested != [0xa8607cec, 0x25000136, 0] {
+                                return Err(invalid());
+                            }
+                        } else if nested != [0, 0, 0x10000] || word()? != 0 {
+                            return Err(invalid());
+                        }
+                    }
                 }
             }
         }

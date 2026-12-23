@@ -155,30 +155,27 @@ native journals and a full server restart using a disposable test account store.
 
 ## Ringway exploration pack v1 (2026-11-01)
 
-The existing Arwic, Lost Wish and Esper Explorers now accept and advance their
-regional Obelisk Search quests (`40000016`–`40000018`). Use the ruby, sapphire
-and emerald obelisks in order, then return to the same region's Explorer for
-80 XP and the Find the Arwic Mines Overseer referral (`400000c0`). Speaking to
-the Overseer completes that referral without an additional XP reward. These
-interactions send native NPC speech, MessageDialog and quest-journal updates.
+The Human, Lugian and Tumerok Menhir exits give a three-hour introduction
+to the Arwic, Esper and Lost Wish Explorer respectively. Full Empyrean
+exits lead to Arwic as before. Quick exits and Drudges can start a search
+by speaking directly to an Explorer. The optional introduction and the
+search have independent deadlines. The new `sx6` event records a Shelter
+shard, arrival time and placement together. Replaying `sx2` keeps its
+original behavior.
 
-`exploration-content-v1.json` keeps the recovered native entity/quest IDs and
-all four journal phases, including the ringway directions. The cached wiki
-articles supply the 24-hour search deadline and 20-hour repeat cooldown, and
-the referral's 48-hour deadline and 24-hour repeat. Cooldowns start at completion;
-expired searches restart through their Explorer. This is an explicit server
-reconstruction, not recovered executable NPC-table bytecode. Completion dialogue
-is authored; source URLs, article hashes and native text-record hashes remain in
-the policy. Native obelisk visuals are used.
+`exploration-content-v1.json` contains the three native search IDs, text
+and four phases. The captures confirm a 24-hour search, a 20-hour repeat
+cooldown and an 80 XP reward at starter levels. AC2E keeps that fixed
+reward at higher levels. The supplied guide values for the Overseer
+referral are 48 hours to finish and 24 hours before a repeat. A return
+grants the referral when eligible. Speaking to the Overseer completes it
+without extra XP.
 
-Nine stationary obelisks are placed near the outgoing ringways named by the
-next journal step. Their coarse anchors are Arwic: 46.9N 0E, 42.1N 8.5E,
-34.3N 2W; Lost Wish: 53.1N 9.9E, 53.5N 19E, 47.3N 21.4E; Esper:
-41.2N 25.9W, 29.8N 24.8W, 37.8N 19.8W. The authoring pass offsets the anchor
-eight metres east and searches up to 32 metres for dry, walkable native ground
-with separation from existing objects. **These are inferred placements, not
-exact retail coordinates.** All nine were accepted; no new Explorer or Overseer
-placements are added. Stationary quest objects do not use creature spawners.
+The current world manifest uses eight horizontal positions from retail
+object creation packets and one inferred Esper Emerald site. All nine
+use the local terrain height. See the
+[Ringway capture notes](DAT_COMPATIBILITY_REVIEW.md#explorers-and-obelisk-searches)
+for build differences, checks and remaining approximations.
 
 `q9` durably records each canonical conversation transition and its XP together.
 Wrong-order or repeated touches do not advance a quest, and repeated turn-ins
@@ -908,10 +905,10 @@ tests the actual quest reward pickup and subsequent crafting/turn-in.
 The starter route now connects the existing Arwic Mines lesson to **Find the
 Miller of Kehan** (`400000c2`), **Kehan Windmill Quest** (`400000c7`) and **Find
 the Esper Reaches Warder** (`400000cb`). The existing Miller (`470015c4`) and
-Esper Warder (`470015c2`) placements are reused. A single missing windmill gear
-receiver (`470015ce`, native package `GearWindmillKehan`) is reconstructed near
-the guide's 47.0N, 11.5E coordinate and checked against native ground/collision.
-No additional copies of either NPC are added.
+Esper Warder (`470015c2`) placements are reused. The gear receiver
+(`470015ce`, native package `GearWindmillKehan`) shares the native windmill
+pivot in `8EBB000B`. The two observed player positions are both within
+seven metres. See the [packet and DAT checks](DAT_COMPATIBILITY_REVIEW.md#miller-of-kehan-windmill-and-esper-warder).
 
 The [windmill guide](https://www.20oz.net/index.php/Kehan_Windmill_Quest.html)
 describes the map → Stone → Massive Gear → windmill → Miller sequence, its
@@ -933,7 +930,8 @@ guessing from the generic `%Region% Glyph` template name.
 
 `windmill-v1.json` retains recovered journal text and immutable item quality
 fingerprints; runtime instructions are authored for our current item-use UI.
-`w1` transactions commit quest state, survey ownership, items and XP together.
+`w2` transactions commit quest state, survey ownership, items and XP together.
+Older `w1` entries replay with their original awards.
 They reject invalid order, expired tasks, missing/foreign inputs and capacity
 failures. Repeated requests cannot duplicate payout. Expired/lost quest-item
 recovery, 20-hour repeats and referral reuse after another Arwic completion
@@ -950,8 +948,8 @@ regression checks the new outgoing referral.
 
 The Miller grants Renewed Focus on completion. Both installed DAT graphs
 add 40 maximum vigor for 10,800 seconds (Legions 6f00022a, 7230
-6f001b1f). AC2Hero and AC2Wiki report +10. The repaired windmill
-animation, hot/cold map messaging and the vault chains remain unfinished.
+6f001b1f). AC2Hero and AC2Wiki report +10. The repair changes the gear for 20 seconds
+while the separate rotor keeps moving. Survey hints use the two recorded DAT messages. Vault progression remains separate.
 The Esper lesson is implemented below.
 
 
@@ -970,17 +968,17 @@ with native combat/AI fields. No new camp location was guessed. The server
 retains native level 10 despite a guide listing level 8. Slayer's triple direct
 weapon damage is reconstructed from the walkthrough; it excludes periodic
 damage. Weapon stats, minimum level and race constraints come from native
-assets. All six recipes are exposed during the quest; the historical per-race
-three-recipe assignment remains unresolved.
+assets. The Warder teaches and removes the weapons allowed by the character's race.
 
-`esper-camp-v1.json` preserves source hashes, journal fields, placements and the
-native Slayer (`70001e33`) / Sound Heart (`70001e34`) graphs. Sound Heart has a
-10800 duration row, modified stat `40107`, and final value row 40. Its timed
-maximum-health handler remains unimplemented, so only the confirmed 320 XP and
-Esper Glyph are awarded. The vault chain remains separate and unfinished.
+The hand-in applies Sound Heart for three hours and adds 40 maximum health.
+The Camp pays 320 base XP, 150 quest points and an Esper Glyph. It also
+opens the timed Cragstone referral when eligible. See the
+[packet comparison](DAT_COMPATIBILITY_REVIEW.md#esper-warder-and-kehan-repair-quests)
+for the three introductions, the Notebook and Pumping Iron. The vault chain
+is separate.
 
-The immutable `e1` journal policy saves quest phases, owned items and XP in one
-record. Deadline/repeat rules are 24h/20h. Native observed loot is deduplicated
+New `e2` records commit the Camp exchange and referral together. Earlier
+`e1` records retain the original reward policy. Deadline/repeat rules are 24h/20h. Native observed loot is deduplicated
 against the eligible quest bone; other players cannot take or trade that bone.
 Tests cover all six recipes, native assets, camp respawns, direct-vs-periodic
 combat, expired quests, full backpacks and journal compaction. The full UDP
@@ -1003,8 +1001,8 @@ The archived guide identifies 800 XP and three rewards: Emblem of Order
 localized names, quality fingerprints, visuals and physical records validate all
 four input/output assets. Successful hand-in begins `Seek the Warder Captain`
 (`400000c5`), with its recovered 48-hour deadline and 2,500 XP reward. Both repeats
-use the guide's 20-hour interval. Potion Raid and the Dantry continuation remain
-unimplemented.
+use the guide's 20-hour interval. Potion Raid and the Dantry continuation now use the
+[Warder mission rules](DAT_COMPATIBILITY_REVIEW.md#warder-missions-and-esper-vault).
 
 `warder-notebook-v1.json` pins wiki source hashes and the existing Scout, Bandit
 and interior Captain placement rows. Older guide/journal coordinates disagree

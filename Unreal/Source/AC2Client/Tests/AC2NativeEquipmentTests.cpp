@@ -155,12 +155,15 @@ bool FAC2NativeEquipmentTest::RunTest(const FString&)
         TestTrue(TEXT("Installed client resolves Banded Leather Helm by name"),FoundRetailHelm);
         // The same DID is a glyph in Legions and an unrelated item in Icefire.
         // Resolve the active archive's target count, never infer it from the DID.
-        uint32 Glyph=0;
-        for(uint32 Did:{0x47001582u,0x47001aecu,0x47001aedu}){
-            Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Did);
-            if(const auto* D=Mode->CharacterCatalog.Items.Find(Did);D && D->UseTargets==1)Glyph=Did;
-        }
-        if(TestTrue(TEXT("Active DAT provides a targeted training glyph"),Glyph!=0)){
+        Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,0x47001582u);
+        const bool Stock=Mode->CharacterCatalog.Items.FindRef(0x47001582u).Name==TEXT("Menhir Glyph");
+        for(uint32 Glyph : {Stock?0x47001582u:0x47001aedu, Stock?0x47003e42u:0x47001aecu}){
+            Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Glyph);
+            const auto* D=Mode->CharacterCatalog.Items.Find(Glyph);
+            if(!TestTrue(TEXT("Native training glyph targets one object"),D && D->UseTargets==1))continue;
+            TestEqual(TEXT("Training glyph name"),D->Name,
+                      FString(Glyph==0x47003e42u || Glyph==0x47001aecu ? TEXT("Sundering Glyph") : TEXT("Menhir Glyph")));
+            Mode->Characters.Active()->Items.Reset();
             FAC2InventoryItem Item;Item.Definition=Glyph;Item.NetworkId=ItemId;Mode->Characters.Active()->Items.Add(Item);
             void* Commands=nullptr;
             if(TestTrue(TEXT("Capture targeted use without connecting"),FPlatformProcess::CreatePipe(Commands,Net.Write,true))){

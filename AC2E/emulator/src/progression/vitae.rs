@@ -54,10 +54,13 @@ impl Progression {
     }
     pub fn max_health(&self) -> u32 {
         self.scaled_vital(self.level().health)
+            + if self.sound_heart { crate::esper_camp::SOUND_HEART_HEALTH } else { 0 }
             + if self.obelisk_courage { crate::exploration_quests::COURAGE_HEALTH } else { 0 }
     }
     pub fn max_vigor(&self) -> u32 {
         self.scaled_vital(self.level().vigor)
+            + if self.tanacha_boon { 100 } else { 0 }
+            + if self.moarsman_vim { crate::lessons::islands::VIM_VIGOR } else { 0 }
             + if self.renewed_focus { crate::windmill::RENEWED_FOCUS_VIGOR } else { 0 }
     }
 }

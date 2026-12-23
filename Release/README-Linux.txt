@@ -10,6 +10,10 @@ the original filenames and all DATs together. They are supplied by the player.
 For later launches, run ./Play-AC2. Choose a server and sign in to select or create a character.
 The launcher saves your DAT path. Enter your server password at sign-in.
 
+For the optional VR preview, start your OpenXR runtime, connect your headset
+and controllers and run ./Play-AC2 --vr. See the controls and setup guide at
+https://github.com/Thwargle/ac2e/blob/main/Unreal/VR.md
+
 This is a native x86_64 Vulkan client. Use a current Vulkan-capable graphics
 driver, Python 3, system CA certificates and the ALSA runtime (libasound.so.2).
 The launcher defaults to Vulkan SM5. To try SM6 on a compatible GPU, run

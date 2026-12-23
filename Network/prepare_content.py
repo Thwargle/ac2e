@@ -179,6 +179,10 @@ def apply_portal_names(directory, content, lines):
     if not catalog.is_file() or not language.is_file():
         return 0
     portals = {p['id']: p for p in json.loads(catalog.read_bytes())['portals'] if p['status'] == 'placed'}
+    # isle.of.tears.elog #16. This portal was absent from the SQL snapshot.
+    # Its Legions descriptor and English StringInfo also match stock 7230.
+    portals.setdefault('8140d42ccf270c40', dict(entity='47001451', cell='00a70100',
+                       position=(-122.949013,-37.1480904,-6.8211031), name=(0x2500158c,0x8fe5c6ee)))
     local = Archive(language)
     count = 0
     try:
@@ -236,7 +240,34 @@ def apply_recovered_actor_names(profile, content, lines):
     return count
 
 
-def prepare(directory, output, compare_directory=None):
+def lighthouse_available(directory, index, client):
+    # The server uses original entity IDs. Rendering requires the later client's
+    # room meshes AND the same tower and dungeon geometry on both ends.
+    if not {0x470045cc, 0x1f001d95, 0x47001451, 0x1f00031e, 0x470046e9,
+            0x1f001265, 0x470046ea, 0x1f000099} <= index['portal.dat']:
+        return False
+    rooms = range(0x0bf10100, 0x0bf10121)
+    client_index = asset_index(client)
+    for path, records in ((directory, index), (client, client_index)):
+        if not {0xde95ffff, 0xde95fffe, *rooms} <= records['cell_1.dat']:
+            return False
+        cells = Archive(path / 'cell_1.dat')
+        try:
+            if hashlib.sha256(cells.read(0xde95fffe)).hexdigest() != (
+                    'a7ad4701ae4121e26559a08feaf892071bfd79b101c1f18b6a5d9bc665511159'):
+                return False
+            if hashlib.sha256(b''.join(cells.read(r) for r in rooms)).hexdigest() != (
+                    '962038c316ad897f6a839ab95809561d79fe5fa1abad9d58e582b65788f25643'):
+                return False
+        finally:
+            cells.file.close()
+    meshes = {0x010000f9, 0x01000102, 0x01000103, 0x01000106, 0x01000146,
+              0x01000149, 0x0100014b, 0x01000152, 0x0100016b, 0x0100016c, 0x0100016d}
+    return meshes | {0x47001176, 0x1f00089b, 0x47002ba3, 0x1f000e79,
+                     0x47000f4d, 0x1f000099, 0x47001154, 0x1f00031e} <= client_index['portal.dat']
+
+
+def prepare(directory, output, compare_directory=None, *, lighthouse_client=None):
     index = asset_index(directory)
     comparison = asset_index(compare_directory) if compare_directory else None
     content = ROOT / 'AC2E/emulator/content'
@@ -269,6 +300,39 @@ def prepare(directory, output, compare_directory=None):
         if not evidence.get('native_ground_verified') or evidence.get('manifest_sha256') not in sha256_any_eol(recovered):
             raise ValueError('Recovered population requires current native ground verification')
         sources.append(recovered.name)
+        version = 4
+        lines[0] = 'pyrealium-world-v4'
+    # Single recorded ground item with a separate per-character pickup rule.
+    if (content / 'pump-pyreal-v1.tsv').exists():
+        sources.append('pump-pyreal-v1.tsv')
+        version = 4
+        lines[0] = 'pyrealium-world-v4'
+    if (content / 'warder-missions-v1.tsv').exists():
+        sources.append('warder-missions-v1.tsv')
+    if (content / 'cavendo-jobs-v1.tsv').exists():
+        sources.append('cavendo-jobs-v1.tsv')
+    # Legions uses unrelated WState records and predates the Drudge trainers.
+    if (content / 'drudge-lessons-v1.tsv').exists() and {0x4700453a,0x47004543,0x47004559,0x6f005bcb,0x6f005bcc} <= index['portal.dat']:
+        sources.append('drudge-lessons-v1.tsv')
+    # Stock 7230 and Legions share these room records and the portal
+    # template even though the island trainers only exist in 7230.
+    if ((content / 'sanctuary-portals-v1.tsv').exists()
+            and {0x47001451,0x1f00031e} <= index['portal.dat']
+            and {0xc6aeffff,0x06f9021a,0x06f9021b,0x06f9015f} <= index['cell_1.dat']):
+        sources.append('sanctuary-portals-v1.tsv')
+    if (content / 'island-trophies-v1.tsv').exists() and {
+            0x4700462f, 0x47004658, 0x470045ff, 0x470045dd, 0x47004614, 0x4700460a,
+            0x470045b9, 0x470045e8, 0x47004609, 0x470045e7} <= index['portal.dat']:
+        sources.append('island-trophies-v1.tsv')
+        if ((content/'baishi-cellar-v1.tsv').exists()
+                and {0x47001451,0x1f00031e,0x470046e0,0x1f000094} <= index['portal.dat']
+                and {0xd490ffff,0x0bf20100,0x0bf20107} <= index['cell_1.dat']):
+            sources.append('baishi-cellar-v1.tsv')
+        if lighthouse_client is not None and lighthouse_available(directory, index, lighthouse_client):
+            sources.append('tou-tou-v1.tsv')
+    if (content / 'early-osteth-v1.tsv').exists():
+        sources.append('early-osteth-v1.tsv')
+        sources.append('order-caches-v1.tsv')
         version = 4
         lines[0] = 'pyrealium-world-v4'
     sources.append('capture-spawns.tsv')
@@ -388,7 +452,7 @@ def prepare(directory, output, compare_directory=None):
                 skipped.append(entry)
                 continue
             if iid not in seen:
-                if name.startswith('capture-spawns') or name in ('ac2hero-raid-world-v1.tsv', 'ac2hero-settlements-v1.tsv', 'fiery-crypt-map-v1.tsv', 'warder-hideout-v1.tsv', 'cragstone-excavation-v1.tsv', 'the-ossuary-v1.tsv', 'crystal-caves-v1.tsv', 'golden-age-reliquary-v1.tsv', 'quest-encounters-v1.tsv', 'drudgerton-referral-v1.tsv', hero_camps.name, recovered.name, inferred.name, regional.name, wilderness.name, exploration.name, hunting.name, hunting_expansion.name, foundry.name, workshops.name, vaults.name, npcs.name):
+                if name.startswith('capture-spawns') or name in ('cavendo-jobs-v1.tsv', 'drudge-lessons-v1.tsv', 'island-trophies-v1.tsv', 'baishi-cellar-v1.tsv', 'tou-tou-v1.tsv', 'sanctuary-portals-v1.tsv', 'early-osteth-v1.tsv', 'ac2hero-raid-world-v1.tsv', 'ac2hero-settlements-v1.tsv', 'fiery-crypt-map-v1.tsv', 'warder-hideout-v1.tsv', 'cragstone-excavation-v1.tsv', 'the-ossuary-v1.tsv', 'crystal-caves-v1.tsv', 'golden-age-reliquary-v1.tsv', 'quest-encounters-v1.tsv', 'drudgerton-referral-v1.tsv', hero_camps.name, recovered.name, inferred.name, regional.name, wilderness.name, exploration.name, hunting.name, hunting_expansion.name, foundry.name, workshops.name, vaults.name, npcs.name):
                     expected = profile.visual(entity)
                     if (entity, visual) not in curated_pairs and expected != visual:
                         incompatible.append({'source': name, 'id': fields[0], 'entity': fields[1],
@@ -470,5 +534,7 @@ if __name__ == '__main__':
     p.add_argument('dat_directory', type=Path)
     p.add_argument('output', type=Path)
     p.add_argument('--compare-dat', type=Path, help='Read-only comparison with another complete installation; does not merge archives.')
+    p.add_argument('--lighthouse-client', type=Path,
+                   help='Enable provisional Tou-Tou if the server cells match this patched directory. Set AC2_LIGHTHOUSE_DATA to the same directory for server collision.')
     a = p.parse_args()
-    prepare(a.dat_directory, a.output, a.compare_dat)
+    prepare(a.dat_directory, a.output, a.compare_dat, lighthouse_client=a.lighthouse_client)

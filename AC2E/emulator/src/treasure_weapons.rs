@@ -66,6 +66,9 @@ pub fn valid_finish(item: &Item) -> bool {
         !r.crafted && r.armor == 0 && r.damage > 0 && r.tint == 0 && r.wear == 0 && r.level >= p.minimum_level))
 }
 pub fn check_level(item: &Item, level: u16) -> io::Result<()> {
+    if let Some(s)=crate::order_cache::instance(item) {
+        return if level<s.minimum {Err(io::Error::other(format!("This item requires level {}.",s.minimum)))}else{Ok(())};
+    }
     if let Some(p) = profile(item) {
         if level < p.minimum_level {
             return Err(io::Error::other(format!("This weapon requires level {}.", p.minimum_level)));
@@ -85,7 +88,7 @@ mod tests {
     }
     #[test]
     fn loot_weapons_round_trip_without_becoming_crafted_or_armor() {
-        assert_eq!(profiles().len(), 69);
+        assert_eq!(profiles().len(), 72);
         assert!(!profiles().contains_key(&0x470026bc), "Unimplemented usage restriction stays withheld");
         let mut random = 7;
         for &did in profiles().keys() {

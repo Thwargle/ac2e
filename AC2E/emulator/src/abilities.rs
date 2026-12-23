@@ -15,8 +15,9 @@
 //! and timed armor, attack and
 //! defense ratings. Armor uses NaturalArmor 0x40125 and ArmorLevel 0x40262.
 //! Attack ratings are 0x800001/7/c and defense ratings 0x800002/8/d (magic,
-//! melee, missile). Native missiles use the encounter's authored flight timing.
-//! Explosion, Earthquake and Volley strike around the selected creature.
+//! melee, missile). Reviewed multi-hit casts follow the authored animation
+//! markers and projectile speeds in skill-sequences.tsv.
+//! Area hooks support both selected-creature and caster-centred impacts.
 //! Sand Fiend summons a mobile combat pet. Further area shapes, combo chains,
 //! buff stats and summoned portals still need handlers. Recovered recall destinations are
 //! retained as evidence; only the server's existing bound-lifestone recall is
@@ -53,14 +54,12 @@ pub fn validate_assets(portal: &mut crate::dat::Dat) -> std::io::Result<()> {
             )));
         }
     }
-    Ok(())
+    crate::hit_combos::validate_assets(portal)
 }
 
-pub const GLOBAL_COOLDOWN_MS: u64 = 1_000;
 /// Retail skill pages list a minimum vigor of 1; the cost then drains what remains.
 pub const MIN_VIGOR: u32 = 1;
 const MAX_SKILL_COOLDOWNS: usize = 256;
-const MAX_PLAYER_COOLDOWNS: usize = 128;
 const SELF: u32 = 0x1;
 const MONSTER: u32 = 0x80;
 const PLAYER: u32 = 0x100;
@@ -81,7 +80,7 @@ const BASIC_ATTACK_KIND: u32 = 0x44;
 const ANY_AND_NONE: u32 = 0xffff_ffff;
 const NO_IMPLEMENT: u32 = 0x1;
 /// Implement type names (enum 23000003) used in requirement messages.
-const IMPLEMENTS: [(u32, &str); 20] = [
+const IMPLEMENTS: [(u32, &str); 21] = [
     (0x1, "an empty hand"),
     (0x2, "a sword"),
     (0x4, "a bow"),
@@ -90,6 +89,7 @@ const IMPLEMENTS: [(u32, &str); 20] = [
     (0x20, "an axe"),
     (0x40, "a dagger"),
     (0x100, "a hammer"),
+    (0x200, "a claw"),
     (0x400, "a two-handed sword"),
     (0x800, "an alchemy kit"),
     (0x8000, "a spear"),
@@ -110,6 +110,7 @@ pub enum AbilityError {
     Unsupported,
     InvalidCharacter,
     NotLearned,
+    RequiresOpener(&'static str),
     InvalidTarget,
     TargetCreature,
     OutOfRange,
@@ -118,7 +119,6 @@ pub enum AbilityError {
     NothingToRestore,
     InsufficientVigor,
     Cooldown { remaining_ms: u64 },
-    GlobalCooldown { remaining_ms: u64 },
     Capacity,
     Clock,
     InvalidProgression,
@@ -130,6 +130,7 @@ impl fmt::Display for AbilityError {
             Self::Unsupported => out.write_str("This skill's effects are not supported yet."),
             Self::InvalidCharacter => out.write_str("The active character is unavailable."),
             Self::NotLearned => out.write_str("You have not learned this skill."),
+            Self::RequiresOpener(name) => write!(out, "Use {name} first, then try this skill before its combo window ends."),
             Self::InvalidTarget => out.write_str("That is not a valid target for this skill."),
             Self::TargetCreature => out.write_str("Select a creature to use this skill."),
             Self::OutOfRange => out.write_str("Your target is too far away for this skill."),
@@ -147,11 +148,6 @@ impl fmt::Display for AbilityError {
             Self::Cooldown { remaining_ms } => write!(
                 out,
                 "This skill is recovering. Wait {} second(s).",
-                remaining_ms.div_ceil(1_000)
-            ),
-            Self::GlobalCooldown { remaining_ms } => write!(
-                out,
-                "Wait {} second(s) before using another skill.",
                 remaining_ms.div_ceil(1_000)
             ),
             Self::Capacity => out.write_str("The skill service is at capacity. Try again shortly."),
@@ -181,8 +177,9 @@ pub(crate) fn item_implement_name(mask: u32) -> Option<&'static str> {
 }
 
 /// Level points (level, value), sorted by level.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Table(Vec<(f32, f32)>);
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(transparent)]
+pub(crate) struct Table(Vec<(f32, f32)>);
 impl Table {
     fn parse(text: &str) -> Result<Self, AbilityError> {
         if text == "-" {
@@ -213,7 +210,7 @@ impl Table {
         self.0.is_empty()
     }
     /// Linear between points, flat outside them.
-    fn at(&self, rank: u16) -> f32 {
+    pub(crate) fn at(&self, rank: u16) -> f32 {
         let rank = f32::from(rank.max(1));
         let points = &self.0;
         let Some(&(first_level, first_value)) = points.first() else {
@@ -290,7 +287,7 @@ impl RatingSpec {
         } else {
             (seconds * 1000.0) as u64
         };
-        crate::encounters::RatingEffect { ratings, duration_ms, effect: self.effect }
+        crate::encounters::RatingEffect { ratings, duration_ms, effect: self.effect, rank: rank.max(1) }
     }
 }
 
@@ -301,10 +298,11 @@ pub enum Travel {
     Telepads(Vec<Placement>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Definition {
     kind: u32,
     reset_ms: u64,
+    combo: Option<(u32, Table)>,
     vigor: u32,
     range: f32,
     targets: u32,
@@ -428,18 +426,54 @@ pub enum Outcome {
     SandFiend { rank: u16 },
 }
 
+// The reviewed type-5 self effects grant an attempted-use window. Do not
+// generalize this to arbitrary type-5 effects, hit bonuses or permanent skills.
+// (opener, self effect DID, next skill, display name of opener)
+const CHAINS: &[(u32, u32, u32, &str)] = &[
+    (0xa3, 0x700007a6, 0xaf, "Backstab"),
+    (0xaf, 0x700007b6, 0xae, "Peripheral Blow"),
+    (0xae, 0x700007b5, 0xa7, "Kidney Strike"),
+    (0xb1, 0x700007b7, 0xac, "Twin Blades"),
+    (0xe4, 0x70000806, 0xec, "Paired Attack"),
+    (0x147, 0x70000865, 0x141, "Flurry"),
+    (0x141, 0x7000085e, 0x143, "Cascade"),
+    (0x143, 0x70000860, 0x13e, "Deluge"),
+    (0x14a, 0x7000086a, 0x144, "Overwhelm"),
+    (0x144, 0x70000861, 0x145, "Disruption"),
+    (0x142, 0x7000085f, 0x14e, "Circle of Pain"),
+    (0x14e, 0x7000086e, 0x14b, "Wheel of Pain"),
+    (0x14b, 0x7000086b, 0x14d, "Storm of Pain"),
+    (0x198, 0x70000895, 0x19d, "Cross Attack"),
+    (0x2d1, 0x70000911, 0x2c7, "Lunge"),
+    (0x2c7, 0x70000908, 0x2d6, "Besiege"),
+];
+
 pub struct Runtime {
+    combos: BTreeMap<(u64, u32), u64>,
     definitions: BTreeMap<u32, Definition>,
     skills: BTreeMap<(u64, u32), u64>,
-    players: BTreeMap<u64, u64>,
     last_now: u64,
 }
 impl Runtime {
     pub fn load() -> Result<Self, AbilityError> {
-        Self::parse(
+        let runtime = Self::parse(
             crate::data_profile::table(include_str!("../content/skill-effects.tsv"), include_str!("../content/7230/skill-effects.tsv")),
             crate::data_profile::table(include_str!("../content/skill-travel.tsv"), include_str!("../content/7230/skill-travel.tsv")),
-        )
+        )?;
+        // Verify the full catalog against the independently decoded combo
+        // records. All three skills now use normal training and effect parsing.
+        for (&id, data) in crate::hit_combos::team_attacks() {
+            let d = runtime.definitions.get(&id).ok_or(AbilityError::Catalog)?;
+            if !matches!(data.race, 8 | 16) || d.kind != 0x41
+                || (d.reset_ms, d.vigor, d.range, d.targets, d.right, d.left, d.story, d.fx)
+                    != (data.reset_ms, data.vigor, data.range, data.targets, data.right, data.left, data.story, data.fx)
+                || d.damage.0 != data.damage.0
+                || crate::skill_presentation::profile(id) != data.presentation
+            {
+                return Err(AbilityError::Catalog);
+            }
+        }
+        Ok(runtime)
     }
 
     fn parse(text: &str, travel: &str) -> Result<Self, AbilityError> {
@@ -514,6 +548,7 @@ impl Runtime {
             let mut definition = Definition {
                 kind,
                 reset_ms: (reset * 1000.0) as u64,
+                combo: None,
                 vigor: u32::try_from(vigor.unsigned_abs().min(100_000)).unwrap(),
                 // -1 means the record gives no range; strikes then use melee range.
                 range: range.max(0.0),
@@ -575,6 +610,23 @@ impl Runtime {
                     } else {
                         Vec::new()
                     };
+                    if kind == 5 && side == Side::Own && effect_fx == 0 && !has_stats
+                        && values.is_empty() && p[9] == "-" && !duration.is_empty()
+                        && duration.0.iter().all(|(_, seconds)| *seconds > 0.0 && *seconds <= 20.0)
+                    {
+                        if let Some(&(_, _, next, _)) = CHAINS.iter().find(|&&(opener, did, _, _)| opener == skill && did == effect) {
+                            if definition.combo.replace((next, duration)).is_some() {
+                                return Err(AbilityError::Catalog);
+                            }
+                            continue;
+                        }
+                        // The common final marker on both six/five-hit finishers
+                        // has no further executable link in the reviewed chains.
+                        if matches!(skill, 0x13e | 0x14d) && effect == 0x70003699 { continue; }
+                        // Sneaky Assault's separate caster marker has no reviewed
+                        // consumer. Its Phantom setup is a target-side hit effect.
+                        if skill == 0x839 && effect == 0x6f004798 && hex(p[3])? == 0x2ffc { continue; }
+                    }
                     let known_stats = has_stats
                         && stats.iter().all(|(id,operation,values)| {
                             !values.is_empty() &&
@@ -587,8 +639,20 @@ impl Runtime {
                                     || ATTACK_RATING.contains(id) || DEFENSE_RATING.contains(id))
                                     && matches!(operation & 0xffff,6|0xa6)))
                         });
+                    // Pin and Blindside control and immunity are evaluated at contact. The
+                    // visible root must also be suppressed on an immune target.
+                    if matches!(skill, 0x319 | 0x781) && side == Side::Target && kind == 0 &&
+                        crate::hit_combos::handles(skill, effect) {
+                        continue;
+                    }
                     if effect_fx!=0 {
                         definition.status_fx.push((side,effect_fx,duration.clone(),known_stats));
+                    }
+                    // Only the reviewed effects on this skill have a resolved
+                    // marker or conditional child. Keep all other gates intact.
+                    if side == Side::Target && !has_stats && matches!(kind,5|6|0x806)
+                        && crate::hit_combos::handles(skill,effect) {
+                        continue;
                     }
                     let known_vital = match kind {
                         HEALTH | VIGOR => {
@@ -746,9 +810,35 @@ impl Runtime {
         }
         Ok(Self {
             definitions,
+            combos: BTreeMap::new(),
             skills: BTreeMap::new(),
-            players: BTreeMap::new(),
             last_now: 0,
+        })
+    }
+
+    // Racial starter attacks use encounter damage but share the skill book's
+    // individual DAT reset with ordinary special attacks. Shared recovery is
+    // a character quality (see Book), not a timer started by every cast.
+    fn recovery(&self, player: u64, skill: u32, now: u64) -> Result<u64, AbilityError> {
+        let definition = self.definitions.get(&skill).ok_or(AbilityError::Unsupported)?;
+        if let Some(&until) = self.skills.get(&(player, skill)) {
+            return Err(AbilityError::Cooldown {
+                remaining_ms: until - now,
+            });
+        }
+        if self.skills.len() >= MAX_SKILL_COOLDOWNS {
+            return Err(AbilityError::Capacity);
+        }
+        now.checked_add(definition.reset_ms).ok_or(AbilityError::Clock)
+    }
+
+    pub(crate) fn prepare_starter(&mut self, player: u64, skill: u32, now: u64)
+        -> Result<impl FnOnce() + '_, AbilityError>
+    {
+        self.expire(now)?;
+        let until = self.recovery(player, skill, now)?;
+        Ok(move || {
+            self.skills.insert((player, skill), until);
         })
     }
 
@@ -756,6 +846,10 @@ impl Runtime {
         self.definitions
             .get(&skill)
             .is_some_and(|d| !d.unresolved && d.travel.is_none())
+    }
+
+    pub(crate) fn clear_combos(&mut self, player: u64) {
+        self.combos.retain(|(owner,_),_| *owner != player);
     }
 
     pub fn supported(&self) -> usize {
@@ -795,14 +889,14 @@ impl Runtime {
                     "no executable active effect decoded (includes passives)"
                 };
                 *counts.entry(status).or_default() += 1;
-                if self.supports(id) && [1, 2, 4].contains(&race) {
+                if self.supports(id) && [1, 2, 4, 8, 16].contains(&race) {
                     playable += 1;
                 }
                 serde_json::json!({"skill": f[0], "record": f[1], "race": race, "status": status})
             })
             .collect();
         serde_json::json!({"data_profile": if crate::data_profile::unconverted_7230() {"7230"} else {"legions"},
-            "scope": "Includes single-target effects, selected-target areas for Explosion, Earthquake and Volley, and Sand Fiend. Other area shapes, multi-hit timing, combos, stacking categories and specialized statuses remain incomplete. Skill training and racial requirements still apply.",
+            "scope": "Includes single-target effects, five selected-target and nine caster-centered area skills, reviewed multi-hit schedules, 16 attempted-use and ten successful-hit damage links, the Phantom Blow team chain and Sand Fiend. Other area shapes, compound effects, stacking categories and specialized statuses remain incomplete. Skill training and racial requirements still apply.",
             "counts": counts, "playable_race_core_profiles": playable, "skills": rows})
     }
 
@@ -835,8 +929,8 @@ impl Runtime {
             return Err(AbilityError::Clock);
         }
         self.last_now = now;
+        self.combos.retain(|_, until| *until > now);
         self.skills.retain(|_, until| *until > now);
-        self.players.retain(|_, until| *until > now);
         Ok(())
     }
 
@@ -850,6 +944,21 @@ impl Runtime {
         book: &Book,
         state: &Progression,
         now: u64,
+    ) -> Result<PreparedCast<'a>, AbilityError> {
+        self.prepare_equipped(player, skill, aim, hands, book, state, now, Default::default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_equipped<'a>(
+        &'a mut self,
+        player: u64,
+        skill: u32,
+        aim: Aim,
+        hands: (Hand, Hand),
+        book: &Book,
+        state: &Progression,
+        now: u64,
+        equipment: crate::armor_magic::Bonuses,
     ) -> Result<PreparedCast<'a>, AbilityError> {
         let definition = self
             .definitions
@@ -866,7 +975,9 @@ impl Runtime {
         if !book.usable(skill) {
             return Err(AbilityError::NotLearned);
         }
-        let rank = book.get(skill).ok_or(AbilityError::NotLearned)?.rank;
+        // Worn bonuses modify the cast, never training, XP or prerequisites.
+        let rank = book.get(skill).ok_or(AbilityError::NotLearned)?.rank
+            .saturating_add(equipment.rank);
         if !state.valid() {
             return Err(AbilityError::InvalidProgression);
         }
@@ -888,7 +999,7 @@ impl Runtime {
                 required: definition.left,
             });
         }
-        let cost = definition.vigor.min(state.vigor);
+        let cost = equipment.cost(definition.vigor).min(state.vigor);
         let over = |side: Side, sign: f32| -> Vec<Over> {
             definition
                 .timed
@@ -914,6 +1025,8 @@ impl Runtime {
                 .filter(|b| b.side == side)
                 .map(|b| Regen {
                     effect: b.effect,
+                    // Match the minimum rank used by Table::at for newly trained skills.
+                    rank: rank.max(1),
                     health: if b.health.is_empty() {
                         1.0
                     } else {
@@ -1027,25 +1140,22 @@ impl Runtime {
             }
         }
         self.expire(now)?;
-        if let Some(&until) = self.skills.get(&(player, skill)) {
-            return Err(AbilityError::Cooldown {
-                remaining_ms: until - now,
-            });
+        if let Some(&(_, _, _, name)) = CHAINS.iter().find(|&&(_, _, next, _)| next == skill) {
+            if !self.combos.contains_key(&(player, skill)) {
+                return Err(AbilityError::RequiresOpener(name));
+            }
         }
-        if let Some(&until) = self.players.get(&player) {
-            return Err(AbilityError::GlobalCooldown {
-                remaining_ms: until - now,
-            });
+        let combo = definition.combo.as_ref().map(|(next, duration)| {
+            let window_ms = (1000.0 * duration.at(rank)).round() as u64;
+            (*next, now.saturating_add(window_ms))
+        });
+        if let Some((next, _)) = combo {
+            if self.combos.len() >= MAX_SKILL_COOLDOWNS && !self.combos.contains_key(&(player, next))
+                && !self.combos.contains_key(&(player, skill)) {
+                return Err(AbilityError::Capacity);
+            }
         }
-        if self.skills.len() >= MAX_SKILL_COOLDOWNS || self.players.len() >= MAX_PLAYER_COOLDOWNS {
-            return Err(AbilityError::Capacity);
-        }
-        let until = now
-            .checked_add(definition.reset_ms.max(GLOBAL_COOLDOWN_MS))
-            .ok_or(AbilityError::Clock)?;
-        let global_until = now
-            .checked_add(GLOBAL_COOLDOWN_MS)
-            .ok_or(AbilityError::Clock)?;
+        let until = self.recovery(player, skill, now)?;
         let mut commands = Vec::new();
         if !matches!(outcome, Outcome::Strike { .. }) && cost > 0 {
             commands.push(Command::SpendVigor(cost));
@@ -1106,7 +1216,7 @@ impl Runtime {
             },
             fx: if definition.weapon { 0 } else { definition.fx },
             until,
-            global_until,
+            combo,
             outcome,
             commands,
             previous: state.clone(),
@@ -1129,7 +1239,7 @@ pub struct PreparedCast<'a> {
     story: u32,
     fx: u32,
     until: u64,
-    global_until: u64,
+    combo: Option<(u32, u64)>,
     outcome: Outcome,
     commands: Vec<Command>,
     previous: Progression,
@@ -1152,6 +1262,29 @@ impl PreparedCast<'_> {
     }
     pub fn outcome(&self) -> &Outcome {
         &self.outcome
+    }
+    /// Project the validated attack into the encounter queue. Per-hit
+    /// conditions are deliberately resolved later, at actual contact.
+    pub(crate) fn encounter_strike(&self) -> Option<(u64, crate::encounters::Strike)> {
+        let Outcome::Strike { target, bonus, vigor_damage, weapon_damage, cost, range, burn } =
+            &self.outcome else { return None };
+        let (behavior, fx) = self.presentation();
+        Some((*target, crate::encounters::Strike {
+            skill: self.skill(),
+            bonus: *bonus,
+            vigor_damage: *vigor_damage,
+            weapon_damage: *weapon_damage,
+            cost: *cost,
+            range: *range,
+            behavior,
+            fx,
+            burn: burn.clone(),
+            ratings: self.other_ratings().map_or_else(Vec::new, |(_, effects)| effects.to_vec()),
+            status_fx: self.status_fx().iter()
+                .filter(|(who, _)| who == target)
+                .map(|(_, effect)| *effect)
+                .collect(),
+        }))
     }
     pub fn commands(&self) -> &[Command] {
         &self.commands
@@ -1198,13 +1331,34 @@ impl PreparedCast<'_> {
         self.runtime
             .skills
             .insert((self.player, self.skill), self.until);
-        self.runtime.players.insert(self.player, self.global_until);
+        // Commit after attack admission. A miss qualifies, but an invalid target,
+        // rejected hand requirement or dropped PreparedCast cannot advance a chain.
+        self.runtime.combos.remove(&(self.player, self.skill));
+        if let Some((next, until)) = self.combo {
+            self.runtime.combos.insert((self.player, next), until);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn racial_attack_recovery_is_committed_only_after_admission() {
+        let mut runtime = Runtime::load().unwrap();
+        for (player, id, delay) in [(10, 0x60, 5000), (20, 0xcf, 2000), (30, 0xb0, 1000)] {
+            let now = player * 1000;
+            drop(runtime.prepare_starter(player, id, now).unwrap());
+            runtime.prepare_starter(player, id, now).unwrap()();
+            // No cross-skill reset on a normal attack. The encounter still
+            // owns windup, flight and admission of queued attacks.
+            assert!(runtime.prepare_starter(player, 0x59, now+1).is_ok());
+            assert!(matches!(runtime.prepare_starter(player, id, now+delay-1),
+                Err(AbilityError::Cooldown { remaining_ms: 1 })));
+            assert!(runtime.prepare_starter(player, id, now+delay).is_ok());
+        }
+    }
 
     fn caster() -> (Progression, Book) {
         let state = Progression::default()
@@ -1304,6 +1458,41 @@ mod tests {
             // policy. Do not heal the caster on a missed/cancelled attack.
             assert!(!Runtime::parse(&unsupported,"pyrealium-skill-travel-v1\n").unwrap().supports(0x59));
         }
+    }
+
+    #[test]
+    fn worn_rank_and_vigor_modify_the_cast_without_training_a_skill() {
+        let (state, book) = caster();
+        let hands = (Hand::Implement(0x40000), Hand::Empty);
+        let mut runtime = Runtime::load().unwrap();
+        let trained = book.get(0x59).unwrap().rank;
+        let gear = crate::armor_magic::Bonuses {
+            rank: 2,
+            damage: 18,
+            vigor_reduction: 10,
+        };
+        assert!(matches!(
+            runtime.prepare_equipped(
+                1,
+                0x59,
+                Aim::Creature(2),
+                hands,
+                &Book::default(),
+                &state,
+                0,
+                gear
+            ),
+            Err(AbilityError::NotLearned)
+        ));
+        let cast = runtime
+            .prepare_equipped(1, 0x59, Aim::Creature(2), hands, &book, &state, 0, gear)
+            .unwrap();
+        let Outcome::Strike { bonus, cost, .. } = cast.outcome() else {
+            panic!()
+        };
+        assert!(*bonus > 3 && *bonus < 18); // Flat damage belongs to hit resolution.
+        assert_eq!(*cost, 22);
+        assert_eq!(book.get(0x59).unwrap().rank, trained);
     }
 
     #[test]
@@ -1542,8 +1731,8 @@ mod tests {
         assert_eq!(cast.regen_count(),3);
         let Outcome::Support { regen, target, .. }=cast.outcome() else {panic!("support")};
         assert_eq!(*target,2);
-        assert_eq!(regen,&vec![Regen {effect:0x70000002,health:1.5,vigor:1.0,duration_ms:1000},Regen {effect:0x70000003,health:1.0,vigor:2.0,duration_ms:2000}]);
-        assert_eq!(cast.caster_regen(),&[Regen {effect:0x70000004,health:3.0,vigor:1.0,duration_ms:3000}]);
+        assert_eq!(regen,&vec![Regen {rank:1,effect:0x70000002,health:1.5,vigor:1.0,duration_ms:1000},Regen {rank:1,effect:0x70000003,health:1.0,vigor:2.0,duration_ms:2000}]);
+        assert_eq!(cast.caster_regen(),&[Regen {rank:1,effect:0x70000004,health:3.0,vigor:1.0,duration_ms:3000}]);
         drop(cast);
         let cast=runtime.prepare(1,0x59,Aim::Own,(Hand::Empty,Hand::Empty),&book,&state,0).unwrap();
         let Outcome::Restore { regen, .. }=cast.outcome() else {panic!("self")};
@@ -1569,7 +1758,147 @@ mod tests {
             ),
             Err(AbilityError::Unsupported)
         ));
-        assert!(runtime.skills.is_empty() && runtime.players.is_empty());
+        assert!(runtime.skills.is_empty());
+    }
+
+    #[test]
+    fn lugian_chain_is_per_caster_timed_and_consumed_only_at_commit() {
+        let state = Progression::default()
+            .apply(&Command::AwardXp(5_000_000_000))
+            .unwrap();
+        let mut book = Book::default();
+        for id in [0x13f, 0x146, 0x147, 0x141, 0x143, 0x13e] {
+            book = book
+                .apply(crate::skills::Command::Train(id), &state, 2)
+                .unwrap();
+        }
+        let hands = (Hand::Implement(2), Hand::Implement(2));
+        let mut runtime = Runtime::load().unwrap();
+        let target = Aim::Creature(100);
+        let prepare = |r: &mut Runtime, who, id, now, accept| -> Result<(), AbilityError> {
+            let cast = r.prepare(who, id, target, hands, &book, &state, now)?;
+            if accept {
+                cast.commit();
+            }
+            Ok(())
+        };
+        prepare(&mut runtime, 1, 0x147, 0, false).unwrap();
+        assert_eq!(
+            prepare(&mut runtime, 1, 0x141, 1000, true),
+            Err(AbilityError::RequiresOpener("Flurry"))
+        );
+        prepare(&mut runtime, 1, 0x147, 1000, true).unwrap();
+        assert_eq!(
+            prepare(&mut runtime, 2, 0x141, 2100, true),
+            Err(AbilityError::RequiresOpener("Flurry"))
+        );
+        prepare(&mut runtime, 1, 0x141, 2100, false).unwrap();
+        prepare(&mut runtime, 1, 0x141, 2100, true).unwrap();
+        assert_eq!(
+            prepare(&mut runtime, 1, 0x141, 3200, true),
+            Err(AbilityError::RequiresOpener("Flurry"))
+        );
+        prepare(&mut runtime, 1, 0x143, 4000, true).unwrap();
+        prepare(&mut runtime, 1, 0x13e, 7000, true).unwrap();
+        assert!(runtime.combos.is_empty());
+        prepare(&mut runtime, 1, 0x147, 20000, true).unwrap();
+        assert_eq!(
+            prepare(&mut runtime, 1, 0x141, 25000, true),
+            Err(AbilityError::RequiresOpener("Flurry"))
+        );
+        prepare(&mut runtime, 1, 0x147, 40000, true).unwrap();
+        runtime.clear_combos(1);
+        assert_eq!(
+            prepare(&mut runtime, 1, 0x141, 42000, true),
+            Err(AbilityError::RequiresOpener("Flurry"))
+        );
+    }
+
+    #[test]
+    fn both_server_tables_resolve_the_reviewed_combo_windows() {
+        for (effects, travel) in [
+            (
+                include_str!("../content/skill-effects.tsv"),
+                include_str!("../content/skill-travel.tsv"),
+            ),
+            (
+                include_str!("../content/7230/skill-effects.tsv"),
+                include_str!("../content/7230/skill-travel.tsv"),
+            ),
+        ] {
+            let runtime = Runtime::parse(effects, travel).unwrap();
+            for &(opener, _, next, name) in CHAINS {
+                assert!(runtime.supports(opener), "unsupported opener {name}");
+                assert!(runtime.supports(next), "unsupported follow-up {next:x}");
+                let (id, time) = runtime.definitions[&opener].combo.as_ref().unwrap();
+                assert_eq!(*id, next);
+                assert!(time.at(1) >= 5.0);
+            }
+            for line in include_str!("../content/skill-sequences.tsv")
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.is_empty())
+            {
+                let columns: Vec<_> = line.split('\t').collect();
+                let id = u32::from_str_radix(columns[0], 16).unwrap();
+                let behavior = u32::from_str_radix(columns[3], 16).unwrap();
+                assert!(runtime.supports(id), "unsupported schedule {}", columns[5]);
+                assert_eq!(runtime.presentation(id).0, behavior, "{}", columns[5]);
+            }
+            let curve = &runtime.definitions[&0x147].combo.as_ref().unwrap().1;
+            assert_eq!((curve.at(1), curve.at(50)), (5.0, 20.0));
+            assert!(
+                !runtime.supports(0x90),
+                "Bash still has an unhandled status"
+            );
+        }
+    }
+
+    #[test]
+    fn reviewed_area_skills_have_executable_impacts_in_both_server_tables() {
+        for (effects, travel) in [
+            (include_str!("../content/skill-effects.tsv"), include_str!("../content/skill-travel.tsv")),
+            (include_str!("../content/7230/skill-effects.tsv"), include_str!("../content/7230/skill-travel.tsv")),
+        ] {
+            let runtime = Runtime::parse(effects, travel).unwrap();
+            for skill in [0x57, 0x105, 0x114, 0x29b, 0x31d, 0xe8, 0x116, 0x19b, 0x2cf] {
+                assert!(runtime.supports(skill), "area skill {skill:x}");
+                let def = &runtime.definitions[&skill];
+                assert!(def.harmful() && def.targets & MONSTER != 0 && def.damage.at(1) > 0.0);
+            }
+            assert_eq!(runtime.definitions[&0x116].vigor_effect.at(1), -30.0);
+            let burn = &runtime.definitions[&0x29b].timed[0];
+            assert_eq!((burn.values.at(1), burn.duration.at(1), burn.period_ms), (-2.0, 15.0, 1000));
+        }
+    }
+
+    #[test]
+    fn player_aura_paths_supply_each_child_on_both_profiles() {
+        for (effects, travel) in [
+            (include_str!("../content/skill-effects.tsv"), include_str!("../content/skill-travel.tsv")),
+            (include_str!("../content/7230/skill-effects.tsv"), include_str!("../content/7230/skill-travel.tsv")),
+        ] {
+            let runtime = Runtime::parse(effects, travel).unwrap();
+            for line in include_str!("../content/buff-auras.tsv").lines().skip(1) {
+                let skill = u32::from_str_radix(line.split_whitespace().next().unwrap(), 16).unwrap();
+                let def = &runtime.definitions[&skill];
+                let mut expected = crate::buff_priority::aura(skill).unwrap().children.clone();
+                expected.sort();
+                for rank in [1, 50] {
+                    let mut ids = Vec::new();
+                    for r in def.ratings_for(Side::Own, rank) {
+                        assert_eq!(r.duration_ms, 180_000);
+                        ids.push(r.effect);
+                    }
+                    for r in def.buffs.iter().filter(|b| b.side == Side::Own) {
+                        assert_eq!(r.duration.at(rank), 180.);
+                        ids.push(r.effect);
+                    }
+                    ids.sort();
+                    ids.dedup();
+                    assert_eq!(ids, expected, "skill {skill:x} at rank {rank}");
+                }
+            }
+        }
     }
 
     #[test]

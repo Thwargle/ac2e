@@ -1,4 +1,6 @@
 #include "AC2MotionData.h"
+#include "AC2SkillData.h"
+#include "Misc/FileHelper.h"
 #include "AC2Locomotion.h"
 #include "AC2LoginUI.h"
 #include "AC2Projectile.h"
@@ -24,6 +26,78 @@ bool FAC2SupportCastStanceTest::RunTest(const FString&)
     TestEqual(TEXT("Ease Suffering has no peace combo"),Behavior.Key(AC2Motion::Ground,AC2Motion::Peace,0x410000c2),0u);
     for(const uint32 Mode:{0x4100000au,0x4100000fu,0x41000010u,0x41000011u})
         TestTrue(*FString::Printf(TEXT("Native heal combo in weapon stance %08X"),Mode),Behavior.Key(AC2Motion::Ground,Mode,0x410000c2)!=0);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2SkillTimingTest,"AC2.Data.SkillTiming",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2SkillTimingTest::RunTest(const FString&)
+{
+    const FString Directory=AC2::ResolveDatDirectory(TEXT(""));
+    FAC2DatArchive Portal;FString Error;TArray<uint8> Bytes;FAC2BehaviorData Table;
+    FAC2SkillData Skills;
+    TArray<FString> Lines;
+    const FString File=FPaths::ProjectDir()/TEXT("../AC2E/emulator/content/skill-sequences.tsv");
+    if(!FFileHelper::LoadFileToStringArray(Lines,*File) || !Skills.Open(Directory) ||
+       !Portal.Open(Directory/TEXT("portal.dat"),1,Error) ||
+       !Portal.Read(0x44000001,Bytes,Error) || !Table.Decode(0x44000001,Bytes))
+    {
+        AddError(TEXT("Cannot load skill sequence inputs: ")+File+TEXT(" ")+Error);
+        return false;
+    }
+    // The two installations use different Slithering Flames entity IDs.
+    // On Icefire, Soft Flesh has two strikes sharing a single marker.
+    const auto Flame=Skills.Missile(0x65,1);
+    if(!Flame)return false;
+    const bool Later=Flame->Entity==0x470004c2;
+    if(Later)
+    {
+        TArray<FString> Extra;
+        if(!FFileHelper::LoadFileToStringArray(Extra,*(FPaths::GetPath(File)/TEXT("7230/skill-sequences.tsv"))))return false;
+        Lines.Append(Extra);
+    }
+    else if(!TestTrue(TEXT("Legions Soft Flesh uses one hit"),Skills.Hook(0x2e5,0).IsSet() && !Skills.Hook(0x2e5,1)))return false;
+    // Empyrean and Drudge body map IDs differ between catalog revisions.
+    TArray<FString> Team;
+    const FString TeamFile=FPaths::GetPath(File)/(Later?TEXT("7230/team-sequences.tsv"):TEXT("team-sequences.tsv"));
+    if(!FFileHelper::LoadFileToStringArray(Team,*TeamFile))return false;
+    Lines.Append(Team);
+    int32 Count=0,Checked=0;
+    for(const FString& Line:Lines)
+    {
+        if(Line.IsEmpty() || Line.StartsWith(TEXT("#")))continue;
+        TArray<FString> Fields;
+        if(Line.ParseIntoArray(Fields,TEXT("\t"),false)!=6)return false;
+        const uint32 Id=FParse::HexNumber(*Fields[0]),Behavior=FParse::HexNumber(*Fields[3]);
+        ++Count;
+        for(int32 Rig=1;Rig<=2;++Rig)
+        {
+            FAC2AnimatorInput Input;Input.Element=AC2Motion::Ground;
+            Input.Mode=Behavior==0x410000f2||Behavior==0x4100007a?0x41000010:
+                Behavior==0x410000b7?0x41000011:AC2Motion::Melee;
+            const uint32 Key=Table.Key(Input.Element,Input.Mode,Behavior);
+            const uint32 Map=0x03000000+FParse::HexNumber(*Fields[Rig]);
+            auto Graph=Key?FAC2Animator::Load(Portal,Map,Key):nullptr;
+            const auto* Clip=Graph?Graph->DominantClip(Input):nullptr;
+            if(!TestNotNull(Fields[5]+TEXT(" primary animation ")+Fields[Rig],Clip))continue;
+            // StoryManager counts animation triggers from one and flushes
+            // outstanding hooks on behavior completion. Hook zero is setup.
+            TArray<FString> Observed;
+            for(uint32 Index=0;Index<64;++Index)
+            {
+                auto Hook=Skills.Hook(Id,Index);
+                if(!Hook)break;
+                const uint32 Marker=Hook->AnimationHook;
+                if(!Marker)continue;
+                const float Phase=Marker<=uint32(Clip->StoryTriggers.Num())?Clip->StoryTriggers[Marker-1]:1.f;
+                const int32 Ms=FMath::RoundToInt(Phase*Graph->Period(Input)*1000);
+                Observed.Add(FString::Printf(TEXT("%u:%u:%d:%g"),Index,Marker,Ms,Hook->Missile.Speed));
+                ++Checked;
+            }
+            TestEqual(Fields[5]+TEXT(" attack hooks on rig ")+Fields[Rig],FString::Join(Observed,TEXT(",")),Fields[4]);
+        }
+    }
+    TestEqual(TEXT("Reviewed skills"),Count,Later?28:27);
+    TestEqual(TEXT("Reviewed damage hooks on both rigs"),Checked,Later?164:160);
     return true;
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2MotionTest,"AC2.Data.NativeControllerTables",
@@ -53,6 +127,22 @@ bool FAC2MotionTest::RunTest(const FString&)
     TestTrue(TEXT("Locomotion uses the authored half-second ramp"),FMath::IsNearlyEqual(Behavior.Ramp(AC2Motion::Move),.5f));
     TestTrue(TEXT("Idle uses the authored stop ramp"),FMath::IsNearlyEqual(Behavior.Ramp(0x40000002),.3f));
     TestEqual(TEXT("Missing mode transition has native zero ramp"),Behavior.ModeRamp(0,0,0,0),0.f);
+    const auto State=FAC2BehaviorData::State;
+    const auto Ground=State(AC2Motion::Ground,AC2Motion::Peace),Water=State(AC2Motion::Water,AC2Motion::Peace);
+    const auto* Enter=Behavior.Transition(Ground,Water);
+    const auto* Leave=Behavior.Transition(Water,Ground);
+    TestTrue(TEXT("Water entry and exit use different authored cues"),Enter && Leave && Enter->Effect==0x810000e1 && Leave->Effect==0x810000e2);
+    TestEqual(TEXT("Direct edge wins over longer path"),Behavior.NextMode(Ground,Water),Water);
+    const auto Armed=State(AC2Motion::Ground,AC2Motion::Melee),Middle=State(AC2Motion::Ground,AC2Motion::Monster);
+    FAC2BehaviorData RouteTest;RouteTest.ModePaths.Add(Ground,TArray<uint64>{Water,Middle});
+    RouteTest.ModePaths.Add(Water,TArray<uint64>{Armed});RouteTest.ModePaths.Add(Middle,TArray<uint64>{Ground,Armed});
+    TestEqual(TEXT("Ground stance path never detours through water"),RouteTest.NextMode(Ground,Armed),Middle);
+    TestEqual(TEXT("Unreachable states fall back to requested mode"),RouteTest.NextMode(Water,Ground),Ground);
+    FAC2BehaviorData Openable;TArray<uint8> ChestBytes;
+    TestTrue(TEXT("Openable behavior table"),Portal.Read(0x44000000,ChestBytes,Error) && Openable.Decode(0x44000000,ChestBytes));
+    const auto Open=State(AC2Motion::Ground,0x41000002),Closed=State(AC2Motion::Ground,0x41000003);
+    const auto* Closing=Openable.Transition(Open,Closed);
+    TestTrue(TEXT("Closing uses the authored close key"),Closing && Closing->Behavior==0x41000006);
     TestTrue(TEXT("Attack takes priority over damage; death overrides both"),
         Behavior.Layer(AC2Motion::Ground,AC2Motion::Melee,AC2Motion::Hit)<Behavior.Layer(AC2Motion::Ground,AC2Motion::Melee,AC2Motion::Attack) &&
         Behavior.Layer(AC2Motion::Ground,AC2Motion::Melee,AC2Motion::Attack)<Behavior.Layer(AC2Motion::Ground,AC2Motion::Dead,AC2Motion::Death));
@@ -101,6 +191,41 @@ bool FAC2LoginEndpointTest::RunTest(const FString&)
     TestFalse(TEXT("No argument injection"),SAC2LoginUI::ValidEndpoint(TEXT("https://example.com\" -other")));
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2NativeImpulseTest,"AC2.Data.NativeImpulseTriggers",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2NativeImpulseTest::RunTest(const FString&)
+{
+    FAC2DatArchive Portal;FString Error;TArray<FAC2DatEntry> Entries;
+    if(!Portal.Open(AC2::ResolveDatDirectory(TEXT(""))/TEXT("portal.dat"),1,Error) ||
+       !Portal.Enumerate(Entries,Error))return false;
+    int32 Jumps=0,Vectors=0;
+    for(const auto& Entry:Entries)
+    {
+        if(Entry.Id>>24!=5)continue;
+        TArray<uint8> Data;
+        if(!Portal.Read(Entry.Id,Data,Error))return false;
+        FAC2Animation Clip;
+        if(!Clip.Decode(Entry.Id,Data))continue; // Other records are animation graphs.
+        for(const auto& Cue:Clip.Impulses)
+        {
+            if(Cue.Jump)++Jumps;else ++Vectors;
+            TestTrue(TEXT("Authored marker fires only at crossing"),
+                Cue.Crossed(0,Cue.Phase) && !Cue.Crossed(Cue.Phase,1) && !Cue.Crossed(0,0));
+        }
+    }
+    TestEqual(TEXT("Native jump cues"),Jumps,7);
+    TestEqual(TEXT("No authored vector impulses on the installed clips"),Vectors,0);
+    const uint32 Words[]={0x57000001,0,2,0,0x3f800000,0x40000000,0x40400000,7,0x3e800000,1,0,0x3f000000,0x3f800000};
+    const auto Raw=MakeArrayView(reinterpret_cast<const uint8*>(Words),sizeof(Words));
+    FAC2FXScript Script;
+    TestTrue(TEXT("Variable-width script impulse records"),Script.Decode(Words[0],Raw) &&
+        Script.Impulses.Num()==2 && Script.Impulses[0].Number==7 &&
+        Script.Impulses[0].Velocity==FVector(1,2,3) && Script.Impulses[1].Jump &&
+        Script.Impulses[1].Phase==.5f);
+    TestFalse(TEXT("Truncated impulse data is rejected"),Script.Decode(Words[0],Raw.Left(26)));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2AnimationFXTest,"AC2.Data.NativeAnimationFXTriggers",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2AnimationFXTest::RunTest(const FString&)

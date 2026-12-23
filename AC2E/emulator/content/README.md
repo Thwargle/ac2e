@@ -146,9 +146,9 @@ continues to use only the table-derived placements.
 
 ## Racial Shelter content
 
-`starter-areas-v1.json` describes the Human, Tumerok and Lugian Shelter routes.
-`tools/author_starters.py` generates 62 additional actors in `starter-world-v1.tsv`,
-seven travel routes in `starter-routes-v1.tsv`, and the hashes consumed during
+`starter-areas-v1.json` describes the Human, Tumerok and Lugian Shelter routes
+and the Empyrean tower and vault. `tools/author_starters.py` generates 80 actors in
+`starter-world-v1.tsv`, 12 travel routes in `starter-routes-v1.tsv` and the hashes consumed during
 content preparation. Starting the server through the launcher regenerates the
 prepared manifest. A running server loads new placements on restart.
 
@@ -163,7 +163,7 @@ and two generic exits are confined to a dedicated legacy test fixture.
 Straw Drudges have 25,000 health and can be struck for practice without
 retaliating, as described in the [retail strategy guide](https://catalogimages.wiley.com/images/db/pdf/0782141641.excerpt.pdf#page=6).
 
-All three races can progress from the Guard through the Lieutenant and Sentry,
+The original three races can progress from the Guard through the Lieutenant and Sentry,
 recover the Digger's tool for the Scout, obtain the Sentinel's glyph, enter the
 Menhir Vault, speak with the Advance Scout, and use the shard to see the Menhir
 history and travel to their racial overworld destination.
@@ -178,8 +178,24 @@ and relogin over the real protocol. `AC2.Data.StarterClearance` separately tests
 forward and reverse routes against loaded native geometry using the largest
 supported body capsule for each race. See the
 [starter audit](../../../Docs/NATIVE_GAMEPLAY_PASS.md#racial-shelter-routes-and-dungeon-traversal--2026-11-02)
-for reconstruction limits and the Tumerok stair repair. Server character creation
-currently supports Human, Lugian and Tumerok.
+for reconstruction limits and the Tumerok stair repair. AC2E also accepts both
+sexes for Empyrean and Drudge. Drudges have an outdoor start in 6DB9.
+
+The Empyrean section includes the recorded 03D8 entrance, the Servitors,
+Training Stones, a Straw Drudge, two Olthoi encounters and the vault.
+The entrance stones and skull reuse their audited capture IDs to prevent
+duplicate placements in the launcher manifest. The skull's approach is
+a floor point within use range of its elevated pivot. The security portal
+uses the recorded arrival in 03D80225. The return route, later placements
+and final Arwic landing are reconstructed. See the
+[quest evidence](../../../Docs/DAT_COMPATIBILITY_REVIEW.md#empyrean-servitors-and-vault-of-the-sundering)
+for details.
+
+`Network/test_expansion_characters.py` covers Quick Exit and saved training.
+`Network/test_sundering.py` covers both hand-ins, the two-way tower portal,
+glyph admission, shard departure and recovery after restarts. Both tests
+use disposable stores. `AC2.Data.StarterClearance` checks walking paths
+against the loaded rooms for each supported client profile.
 
 ## Regional wilderness population (2026-10-31)
 
@@ -705,7 +721,7 @@ distinct, level-eligible items from those samples. Captured uncut gems (24),
 rings and talismans (10), and shields (11) can fill ordinary slots on the
 creatures observed to drop them. Their DAT identity, equipment slots and
 use restrictions distinguish them from quest items such as Amulet of Seeking.
-These counts refer to base items; their randomized enchantments are unknown.
+These counts refer to base items. See [sampled armor effects](../docs/cavendo.md#observed-armor).
 Only supported equipment and restoratives
 can fill remaining slots from the common pool. Undocumented profiles without
 an encounter or native quantity do not generate substitute items.
@@ -717,7 +733,7 @@ seen with contents, so they cannot establish the chance of an empty corpse
 or the overall drop rate. For encounter templates without native quantity
 overrides AC2E gives an observed slot a 35% chance, then rolls independent
 70% and 25% chances for additional generic slots. Retail probabilities,
-randomized affixes and unobserved tables remain unknown.
+other randomized affixes and unobserved tables remain unknown.
 The separate `native-trophies.json` now provides explicit installed-DAT trophy
 probabilities: matching trophies are removed from observed bundles and rolled
 with their native slot rates. Generic treasure weights remain unrecovered.
@@ -838,14 +854,14 @@ limits, regeneration commands and immutable journal-version requirements.
 
 `exploration-content-v1.json` implements the three regional Obelisk Search
 conversations and the Find the Arwic Mines Overseer referral using native
-quest/entity IDs and recovered journal text. Guide XP, deadlines and cooldowns
-are recorded as reconstruction policy. Versioned `q9` journal events preserve
-ordered visits, return-to-Explorer rewards and referral completion across restart.
+quest/entity IDs and recovered journal text. New `q10` records scale the
+search XP at turn-in. Earlier `q9` records retain the original flat award.
+The 7230 world uses the four recorded 2017 Esper locations. Legions keeps
+the earlier route with an inferred final stop in Millstone.
 
 `exploration-world-v1.tsv` adds nine stationary obelisks near the recovered
-ringway directions; it adds no NPC copies. These placements are inferred and
-native-ground checked, with hashes and zero rejected locations in the matching
-report. `prepare_content.py` requires that evidence and installed visual/cell
+Ringway portals without adding NPC copies. AC2E checks the original
+manifest before applying the four 7230 substitutions at load time. `prepare_content.py` requires that evidence and installed visual/cell
 compatibility before including them. The authoring script refuses to overwrite
 an existing policy version; changed reward/state semantics require a new version.
 
@@ -862,19 +878,19 @@ conversation/restart test.
 
 ## Native skill effects
 
-`skill-effects.tsv` imports 1,602 use records from the installed Legions DATs.
+`skill-effects.tsv` imports 1,766 use records from the installed Legions DATs.
 `skill-effects.report.json` fingerprints the source skill/effect records and
-records 325 withheld catalog entries (320 short roots and five ambiguous curves).
+records 346 withheld catalog entries (341 short roots and five ambiguous curves).
 The importer checks the native object graph and typed list fields; instant
 health/vigor values use field 36, and periodic values use field 38 in this build.
 Scalar values must not be interpreted as references to graph object zero.
 The server verifies the source hashes before admitting this profile.
 
-`skill-runtime.report.json` inventories all 1,927 catalog entries. Currently 580
-have executable core effects, including **236 racial profiles** (some already
+`skill-runtime.report.json` inventories all 2,112 catalog entries. Currently 677
+have executable core effects, including **330 racial profiles** (some already
 used by starter attacks), and nine shared passive masteries are implemented.
 These counts do not waive training, race, level, prerequisites or equipment
-requirements. The remaining entries include passives, 431 profiles needing
+requirements. The remaining entries include passives, 437 profiles needing
 specialized handlers and 29 recalls needing destination/entitlement handling.
 The existing bound-lifestone recall retains its separate implementation.
 
@@ -898,12 +914,92 @@ replicated to observers, selection vitals and examination, restored on evade/res
 cause death or loot when it reaches zero. Creature spell AI and native ability
 costs remain unfinished; ordinary creature melee attacks still cost no vigor.
 
-This is **core single-target execution**, not complete retail spell behavior.
-Area selection, multi-hit timing, combos, summons, status handlers, retail effect
-stacking categories and persistence of timed buffs remain unfinished. Compound
+### Multi-hit attacks and combos
+
+`skill-sequences.tsv` lists 76 damage hooks across 25 skills. The separate
+`7230/skill-sequences.tsv` adds two simultaneous Soft Flesh hooks for a total
+of 78 across 26 skills on that profile. Run UE's
+`AC2.Data.SkillTiming` with each DAT directory to check the skill hook index,
+animation marker, elapsed milliseconds and missile speed on both character
+rigs. A zero marker in these skills is setup. Duplicate nonzero markers
+represent separate impacts. The encounter clock uses absolute offsets from
+one swing, so a delayed tick cannot push every later hit back. Release and
+arrival are separate for missiles. The 100–4,000 ms flight limits are AC2E
+policy. The first impact pays vigor once, even on a miss. Interrupted
+sequences cannot continue against a new target or a respawned victim.
+
+The 16 entries in `abilities::CHAINS` identify the opener, its timed self
+effect and the next allowed skill. Admission consumes the previous window
+and grants the next one. A rejected cast does neither. The duration comes
+from the current rank in the server's effect catalog. Death and a new
+session clear the windows. The Human positional bonuses use four 90-degree
+sectors around the victim. The sector boundaries and rounding are AC2E
+choices. The Lugian Flurry chain treats armor as 30% lower. Devastate
+leaves its bonus outside armor mitigation.
+
+The ten damage links in `hit-combos.json` and `7230/hit-combos.json` use timed
+marks on the victim. The next skill can be used on an unmarked creature.
+On a landed primary strike the server evaluates the matching child, adds
+its direct health damage after armor, and commits new marks only after the
+reward and vigor transaction succeeds. A cast-wide effect applies once on
+the first hit that lands. A hook-specific effect applies only on its assigned
+hit. Legions assigns Soft Flesh's conditional to the cast. The 7230 data
+assigns it to the second impact at 704 ms. Periodic damage cannot grant
+marks. AC2E keeps a separate mark per caster, creature and class until
+expiry or a lifecycle change. Reuse during that window and the order of
+mitigation are server policies.
+
+Pin, Localized Destruction and Phantom Blow use team marks on the same
+victim. Localized Destruction checks each affected creature independently
+within 10 m of the caster. Pin's five-second root immunity does not block
+the team mark. Phantom Blow sets up Triumphant Shout without forcing
+retaliation. On an eligible target Legions grants a further ten-second
+mark. The 7230 compound instead applies an immediate hit, 30 one-second
+damage ticks and a 2.5-second window with zero movement and attack speed
+and 26% higher kill XP. The bonus applies once before fellowship sharing.
+See `Docs/DAT_COMPATIBILITY_REVIEW.md` for the stat identification and
+server policy on lethal contact.
+
+Precision Targeting followed by Orb Volley and Blindside followed by
+Sneaky Assault provide the other two Phantom Blow conditions. Each team
+mark requires a successful hit on the same victim before expiry. The
+`team-sequences.tsv` files cover both hits of each follow-up on each
+release's native rigs. Orb Volley and Blindside require Empyrean. Sneaky
+Assault requires Drudge. All three skills use normal racial training.
+The hit importer independently checks the action fields and release data.
+The encounter test creates characters, grants starter kits, awards XP and
+trains the full prerequisites through the store. It reopens the journal
+before casting with the saved books and held gear. The test supplies the
+additional shield and second sword. Sneaky Assault's separate self marker
+`2FFC` has no implemented follow-up in this chain.
+
+Set `AC2_TEST_LEGIONS_PORTAL` and `AC2_TEST_7230_PORTAL` to the corresponding
+server portal.dat paths to include native creation packets, entry collision
+and item metadata assertions. Run `Network/test_expansion_characters.py`
+with `AC2_TEST_SERVER` pointing at the built server and `AC2_DAT_DIRECTORY`
+pointing at the server DAT directory. Use `--later --client-data PATH`
+with the 7230 server archive and a separate Icefire client snapshot.
+The test connects only to localhost, creates five characters and checks
+training, invested skill XP and equipment through two server restarts.
+
+Expel uses the field-36 impulse curve from `70000862`. A launch preserves
+the three-dimensional direction and uses the victim's air movement limits.
+The server checks the body, occupancy and a supported landing path, then
+sends native position samples through contact. Set `AC2_TEST_GAME_DATA`
+to a DAT directory to run the ground, flight and mid-air death tests in
+the Shelter.
+
+Run `python AC2E/emulator/tools/import_hit_combos.py GAME_DATA OUTPUT`
+against each server archive to regenerate its table. Use `--icefire` with
+an Icefire client snapshot for comparison only. Each import checks the
+opener's class against the conditional child. The tables pin 93 records
+for Legions and 96 for 7230. The Icefire comparison also covers 96.
+
+Other area shapes, compound combo branches, summons, status handlers, retail
+effect stacking categories and persistence of timed buffs remain unfinished. Compound
 effects with unsupported required components or incompatible timer layouts are
 withheld. Generic rank damage is added to the existing authored encounter damage;
-spell release timing, creature ratings and the 75%-at-equal-rating hit curve
+fallback release timing, creature ratings and the 75%-at-equal-rating hit curve
 (bounded to 5–95%) are AC2E policy. Shared mastery attack/defense formulas come
 from the recovered 2012 Pyreal `Player.cs`, but that does not verify current retail
 balance. Timed effects are bounded runtime state; health, vigor costs and rewards
@@ -933,23 +1029,23 @@ preservation of rolled armor/level through inventory pickup over real UDP.
 
 ### Arwic Mines lesson
 
-Speak to the existing **Arwic Mines Overseer at 44.0N, 6.1W**. Enter the
+Speak to the existing **Arwic Mines Overseer at 44.0N, 6.4W**. Enter the
 **New Arwic Mines at 45.6N, 2.6W**, defeat a Drudge Outcast and loot its Crude
-Flat Hammer. Return in peace stance with the hammer in your backpack; double-click
-the Overseer or use the hammer on him. You keep the hammer and receive 20 Iron
+Flat Hammer. Return in peace stance with the hammer in your backpack.
+Double-click the Overseer or use the hammer on him. You keep the hammer and receive 20 Iron
 plus the special **Arwic Mines Short Sword** recipe under Skills → Craft → Quest
 Recipes. Craft it from 20 Iron without a forge, skill rank or gold cost, then
-return it the same way for 150 XP, an Arwic Outlands Glyph and The Shaper's Guide.
+drag it to the Overseer for up to 150 XP, The Shaper's Guide and an Arwic Outlands Glyph.
 Double-click the book to read each of its 15 recovered pages in chat.
 
 `arwic-mines-v1.json` pins the native four-phase journal text, recipe/item
-identities, quality fingerprints, book pages and guide evidence. The learned
-recipe persists and is rejected by validation/execution before the lesson.
-Versioned `m1` transactions save progression, ingredients, output and rewards
-together, including journal replay and compaction. Split Iron stacks are
-accepted; insufficient space, stale ingredient IDs and duplicate turn-ins cannot
-consume materials or duplicate rewards. The lesson repeats after 20 hours; a
-retained hammer can be reused. Existing `q9` referral journal semantics stay frozen.
+identities, quality fingerprints, book pages and guide evidence. The recipe
+survives a restart and is withdrawn on hand-in. New `m3` transactions save
+the two item IDs, recipe, scaled XP, quest points and untimed Miller referral
+together. Legacy `m1` and `m2` rows replay the previous allocation order and
+entitlements. Split Iron stacks are accepted. AC2E checks space and item
+ownership before granting rewards. The lesson repeats after 20 hours and
+the player can reuse the hammer.
 
 `arwic-mines-world-v1.tsv` adds four Outcasts and two Edge Beetles in six
 collision-checked interior rooms in `7cb9`. Two additional capture anchors
@@ -1076,11 +1172,17 @@ are intentionally explicit so later recovery can replace them:
 - Spellbinding Practice and component recipes work. AC2E also supports a
   workshop infusion for crafted weapons and body armor. At a spellbinding workshop,
   examine the equipment in your backpack and type `@bind`. A Good Luck Charm
-  adds three weapon damage or armor points. Use `@extract` at the workshop
+  adds three weapon damage or armor points. Drudge armor requires
+  [Clackety's extraction recipes](../docs/cavendo.md) on 7230. For other
+  eligible equipment, use `@extract` at the workshop
   to destroy the infused equipment and store its bonus in a Totem. Use the Totem
   on an uninfused piece of the same category, or examine it and type `@transfer`.
-  Applying a totem consumes it and works away from the workshop. These are AC2E
-  infusions. Random retail enchantments and harmonic stones need separate handlers.
+  Applying a Totem consumes it and works away from the workshop. Armor with
+  an open slot can take a distinct second enchantment. All five armor rating effects
+  and 16 compound enchantments retain their spellcraft ranks. A compound
+  effect stays together on a single Totem. See the [armor sample and
+  extraction rules](../docs/cavendo.md#observed-armor) for estimates and
+  limitations. Harmonic stones still need separate handling.
 - `@area on` shares half of an eligible direct heal or vigor restoration with
   up to three other injured fellowship members within six meters of the target.
   It applies only to the instant portion of a targeted support skill. `@area off`
@@ -1293,56 +1395,52 @@ whole-quest timed state and final rewards remain incomplete.
 
 This continues the starter route after the Arwic lesson:
 
-1. After returning the Arwic Mines Short Sword, speak again to the Overseer at
-   **44.0N, 6.1W** for **Find the Miller of Kehan**. Reach the Miller at
-   **42.5N, 11.2E** within 48 hours for 30 XP. The windmill task can also be
+1. Returning the Arwic Mines Short Sword starts **Find the Miller of Kehan**.
+   Reach the Miller at **42.6N, 11.2E** for 30 XP. Older standalone referrals
+   retain their 48-hour limit. The windmill task can also be
    started directly at the Miller without this optional referral.
-2. The Miller gives **The Miller's Map** and starts the 24-hour windmill task.
-   Use the map for coordinates, travel south of Kehan to approximately
-   **40.4N, 11.9E**, and use it within the native 70-metre radius to reveal your
-   Stone Quarry. Craft a **Rock Hammer** under Skills → Craft → Starter Tools;
-   its current native recipe requires 13 Iron and a nearby crafting workshop.
-3. Select the quarry and use the Rock Hammer. The native mine permits three
-   harvests, with a base yield of 25 Stone and 15% variance. Tool wear and
-   deposit ownership use the existing gathering system.
-4. Return to the Miller, select her and double-click Stone in your bag. The
-   trade spends **one Stone**, preserves the rest of the stack and gives a
-   **Massive Gear**. Merely speaking does not spend materials. Hand-ins require
-   a living player in peace stance within four metres.
-5. At the **Windmill near 47.0N, 11.5E**, select the gear receiver named
-   Windmill and use the Massive Gear. Return to the Miller for **200 XP and
-   one Lost Wish Glyph**, then follow **Find the Esper Reaches Warder** to
-   the existing Esper Warder at **37.5N, 19.9W** in Millstone.
+2. Accept the level 6 windmill task. You have 24 hours. On Legions the
+   Miller gives you **The Miller's Map**. On Icefire, craft **Starter Stone
+   Surveyor's Map of Osteth** with no ingredients. Ask again if your client
+   lacks the recipe or you lost an unused map.
+3. Drag the unused map onto the Miller for a portal partway to the quarry.
+   You keep the map. Double-click it to check your destination. South of
+   Kehan near **40.4N, 11.9E**, use it within 70 metres of the site to
+   reveal your Stone Quarry. You can also travel there on foot.
+4. Craft a **Rock Hammer** under Skills → Craft → Starter Tools at a workshop.
+   Carry it in your backpack and use the quarry. It allows three harvests
+   with a base yield of 25 Stone and 15% variance.
+5. Return to the Miller and drag Stone onto her or select her and double-click
+   the Stone. AC2 Unreal offers **one Stone**. A client explicitly giving
+   a whole stack transfers it all. Make space for the **Massive Gear** if
+   keeping a partial stack. Stand within four metres in peace stance.
+6. Give the gear to the **Windmill near 46.9N, 11.5E**. Return to the Miller
+   for 200 base XP, 150 quest points, a Lost Wish Glyph and Renewed Focus.
+   You have 48 hours to meet the **Esper Warder at 37.5N, 19.9W** in
+   Millstone. The same conversation starts the level 7 Camp task.
 
 `windmill-v1.json` pins the native map, gear and glyph quality records, the fixed
 map destination, recovered journal fields and retained wiki references. The
 server uses authored guidance for the current controls. The existing Miller
-and Warder placements are retained. `windmill-world-v1.tsv` adds one missing
-`GearWindmillKehan` receiver at the guide's coarse windmill location, grounded
-against the native terrain/collision. Its position is reconstructed, not a
-captured retail coordinate; the report and manifest hashes are checked by
-`Network/prepare_content.py` before inclusion.
+and Warder placements are retained. The receiver in `windmill-world-v1.tsv`
+shares the exact pivot of the rotor and building in cell `8EBB000B`.
+Two recorded approach points pass native collision checks. The player
+can give the gear from within seven metres of the pivot.
 
-The `w1` durable transaction records quest phases, survey ownership, all item
-changes and XP together. Quarry charges and tool wear use the profession
-journal. Reconnects and compaction preserve both. Expired tasks replace their
-old map/gear and survey jobs; lost maps or gears can be recovered from the
-Miller without duplicating a live deposit or resetting the original deadline.
-Full backpacks, wrong items, invalid ownership and repeated consumed identities
-fail before anything is spent. The windmill repeats 20 hours after completion;
-the Miller referral can repeat after another Arwic completion and its own
-20-hour cooldown. Visiting the Esper Warder completes the referral without XP.
+New `w2` records store the action and replay the quest, grant, profession
+and XP changes together. Existing `w1` history keeps its older split and
+referral rules. A partial gift keeps the original Stone ID and slot. Giving
+every unit frees a slot for the gear. Expiry replaces stale maps and gear
+without resetting an active deadline. The windmill has a 20-hour cooldown.
 
-The guide overview awards 200 XP, while its transcript says 150; this version
-uses the overview. An older Miller Quest page says zero XP, while Find the
-Miller of Kehan says 30; this version uses the latter. These conflicts are
-recorded in the manifest. Coordinate guidance replaces the retail hot/cold
-survey messages. The Miller grants Renewed Focus for three hours. In both
-installed DATs, its stat modifier references maximum vigor (0x40108) and
-its magnitude table (field 36) contains +40. The guides give +10.
-The repaired windmill animation and the Lost Wish/Esper vault chains
-remain incomplete. Esper's weapon lesson is implemented below.
-Receiving a glyph does not implement its vault progression.
+The January 2017 packet amounts settle the conflicting guide figures for
+30 and 200 XP. The three-hour Renewed Focus effect adds 40 maximum vigor
+according to the installed DATs. The repaired gear appears for 20 seconds
+before the broken assembly returns. Quest completion and the 20-hour
+cooldown survive this visual reset. At level 17 and above, the windmill
+uses AC2E's estimated starter XP reduction. The completed journal retains
+the actual award. Repeated map uses give distance and progress hints. Receiving
+a glyph does not implement its vault progression.
 
 Regenerate the pinned manifest with
 `python AC2E/emulator/tools/author_windmill.py`, then regenerate the placement
@@ -1356,30 +1454,43 @@ through real UDP interactions, checks the three production actor identities,
 and traverses the entire windmill/Esper route across three server restarts.
 
 
+### Pumping Iron
+
+At level 40, speak to Jomer Olvidan at the farm near 18.1S, 18.3W. Use the
+well and bring its Broken Pump Mechanism to the Miller of Kehan. Give her
+one Ferrous Pyreal from the ground near 8.2N, 1.6E, then one Anthracite Gem.
+These gifts are independent of the windmill job.
+
+For gems, collect eight Withered Blossoms in Naderu Greenwood. Offer one
+at the Shrine of Black Mother Earth. Craft a Garland of Flowers with the
+remaining seven and 100 gold. Give the garland to the shrine and take the
+Scented Blossom to the Outcast Wasp Queen. Visit Digger 'Dillo Mama, then
+the Grutt Gourmand, to finish the trades for eight gems.
+
+Keep a free slot for the repaired mechanism. The Miller takes one gem.
+Return the mechanism to the well and speak to Jomer. The quest has no
+deadline. It pays 10% of a level up to 6,352,899 XP and repeats in six
+days. The challenges, six phases and awards are documented in the
+[recording comparison](../../../Docs/DAT_COMPATIBILITY_REVIEW.md#esper-warder-and-kehan-repair-quests).
+
 ### Warder introductions after Esper
 
 `warder-referrals-v1.json` implements three conversations using native quest/NPC
 identities and cached guide evidence:
 
-- **Find a Warder in Cragstone** (`400000cf`): after Drudge Outcast Camp, speak
-  to Esper Warder again, then the Warder of Cragstone at **32.8N, 12.7W**.
-  Acceptance requires level 3; the Cragstone gateway requires level 6.
-- **Find the Warder Corporal** (`400000d1`): speak to the Warder of Cragstone,
-  then the Corporal near Rithwic at **23.9N, 4.3E**. Direct acceptance works.
-- **Find the Warder Scout** (`400000cc`): speak to the Corporal, then the Scout
-  near Molwirth at **14.0N, 0.6E** within **48 hours**, for **30 XP**.
+- **Find a Warder in Cragstone** (`400000cf`) starts with the Camp hand-in
+  from level 3. Meet the Warder at **32.8N, 12.7W**. The gateway requires level 6.
+- **Find the Warder Corporal** (`400000d1`) leads to **23.9N, 4.3E** near Rithwic.
+- **Find the Warder Scout** (`400000cc`) leads to **14.0N, 0.6E** near Molwirth.
 
-The first two have no recovered deadline or XP reward. All three repeat after
-20 hours; an expired Scout referral can be accepted again at the Corporal.
-Completion and the next eligible introduction happen in one conversation.
-`wr1` journals the transition and reward atomically; repeated interactions and
-server restarts cannot duplicate rewards. Existing NPC placements are reused.
-Regenerate with `python AC2E/emulator/tools/author_warder_referrals.py`.
+Each introduction lasts 48 hours, pays no separate XP and repeats after 20
+hours. An expired introduction can be renewed with its giver. `wr2` and
+`e2` save new acceptances. Introductions previously accepted under `wr1`
+keep their existing timers and promised rewards. Regenerate with `python AC2E/emulator/tools/author_warder_referrals.py`.
 
 The Notebook and **Seek the Warder Captain** continuation is implemented in its
-own profile below. **Seek Dantry the Warder** remains excluded because its Potion
-Raid prerequisite is not implemented. NPC information pages are not evidence
-that those tasks are playable.
+own profile below. The [other Warder missions](#warder-missions-and-the-esper-vault)
+can be played alongside these introductions.
 
 ### Esper Warder and Drudge Outcast Camp
 
@@ -1397,8 +1508,9 @@ After the Kehan referral, speak to the **Esper Warder in Millstone at
    burns and attacks on other monsters do not receive the bonus. Using the
    special weapon is optional for completing the quest.
 3. Open your defeated Cadre's loot, collect its **Drudge Cadre Bone**, then
-   return to the Warder. Select him and use the bone, or speak with him while
-   carrying it. Receive **320 XP and an Esper Glyph**. Repeat after 20 hours.
+   return to the Warder. Drag the bone onto him or select him and use it.
+   Receive **320 base XP, 150 quest points, an Esper Glyph and Sound Heart**.
+   Repeat after 20 hours. AC2E estimates the XP reduction above level 17.
 
 `esper-camp-v1.json` pins native items, original journal text, guide provenance,
 Slayer/Sound Heart effect graphs and the three captured camp rows in block
@@ -1407,7 +1519,7 @@ Cadres are added. Native stats retain level 10, 285 health/vigor, 30m perception
 60m homesick range and loot profile 954. The retained creature guide says level
 8; native DAT values take precedence. Respawn timing remains AC2E policy.
 
-`e1` transactions atomically commit quest state, material consumption, crafted
+`e2` transactions atomically commit quest state, material consumption, crafted
 items and rewards. Crafting combines Bone stacks and preserves leftovers.
 Quest recipes are available only during an active run and removed on completion;
 server validation rejects stale UI requests. The guaranteed bone is restricted
@@ -1416,13 +1528,14 @@ traded, and advances the quest only after successful pickup. Full bags and
 invalid hand-ins do not consume inputs. Expired runs require a new bone;
 restarts retain deadlines and cannot duplicate rewards.
 
-All six recovered weapon recipes are exposed while active because the original
-three-recipes-per-race assignment is not recovered. This is a documented UI
-approximation; the native six outputs and equip restrictions are used. The
-**Sound Heart reward remains unimplemented**: its retained graph contains a
-10,800-second duration row, stat `0x40107`, and a final value row of 40, but the
-server does not yet apply timed maximum-health modifiers. The separate Esper
-Vault chain is also unfinished; receiving its glyph does not complete it.
+The Warder teaches the weapons permitted by the native race masks. Humans
+get Bow, Staff and Sword. Tumeroks get Drum, Spear and Sword. Lugians get
+Chuck, Staff and Sword. The Human and Tumerok combinations appear in the
+recordings. Login and crafting use the same eligibility check.
+
+**Sound Heart** increases maximum health by 40 for three hours. This stacks
+with Courage. Reconnecting preserves the original expiry. The Esper Vault
+is a separate quest.
 
 Regenerate with `python AC2E/emulator/tools/author_esper_camp.py` and
 `author_professions.py`. `Network/test_esper_camp.py` checks production placement
@@ -1441,7 +1554,7 @@ Warder Scout is active, this conversation completes that referral as well.
 2. Open the corpse and take **The Warder Scout's Notebook**. Killing the Bandit
    and collecting the notebook are separate native journal stages. If its corpse
    expires, another Bandit can supply the notebook during the same active task.
-3. Return within **24 hours**. Select the Scout and use the notebook, or speak
+3. Return within **24 hours**. Drag the Notebook onto the Scout or speak
    to him while carrying it. Make room for three rewards: **Emblem of Order**,
    **Mad Crone Glyph** and **Prosper Glyph**, plus **800 XP**. Hand-in needs two
    free backpack slots in addition to the space occupied by the notebook.
@@ -1456,7 +1569,8 @@ the kill stage without changing earlier kill-record replay semantics. Full bags
 do not consume quest inputs or award partial rewards. Old notebooks are removed
 when restarting an expired attempt; old corpse drops cannot satisfy a new one.
 Notebook drops require an active eligible owner, ignore generic captured copies,
-and cannot be traded or dropped. No fellowship-shared quest credit is claimed.
+and cannot be traded or dropped. A nearby fellow on the Notebook quest can
+receive Bandit kill credit and claim their own rewards from the Scout.
 
 `warder-notebook-v1.json` pins native assets, original localized journal text,
 cached guide evidence and three existing recovered placements. The native Bandit
@@ -1474,13 +1588,82 @@ eligibility and durable replay/compaction. `Network/test_warder_notebook.py` che
 the production actor rows and the full conversation/combat/loot/hand-in route
 through native UDP messages across four server restarts.
 
-**Drudge Potion Raid, Seek Dantry and the separate Mad Crone/Prosper vault chains
-remain unfinished.** Receiving their glyphs does not implement those chains.
+### Warder missions and the Esper Vault
+
+The introductions and local missions run in parallel. Talking to the Warder in
+Cragstone or the Corporal can offer both. Each hand-in takes one item. Leave
+room for two rewards when bringing the potion to the Captain.
+
+| Task | What to do | Base rewards |
+| --- | --- | --- |
+| Old Cragstone Excavation | From level 7, talk to the Warder at 32.8N, 12.7W. Enter the excavation at 32.2N, 7.1W. Take Jagged, Small and Sharp fragments from Slinkers, Raiders and Prowlers. Fuse them in Quest Recipes. Use the seal on the library portal and enter. Bring the Blueprints back to the Warder. | 1,000 XP, 200 quest points and three hours of Flurry |
+| Isle of Tears Drudge Fort | Talk to the Warder Corporal. Take the Manuscript from the fort near 26.5N, 0.5E. Enter the Underground Tunnels, defeat a Profound Drudge Mystic and give the Manuscript to the Corporal. | 1,700 XP, 350 quest points and a Cobalt Glyph |
+| Esper Vault | From level 6, use the Esper Glyph on the Esper Vault Dungeon portal and enter. Take the inner portal, defeat the Drudge Keeper, enter the shard chamber and use the Esper Shard to return outdoors. | 800 XP and 400 quest points |
+| Drudge Potion Raid | Complete the Captain introduction. Kill a Potion Guard in the fort at 19.5N, 21.0E. Loot the key, use it on the chest, open the chest and take the potion. Give it to the Captain. | 1,500 XP, 1,500 quest points, Purified Drudge Potion and Drudge Citadel Glyph |
+| Seek out Dantry the Warder | Find Dantry at 7.4N, 15.4E. | 600 XP |
+| The Illuminated Manuscript | Collect the book behind the boss in the cave at 4.0N, 16.8E. Give it to Dantry to receive the Sigil. Eligible helpers can claim their own within an hour. Killing the boss is optional. | 4,000 XP, 1,500 quest points and Asheron's Sigil |
+| Seek the Drudge Counselors | From level 13, meet the Counselor at Eastern Prosper Outpost and report back to Dantry. | 5,000 XP and 300 quest points |
+| The Slavetaker's Head | Accept the hunt from the Counselor. Kill a Burun Slavetaker, take its head and give it to the Counselor. | 13,000 XP, 1,000 quest points and a Toadfang Earring |
+
+The raid and book each allow 24 hours. The two referrals each allow 48 hours.
+The head hunt allows 20 hours and repeats after three days. Other missions
+in this table repeat after 20 hours. Existing saves keep earlier reward terms.
+Each character needs their own Esper Glyph to start the vault. The Drudge
+Potion Chest relocks after one minute. Use the key again if it relocks before
+you take the potion.
+
+Stay within 64 meters of the player advancing the quest. You must be alive,
+visible and on the matching objective. A shared kill can advance the Bandit,
+Potion Guard, Mystic or Keeper step. Using the library seal also grants
+nearby eligible fellows access. Dantry's introduction and the manuscript
+pickup advance nearby fellows. Only the player picking up the book receives
+the item. Regroup at the quest giver for hand-in credit. Combat XP sharing
+keeps its separate 40-meter limit.
+
+Check Underway after a shared hand-in. Talk to the Scout, Corporal, Captain
+or Dantry within one hour to collect your own items. The claim survives
+logout. Its timer continues while you are offline. If your pack is full,
+clear enough space for the whole reward and talk again before it expires.
+
+Use an Emblem of Order at any of the six Order Caches, including the ones
+in Cragstone Excavation, the Warder's Hideout and New Arwic Mines.
+Each opening spends one emblem. Take or transmute the items before closing
+the window. The cache relocks on close and any unclaimed contents expire
+after five minutes or on server restart. The potion chest and Asheron's
+Cache require different keys.
+
+The Weapons Low cache in New Arwic Mines rolls four weapons, two armor
+pieces and one other item. The contents vary between openings. Examine
+shows the rolled name, price and stats. Take All keeps those properties
+after you sign out. Recovery, Devotion and Inner Calm potions are
+consumed on use. Their effects last 120, 30 and 300 seconds respectively.
+Their strength scales with the Spellcraft shown in Examine. The Blessed
+Talisman of Preservation requires level 11 and grants +4 magic defense
+only while worn in the neck slot. The bonus also appears on self-examine.
+
+Standard caches can mix items from different recorded openings. Armor
+caches favor wearable armor and shields. Trinket caches favor jewelry and
+potions. Other items can appear in both. The exact retail weights are unknown.
+
+The Old Cragstone Library and the Far Exit lead to the same outdoor
+destination. The near exit returns by the ruins. In the Warder Hideout,
+use the Warder Cache portal to reach the cache room, then take its
+surface exit. The portal at the end of New Arwic Mines returns to Arwic.
+
+Killing either Drunken Drudge Sentry on the Isle of Tears brings up to two
+Secret Drudge Militia to that sentry's post. Surviving helpers and lootable
+bodies occupy their slots until removed.
+
+See the [capture comparison and limits](../../../Docs/DAT_COMPATIBILITY_REVIEW.md#warder-missions-and-esper-vault)
+for estimated rules and content still missing. The separate Mad Crone and
+Prosper vault chains remain unfinished.
 
 ## Native spell presentation
 
 `skill-presentation.json` recovers 906 cosmetic profiles from the installed
-Legions skill hook graphs. `import_skill_presentation.py` retains the attacker
+Legions skill hook graphs. `7230/skill-presentation.json` contains 908
+from the original 7230 data. AC2E uses that catalog for the converted 7148
+variant of 7230 too. `import_skill_presentation.py` retains the attacker
 cast FX (one-based hook value 19, enabled by value 20 bit `0x40`), release FX
 (21, bit `0x2000`), and missile entity (7), then resolves the entity's visual.
 The existing skill-effects import supplies target FX and gameplay. Source skill
@@ -1490,6 +1673,7 @@ current extraction has no rejected records. Regenerate with:
 
 ```powershell
 python AC2E/emulator/tools/import_skill_presentation.py --game-data "Asheron's Call 2 - Legions" --output AC2E/emulator/content/skill-presentation.json
+python AC2E/emulator/tools/import_skill_presentation.py --game-data $Original7230Directory --catalog AC2E/emulator/content/7230/skills.tsv --output AC2E/emulator/content/7230/skill-presentation.json
 ```
 
 Named offensive skills now publish their own caster FX at cast start, release
@@ -1498,10 +1682,9 @@ and self effects release with their committed result. A recipient application
 cue is queued even for HoTs or buffs without an instant heal; recipient visual
 stamps remain owned by that recipient. Periodic damage no longer causes fresh
 racial impact effects on every tick. These records do not grant skills or make
-unsupported summons, area attacks, or other gameplay executable. Unconverted
-7230 servers retain their existing presentation; Legions identities are not
-applied to that build. The 350 ms windup and 22 m/s projectile timing remain
-authored server policy, not a claim of recovered retail timing.
+unsupported summons, area attacks, or other gameplay executable. The fallback
+windup and projectile timing remain authored server policy for attacks
+without a reviewed sequence.
 
 Flame Bolt (`59`) uses fire cast `81000281`, release `410004A9`, and mesh missile
 `47000D04` / `1F000B85`. Its appearance is a native material/mesh effect, whereas
@@ -1640,7 +1823,7 @@ In the captured corpses, Slinkers carried Jagged Seal Fragments (6 of 15),
 Prowlers carried Sharp fragments (4 of 16), and Raiders carried Small fragments
 (3 of 15). These observations determine the emulator's provisional chances
 inside the Excavation. For Shear Beetle Flesh the 2017 DAT supplies the 100%
-trophy rate. The Order Cache and sealed library remain separate content gaps.
+trophy rate. The sealed library opens with the crafted seal. The Order Cache opens with an Emblem of Order.
 [Cragstone Excavation walkthrough](http://ac2hero.e5i5o.com/quest/osteth_cragstoneexcavation.html)
 
 ### Omishan forts, temples and trackers
@@ -1676,3 +1859,5 @@ The Gurog Captain's exact native variant and the Trove encounter are
 still unresolved.
 [Kill Ossein](http://ac2hero.e5i5o.com/quest/linvak_killossein.html) /
 [Ossuary floor plan](http://ac2hero.e5i5o.com/maps/dungeonimg/AC2_Ossuary.png)
+
+See [Early Osteth quest evidence](../docs/early-osteth.md) for the Cauldron of Tanacha, Mist Shrine, Misty Fount and Cobalt Drudge Incursion.

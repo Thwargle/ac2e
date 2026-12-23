@@ -1036,6 +1036,51 @@
         "470038e0": "e81808cf1e5fb8cd787b108555d1d473a02cd6c93fd76ec9115e17e58ea548ce",
         "1f0019e9": "4a88e62c1efdb08cc597aff010d1268b561ebc52b7d3374974f0fa9bba652fc9"
       }
+    },
+    {
+      "definition": 1191186215,
+      "visual": 520094397,
+      "name": "Metal Dagger",
+      "mask": 192,
+      "implement": 64,
+      "minimum_level": 1,
+      "damage": null,
+      "sources": {
+        "47000f27": "49dd8688f0b2112dae2cdb72e41f90eb4c65b8a212ea9fcf815de4fd3acb9870",
+        "81000f27": "bd74006616fa70e196f60aa7e0957c1c06e2299609fd3583447df18f2e843882",
+        "47000379": "76dbe6862e697d70ecd4416bf69e9aea7ae859e769d744cb9e2baccb49ee2ff5",
+        "1f0002bd": "b98453035b75bbef78440664e669aa1f189da90a1ceb518e32e7ac19bc92129b"
+      }
+    },
+    {
+      "definition": 1191186232,
+      "visual": 520094393,
+      "name": "Hook Sword",
+      "mask": 192,
+      "implement": 2,
+      "minimum_level": 1,
+      "damage": null,
+      "sources": {
+        "47000f38": "d9ed5f7e8dc6d30dedf41f1be9d66d81fc08331dbce286501ebbdedbbefec2e1",
+        "81000f38": "ad7c581bd11e2f69df77537565082217970822a6465ec590836f38641734c076",
+        "47000375": "71747a39dd260f36f8dd67aede15120f2215f6d249fdcf2f215c6e33fb67bb04",
+        "1f0002b9": "8a22c47bb9438759c4be01f068243312fe07683a4ba604938e9680c93af04e1f"
+      }
+    },
+    {
+      "definition": 1191196566,
+      "visual": 520100327,
+      "name": "Prismatic Orb",
+      "mask": 192,
+      "implement": 2097152,
+      "minimum_level": 1,
+      "damage": null,
+      "sources": {
+        "47003796": "12fdc8df597081de7ae14072a48b4528b4fc85f5846cc5ff93d2bba8d8cbcdb6",
+        "81003796": "dd16a2c8a17900a72bc4e6bff81f67a5b4b307a77f9402c4e3ffd01b4ac01935",
+        "470038d8": "cbb6d319de0dbda0d7c2dfe9431def581fe70287f62aa6edbcc06ed77068dd95",
+        "1f0019e7": "08cb57b21ee342312cf687cee3b2d1d591aa299e417ef31a4fe2d9cf213e19d8"
+      }
     }
   ],
   "withheld": [

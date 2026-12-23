@@ -86,14 +86,30 @@ pub fn catalog() -> &'static Catalog {
             .expect("checked profession catalog")
     })
 }
+// Stock 7230 has separate Drudge skill tables. These recipes enter the
+// character registry only via the Shoushi tutorials.
+#[derive(Deserialize)]
+pub struct DrudgeCatalog {
+    pub skills: Vec<Skill>,
+    pub recipes: Vec<Recipe>,
+    pub items: Vec<Definition>,
+}
+pub fn drudge() -> &'static DrudgeCatalog {
+    static D: OnceLock<DrudgeCatalog> = OnceLock::new();
+    D.get_or_init(|| serde_json::from_str(include_str!("../content/drudge-recipes-v1.json"))
+        .expect("checked Drudge catalog"))
+}
+pub(crate) fn definitions() -> impl Iterator<Item = &'static Definition> {
+    catalog().items.iter().chain(drudge().items.iter())
+}
 pub fn stack_limit(definition:u32) -> Option<u32> {
-    catalog().items.iter().find(|row|row.id==definition).map(|row|row.stack)
+    definitions().find(|row|row.id==definition).map(|row|row.stack)
 }
 pub fn skill(id: u32) -> Option<&'static Skill> {
-    catalog().skills.iter().find(|s| s.id == id)
+    catalog().skills.iter().chain(drudge().skills.iter()).find(|s| s.id == id)
 }
 pub fn recipe(id: u32) -> Option<&'static Recipe> {
-    catalog().recipes.iter().find(|s| s.id == id)
+    catalog().recipes.iter().chain(drudge().recipes.iter()).find(|s| s.id == id)
 }
 /// Installed creation-tool identities; discipline relationships also survive in
 /// the retail Toolmaking documentation. Bonus magnitude is reconstruction policy.
@@ -143,9 +159,7 @@ pub fn crafted_rating(base: u32, level: u16) -> u16 {
     (base + u32::from(level.saturating_sub(1)) * 2).min(1000) as u16
 }
 pub fn valid_finish(item: &Item) -> bool {
-    let Some(d) = catalog()
-        .items
-        .iter()
+    let Some(d) = definitions()
         .find(|d| d.id == item.definition && d.visual == item.visual)
     else {
         return false;
@@ -171,6 +185,9 @@ pub fn valid_finish(item: &Item) -> bool {
         && ((d.damage > 0 && r.damage > 0) || (d.damage == 0 && r.damage == 0))
 }
 pub fn item_weapon_damage(item: &Item) -> Option<u32> {
+    if let Some(sample)=crate::order_cache::instance(item) {
+        return sample.weapon().then(||u32::from(item.roll.unwrap().damage));
+    }
     if crate::esper_camp::slayer_weapon(item) {
         return Some(22);
     }
@@ -287,9 +304,16 @@ impl Book {
     }
 }
 /// Installed ItemCreationRecipeDifficultyTable, indexed by skill - difficulty.
-pub fn chance(rank: u32, difficulty: u64) -> u32 {
+pub fn chance(rank: u32, difficulty: u64) -> f32 {
     let d = (i64::from(rank) - difficulty.min(i64::MAX as u64) as i64).clamp(-500, 500);
-    catalog().success[(d + 500) as usize].clamp(0., 100.) as u32
+    catalog().success[(d + 500) as usize].clamp(0., 100.)
+}
+// The installed difficulty tables agree down to half a percent. Separate
+// the selection bit used by Minor from the 200 half-percent outcomes.
+fn succeeds(probability:f32,random:u32)->bool {
+    let roll = random & 0x7fff_ffff;
+    let ticket = (roll % 100) * 2 + (roll / 100) % 2;
+    ticket < (probability * 2.0) as u32
 }
 pub fn require_workshop(scene: &crate::scene::Scene, player: u64, recipe: u32) -> io::Result<()> {
     let r = self::recipe(recipe).ok_or_else(|| bad("Unknown crafting recipe."))?;
@@ -324,6 +348,14 @@ fn quantity(inventory: &Inventory, definition: u32) -> u64 {
         .map(|i| u64::from(i.quantity))
         .sum()
 }
+// The DAT's first slot is an abstract Drudge Armor predicate, not a DID list.
+// Only the server can tell whether this particular instance carries a charge.
+fn accepts(r: &Recipe, input: &Ingredient, item: &Item) -> bool {
+    if r.kind == "extract" && input.ordinal == 1 {
+        return crate::armor_magic::extractable(item).is_some();
+    }
+    input.choices.contains(&item.definition)
+}
 pub fn allowed(request: &crate::crafting::ValidateRequest, inventory: &Inventory) -> bool {
     let Some(r) = recipe(request.recipe) else {
         return false;
@@ -350,7 +382,7 @@ pub fn allowed(request: &crate::crafting::ValidateRequest, inventory: &Inventory
         && inventory.items().any(|v| {
             v.id == request.item
                 && matches!(v.location, Location::Bag(_))
-                && i.choices.contains(&v.definition)
+                && accepts(r, i, v)
                 && quantity(inventory, v.definition) >= value(&i.quantities, request.spinner)
         })
 }
@@ -374,6 +406,9 @@ pub fn plan(
         bad("This recipe requires a specialized crafting handler or quest unlock.")
     })?;
     r.check_level(request.spinner)?;
+    if r.kind == "extract" && !matches!(metadata.get(&crate::totem::TOTEM), Some(Some(_))) {
+        return Err(bad("Totem data unavailable. No ingredients were consumed."));
+    }
     if r.kind == "survey" {
         if !request.ingredients.is_empty() {
             return Err(bad("Surveying does not consume ingredients."));
@@ -401,7 +436,10 @@ pub fn plan(
             .find(|i| i.id == iid && matches!(i.location, Location::Bag(_)))
             .ok_or_else(|| bad("Ingredients must be in your backpack."))?;
         let qty = value(&input.quantities, request.spinner);
-        if qty == 0 || !input.choices.contains(&owned.definition) {
+        if qty == 0 || !accepts(r, input, owned) {
+            if r.kind == "extract" && input.ordinal == 1 {
+                return Err(bad("Select enchanted Drudge armor from your backpack."));
+            }
             return Err(bad(
                 "An ingredient has the wrong type or insufficient quantity.",
             ));
@@ -442,20 +480,20 @@ pub fn plan(
     let difficulty = value(&r.difficulty, request.spinner);
     let rank = book.get(r.skill).level;
     let creation_tool = creation_bonus(book, inventory, r.skill)
-        .filter(|_| r.kind == "produce" || r.kind == "refine");
+        .filter(|_| matches!(r.kind.as_str(), "produce" | "refine" | "extract"));
     let effective_rank = rank.saturating_add(creation_tool.map_or(0, |(_, bonus)| bonus));
     let probability =
         if r.skill == crate::crafting::CRAFT_SKILL_DID || r.kind == "refine" || r.kind == "dye" {
-            100
+            100.0
         } else {
             chance(effective_rank, difficulty)
         };
-    if probability == 0 {
+    if probability == 0.0 {
         return Err(bad(
             "That recipe level is beyond your current crafting ability.",
         ));
     }
-    let success = random % 100 < probability;
+    let success = succeeds(probability,random);
     let mut bag = inventory.clone();
     for c in &items {
         bag = bag.apply(c).map_err(io::Error::other)?;
@@ -482,7 +520,35 @@ pub fn plan(
         bag = bag.apply(&c).map_err(io::Error::other)?;
         items.push(c);
     }
-    if r.kind == "dye" {
+    if r.kind == "extract" {
+        // Use the exact source IID even when several pieces share a template.
+        // Reserve all outputs before committing either outcome. An invalid
+        // inventory must not reveal the roll or consume the source on failure.
+        let source = inventory.items().find(|i| Some(&i.id)==request.ingredients.get(&1))
+            .and_then(crate::armor_magic::extractable)
+            .ok_or_else(|| bad("Select enchanted Drudge armor."))?;
+        let mut spells = source.spells;
+        match request.recipe {
+            0x6f005c64 => {
+                spells = [source.minor(random), 0];
+            }
+            0x6f005c65 => (),
+            _ => return Err(bad("Unsupported extraction recipe.")),
+        }
+        if spells.iter().filter(|s| **s != 0).count() > bag.available_slots() {
+            return Err(bad("Make space for all the extracted Totems."));
+        }
+        if success {
+            for spell in spells.into_iter().filter(|s| *s!=0) {
+                let mut product = crate::armor_magic::token(id,spell);
+                product.location=Location::Bag(bag.free_slot().ok_or_else(||bad("No backpack space."))?);
+                let c=Command::Grant(product);
+                bag=bag.apply(&c).map_err(io::Error::other)?;
+                items.push(c);
+                id=id.checked_add(1).ok_or_else(||bad("Item identity exhausted"))?;
+            }
+        }
+    } else if r.kind == "dye" {
         let original = inventory
             .items()
             .find(|i| Some(&i.id) == request.ingredients.get(&1))
@@ -490,7 +556,7 @@ pub fn plan(
         let dye = inventory
             .items()
             .find(|i| Some(&i.id) == request.ingredients.get(&2))
-            .and_then(|i| catalog().items.iter().find(|d| d.id == i.definition))
+            .and_then(|i| definitions().find(|d| d.id == i.definition))
             .and_then(|d| d.dye)
             .ok_or_else(|| bad("Choose a dye plant."))?;
         if crate::apparel::recovered_slot(original.definition, original.visual).is_none() {
@@ -519,9 +585,7 @@ pub fn plan(
             .find(|o| roll < o.threshold)
             .or(r.outputs.last())
             .ok_or_else(|| bad("Recipe has no product."))?;
-        let definition = catalog()
-            .items
-            .iter()
+        let definition = definitions()
             .find(|i| i.id == output.item)
             .ok_or_else(|| bad("Product definition missing."))?;
         let info = metadata
@@ -546,7 +610,7 @@ pub fn plan(
                 level,
                 crafted: true,
                 damage: 0,
-                wear: 0,
+                wear: 0, cache:0, magic: Default::default(),
             })
         } else if mask & 0xc0 != 0 {
             Some(crate::inventory::Roll {
@@ -559,7 +623,7 @@ pub fn plan(
                     0
                 },
                 crafted: true,
-                wear: 0,
+                wear: 0, cache:0, magic: Default::default(),
             })
         } else {
             None
@@ -668,7 +732,7 @@ pub fn validate_assets(
             metadata.insert(crate::totem::TOTEM, Some(info));
         }
     }
-    for item in &catalog().items {
+    for item in catalog().items.iter().chain(drudge().items.iter().filter(|_| crate::data_profile::unconverted_7230())) {
         if metadata.get(&item.id).is_some_and(|i| i.is_some()) {
             continue;
         }
@@ -760,10 +824,187 @@ mod tests {
     #[test]
     fn chance_anchors() {
         for (d, c) in [(50, 10), (30, 30), (10, 70), (0, 80)] {
-            assert_eq!(chance(50, 50 + d), c)
+            assert_eq!(chance(50, 50 + d), c as f32)
         }
-        assert_eq!(chance(80, 50), 100);
-        assert_eq!(chance(1, 80), 0);
+        assert_eq!(chance(80, 50), 100.0);
+        assert_eq!(chance(61, 50), 90.5);
+        assert_eq!(chance(79, 50), 99.5);
+        assert_eq!(chance(1, 80), 0.0);
+        for high_bit in [0,1<<31] {
+            for (rank,difficulty,expected) in [(1,80,0),(50,50,160),(61,50,181),(79,50,199),(80,50,200)] {
+                let probability=chance(rank,difficulty);
+                assert_eq!((0..200).filter(|r|succeeds(probability,high_bit|*r)).count(),expected);
+            }
+        }
+    }
+    #[test]
+    fn minor_uses_exact_armor_and_transfers_one_whole_effect_on_success() {
+        use crate::armor_magic::Magic;
+        use crate::inventory::Roll;
+        let r = recipe(0x6f005c64).unwrap();
+        let mut book = Book::default();
+        book.0.insert(
+            r.skill,
+            Progress {
+                level: 6,
+                ..Default::default()
+            },
+        );
+        let mut metadata = profiles();
+        metadata.insert(
+            crate::totem::TOTEM,
+            Some(Metadata {
+                implement: None,
+                icon: 0,
+                physical: crate::totem::TOTEM,
+                equipment: None,
+            }),
+        );
+        // An inactive or tied armor bonus remains an independent Minor choice.
+        let tied = [(25 << 16) | 0x97b, (1 << 16) | 0x97c];
+        let magic = Magic { spells: tied, open: false };
+        assert_eq!(magic.bonus(), 5);
+        let mut lines = Vec::new();
+        magic.describe(&mut lines);
+        assert!(lines.iter().any(|s| s == "Armor +5 counts once. Spellcraft 25 takes priority over 1."));
+        for spells in [
+            [(25 << 16) | 0x2931, (55 << 16) | 0x26ea],
+            // Burning and Insulting tie on damage. Spellcraft selects the
+            // contribution but must not bias the extraction outcome.
+            [(1 << 16) | 0x26ea, (2 << 16) | 0x2718],
+            [(2 << 16) | 0x2718, (1 << 16) | 0x26ea],
+            tied,
+            [tied[1], tied[0]],
+            [(50 << 16) | 0x97c, (150 << 16) | 0x979],
+        ] {
+            let mut bag = Inventory::default();
+            let mut ingredients = BTreeMap::new();
+            for input in r.inputs(1) {
+                let id = bag.high_water() + 1;
+                let item = if input.ordinal == 1 {
+                    Item {
+                        id,
+                        definition: 0x47003e06,
+                        visual: 0x1f0001cf,
+                        equipment_mask: 2,
+                        quantity: 1,
+                        stack_limit: 1,
+                        location: Location::Bag(0),
+                        roll: Some(Roll {
+                            armor: 17,
+                            level: 55,
+                            magic: Magic {
+                                spells,
+                                open: false,
+                            },
+                            ..Default::default()
+                        }),
+                    }
+                } else {
+                    let definition = match input.ordinal {
+                        2 => 0x47000f74,
+                        3 => 0x470027a4,
+                        4 => 0x470010fa,
+                        _ => unreachable!(),
+                    };
+                    let row = definitions().find(|v| v.id == definition).unwrap();
+                    Item {
+                        id,
+                        definition,
+                        visual: row.visual,
+                        equipment_mask: 0,
+                        quantity: value(&input.quantities, 1) as u32,
+                        stack_limit: row.stack,
+                        location: Location::Bag(bag.free_slot().unwrap()),
+                        roll: None,
+                    }
+                };
+                ingredients.insert(input.ordinal, id);
+                bag = bag.apply(&Command::Grant(item)).unwrap();
+            }
+            let request = crate::crafting::ExecuteRequest {
+                recipe: r.id,
+                spinner: 1,
+                primary: ingredients[&1],
+                ingredients,
+            };
+            let mut counts = [0; 3];
+            for roll in 0..200 {
+                for bit in [0, 1 << 31] {
+                    let plan = plan(
+                        &book,
+                        &bag,
+                        &request,
+                        bag.high_water() + 1,
+                        roll | bit,
+                        1,
+                        &metadata,
+                    )
+                    .unwrap();
+                    let after = plan
+                        .items
+                        .iter()
+                        .fold(bag.clone(), |b, c| b.apply(c).unwrap());
+                    if plan.success {
+                        assert_eq!(after.items().count(), 1);
+                        let output = after.items().next().unwrap();
+                        assert_eq!(output.definition, crate::totem::TOTEM);
+                        assert!(output.id > bag.high_water());
+                        let slot = usize::from(bit != 0);
+                        assert_eq!(
+                            crate::totem::charge(output),
+                            Some(crate::totem::Infusion::Armor)
+                        );
+                        assert_eq!(output.roll.unwrap().magic.spells, [spells[slot], 0]);
+                        counts[slot] += 1;
+                    } else {
+                        assert_eq!(after.items().count(), 0);
+                        counts[2] += 1;
+                    }
+                }
+            }
+            assert_eq!(counts, [160, 160, 80]);
+        }
+    }
+
+    #[test]
+    fn minor_weight_follows_the_charge_across_order_and_rank() {
+        let first = (1 << 16) | 0x979;
+        // Begrudger has three separate modifiers in one charge.
+        let second = (150 << 16) | 0x2931;
+        for spells in [[first, second], [second, first], [second, 0]] {
+            let source = crate::armor_magic::Magic {
+                spells,
+                open: false,
+            };
+            for roll in [0, 1, 0x12345678, 0x7fffffff] {
+                assert_eq!(source.minor(roll), spells[0]);
+                assert_eq!(
+                    source.minor(roll | 1 << 31),
+                    if spells[1] == 0 { spells[0] } else { spells[1] }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn minor_keeps_equal_selection_at_every_nonzero_success_threshold() {
+        let source = crate::armor_magic::Magic {
+            spells: [(54 << 16) | 0x26ea, (9 << 16) | 0x979],
+            open: false,
+        };
+        for half_percent in 1..=200 {
+            let mut outcomes = [0; 2];
+            for low in 0..200 {
+                for high in [0, 1 << 31] {
+                    let random = low | high;
+                    if succeeds(half_percent as f32 / 2., random) {
+                        outcomes[usize::from(source.minor(random) == source.spells[1])] += 1;
+                    }
+                }
+            }
+            assert_eq!(outcomes, [half_percent; 2]);
+        }
     }
     fn stock(bag: &Inventory, definition: u32, qty: u16) -> Item {
         let d = catalog().items.iter().find(|i| i.id == definition).unwrap();
@@ -1193,7 +1434,7 @@ mod tests {
             level: 12,
             crafted: true,
             damage: 0,
-            wear: 0,
+            wear: 0, cache:0, magic: Default::default(),
         });
         bag = bag.apply(&Command::Grant(original.clone())).unwrap();
         let mut other = original.clone();
@@ -1281,7 +1522,7 @@ mod tests {
                 ) {
                     Ok(_) => {}
                     Err(e) => {
-                        if chance(1, value(&r.difficulty, r.minimum)) > 0 || r.kind == "refine" {
+                        if chance(1, value(&r.difficulty, r.minimum)) > 0.0 || r.kind == "refine" {
                             errors.push(format!("{:08x} {}: {e}", r.id, r.name));
                         }
                     }

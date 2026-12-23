@@ -54,6 +54,7 @@ class FAC2NativeUI
     TMap<uint32, int32> RootBottomRows;
     FString Localized(const TCHAR* Key, const TMap<uint32,FString>& Arguments = {});
     FString Localized(uint32 Key, uint32 Table = 0x25000012);
+    FString Countdown(double Seconds);
     uint32 Hovered = 0, Pressed = 0, ContentWindow = 0;
     TMap<uint32,FIntPoint> WindowMinimums;
     void Press(uint32 Id);
@@ -92,6 +93,7 @@ class FAC2NativeUI
     FAC2DatArchive Local;
     FIntPoint Display = FIntPoint(1024, 768);
     TMap<uint64, FString> Strings;
+    TMap<uint32, FString> CountdownPatterns;
     TMap<uint32, FSlateBrush> Images;
     TSet<uint32> AttemptedImages;
     bool Add(const FAC2UILayout &, int32 Element, int32 Parent, FIntPoint OriginalParent,

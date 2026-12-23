@@ -312,8 +312,8 @@ impl Hotbar {
         };
         // Body metadata is melee/missile/magic; retain the client's established
         // 1=melee, 2=magic, 3=missile starter bar and tutorial instructions.
-        let slots = [body.starters[0], body.starters[2], body.starters[1]]
-            .iter()
+        let slots = [0, 2, 1].into_iter()
+            .filter_map(|category| body.starters.get(category))
             .enumerate()
             .map(|(slot, &skill)| (slot as u32, Shortcut::Skill(skill)))
             .collect();

@@ -14,6 +14,15 @@ class UMaterialInstanceDynamic;
 class USceneComponent;
 class AActor;
 
+// Copied when the behavior starts. A replaced action must never inherit the
+// previous action's temporary display model or stale network target.
+struct FAC2BehaviorTarget
+{
+    TWeakObjectPtr<USceneComponent> Root;
+    uint32 CloneVisual=0;
+    FAC2Appearance CloneAppearance;
+};
+
 struct FAC2TextureSource
 {
     uint32 Texture = 0, Surface = 0;
@@ -104,14 +113,21 @@ class FAC2AssetLibrary : public FGCObject
     void EnableCreatureIdleAudio();
     void SetAnimationState(uint32 Element, uint32 Mode);
     // Model-local contact normal and native look sliders, independent of body scale.
+    void SetNetworkSliders(TSharedPtr<const struct FAC2NetworkSliders> Sliders);
+    TSharedPtr<const FAC2NetworkSliders> ChildEffectSliders() const;
+    void InheritEffectSliders(TSharedPtr<const FAC2NetworkSliders> Sliders);
     void SetAnimationEnvironment(bool Grounded,const FVector& GroundNormal,const FVector& Look=FVector::ZeroVector);
-    bool PlayBehavior(uint32 Behavior, uint32 Mode = 0, float Rate = 1, bool Hold = false);
+    bool PlayBehavior(uint32 Behavior, uint32 Mode = 0, float Rate = 1, bool Hold = false,
+                      uint32 Effect = 0, uint32 Script = 0, const FAC2BehaviorTarget& TargetInfo = {});
+    void ConsumeAnimationImpulses(TFunctionRef<void(uint64,bool,const FVector&)> Apply);
     void StopBehavior(uint32 Behavior = 0);
     void ReleaseBehavior(uint32 Behavior);
     void StopAnimationLayer(uint32 Layer);
     float BehaviorDuration(uint32 Behavior) const;
     bool CompletedHoldCycles(uint32 Behavior,uint32 Cycles) const;
     TArray<float> StoryHookDelays(uint32 Behavior) const;
+    // Unset on cancellation/replacement. Natural completion flushes remaining hooks.
+    TOptional<uint32> StoryHookCount(uint64 Instance) const;
     void SeekBehavior(uint32 Behavior,float Elapsed);
     // Identifies this particular playing action, including replacement by the
     // same behavior. Zero means absent; independent animation layers keep IDs.
@@ -121,6 +137,7 @@ class FAC2AssetLibrary : public FGCObject
     bool HoldingStreakActive(uint32 Holding) const;
     void SetHeldStreakActive(bool Active);
     float LocomotionScale() const;
+    bool InteractionCylinder(double& Radius, double& Height) const;
     float JumpDelay() const;
     bool PlayEffect(uint32 Effect,float Strength=1,USceneComponent* Target=nullptr);
     bool DamageDecal(FAC2Decal& Out);
@@ -158,6 +175,9 @@ class FAC2AssetLibrary : public FGCObject
     TArray<FColor> TerrainPixels(const FAC2LandscapeDefs &Defs, const FAC2LandBlock &Land,
         const FAC2TerrainMesh &Mesh, int32 Resolution);
     FAC2BlockWater Water() const;
+    uint32 SurfacePhysicsMaterial(uint32 TerrainIndex, uint32 Road, float Pitch) const;
+    uint32 InteriorPhysicsMaterial(uint32 Cell) const;
+    void SetMotionTerrain(uint32 Terrain);
     bool LightingCellAt(const FVector& Position,uint32& Cell) const;
     FAC2PreviewLighting InteriorLighting(uint32 Cell,const FVector& LocalViewer) const;
     void InteriorFog(FAC2SkyKey& Fog) const;
@@ -181,9 +201,12 @@ class FAC2AssetLibrary : public FGCObject
     }
 
   private:
+    void AdvanceMode();
 #if WITH_DEV_AUTOMATION_TESTS
+    friend class FAC2EffectResourceTest;
     friend class FAC2AppearanceRampTest;
     friend class FAC2AttachmentStreakTest;
+    friend class FAC2MillRepairTest;
 #endif
     bool PlayModelEffect(uint32 Effect,float Strength,USceneComponent* Target,bool CreatureIdle);
     struct FImpl;

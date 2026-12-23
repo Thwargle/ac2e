@@ -1,0 +1,15 @@
+AC2:Unreal 0.11.11 for Linux x86_64
+
+VR preview
+
+Start your OpenXR runtime and connect your headset and controllers. Start the game with ./Play-AC2 --vr from this release. For older installations, run ./Play-AC2 --update first. Desktop play remains the default. Keep using your existing DAT folder and server profile.
+
+Point with either controller to use menus, enter text on the virtual keyboard and switch between first-person and third-person views. Use Controls to rebind actions and Weapons to choose your dominant hand or adjust bow draw distance.
+
+Swing melee weapons, draw a bow, throw a javelin or aim a spell. Other players see normal AC2 movement and combat animations. Controller poses stay local.
+
+Combat and interface fixes
+
+Empyrean orb attacks now use the release cues on the attached animation rig. The shortcut bar and VR casting respect skill and shared recovery timers. This build also includes improvements to shortcuts, animation transitions and skill effects.
+
+VR is a preview. Physical headset testing is still pending.

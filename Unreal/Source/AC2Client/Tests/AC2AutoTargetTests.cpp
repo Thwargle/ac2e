@@ -45,6 +45,20 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
         Actor->SetRootComponent(Root);Root->RegisterComponent();Actor->SetActorLocation(Focus+FVector(200,0,0));O->Actor=Actor;
         Net.Objects.Add(Id,MoveTemp(O));
     }
+    {
+        auto Desc=MakeShared<FJsonObject>();
+        Desc->SetStringField(TEXT("event"),TEXT("player_description"));
+        Desc->SetNumberField(TEXT("icon"),0x41000003);
+        auto Name=MakeShared<FJsonObject>();Name->SetStringField(TEXT("literal"),TEXT("Player name"));
+        Desc->SetObjectField(TEXT("name"),Name);
+        TArray<TSharedPtr<FJsonValue>> Pair{MakeShared<FJsonValueNumber>(100),MakeShared<FJsonValueNumber>(MAX_uint32)};
+        Desc->SetArrayField(TEXT("packages"),{MakeShared<FJsonValueArray>(Pair)});
+        Net.Handle(Desc);
+        const auto& Existing=*Net.Objects[Net.PlayerId];
+        TestTrue(TEXT("Private metadata updates the player without replacing the world actor"),
+            Existing.Name==TEXT("Player name") && Existing.Icon==0x41000003 && Existing.Placed && Existing.Instance==7 &&
+            Net.PlayerPackages.FindRef(100)==MAX_uint32 && Net.Objects[Enemy]->Name==Enemy);
+    }
     auto Story=[&](uint32 Skill,const FString& Attacker,const FString& Owner,int32 Stamp=7,const FString& Target=TEXT("101")){
         auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("event"),TEXT("story_target"));J->SetStringField(TEXT("id"),Target);
         J->SetStringField(TEXT("owner"),Owner);J->SetStringField(TEXT("attacker"),Attacker);
@@ -57,6 +71,13 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
     TestFalse(TEXT("Auto selection does not attack or switch stance"),Net.Combat || Sent.Contains(TEXT("attack")) || Sent.Contains(TEXT("combat")));
     Story(6,Other,Other);TestTrue(TEXT("Another attacker cannot steal the current selection"),Net.TargetId==Enemy && Read().IsEmpty());
     TestEqual(TEXT("Last attacker still updates with an existing target"),Net.LastAttackerId,Other);
+    Net.SelectRememberedTarget(true);
+    TestTrue(TEXT("Last attacker selects the second enemy"),Net.TargetId==Other && Read().Contains(Other));
+    Net.SelectRememberedTarget(false);
+    TestTrue(TEXT("Previous selection returns to the first enemy"),Net.TargetId==Enemy && Read().Contains(Enemy));
+    Net.SelectRememberedTarget(false);
+    TestTrue(TEXT("Repeated previous selection swaps back"),Net.TargetId==Other && Read().Contains(Other));
+    Net.SelectTarget(Enemy);Read();
     Net.Objects[Enemy]->Health=0;Story(6,Other,Other);
     TestTrue(TEXT("Selected corpse remains selected for looting"),Net.TargetId==Enemy && Read().IsEmpty());
     Net.TargetId.Reset();Net.AutoTarget=false;Story(6,Enemy,Enemy);
@@ -174,7 +195,7 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
         RemovedCommands.Contains(TEXT("stop_target")) && RemovedCommands.Find(TEXT("stop_target"))<RemovedCommands.Find(Enemy));
     Remove(Enemy,7);const auto EmptyCommands=Read();
     TestTrue(TEXT("No remaining foe clears selection and preserves stance"),Net.TargetId.IsEmpty() && Net.Combat && EmptyCommands.Contains(TEXT("stop_target")));
-    Net.ClearWorld();TestTrue(TEXT("Leaving clears last attacker and selection"),Net.LastAttackerId.IsEmpty() && Net.TargetId.IsEmpty() && Net.AutoTarget);
+    Net.ClearWorld();TestTrue(TEXT("Leaving clears last attacker and selection"),Net.LastAttackerId.IsEmpty() && Net.PreviousTargetId.IsEmpty() && Net.PlayerPackages.IsEmpty() && !Net.PlayerDescription && Net.TargetId.IsEmpty() && Net.AutoTarget);
     return true;
 }
 #endif

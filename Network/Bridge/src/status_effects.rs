@@ -1,7 +1,7 @@
 //! The native EffectRegistry and its live WM_Effect record changes.
 use ac2_net::protocol::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn entry(graph: &PackedReference, id: u32) -> Option<&PackedEntry> {
     graph
@@ -41,7 +41,13 @@ pub fn registry(value: &PackValue) -> Option<Value> {
     if obj.pkg_id != 0x14f {
         return None;
     }
-    let NativeObject::Hash(records) = object(graph, *obj.slots.get(4)?)?.native.as_ref()? else {
+    let records_id = *obj.slots.get(4)?;
+    if records_id == u32::MAX && *obj.slots.get(11)? == u32::MAX {
+        // All 56 empty login profiles use null record and category maps.
+        // Clear any previous character's strip, even without an ARHash.
+        return Some(json!({"event":"status_effects","replace":true,"effects":[]}));
+    }
+    let NativeObject::Hash(records) = object(graph, records_id)?.native.as_ref()? else {
         return None;
     };
     let mut order_by_effect = HashMap::new();
@@ -58,6 +64,7 @@ pub fn registry(value: &PackValue) -> Option<Value> {
         }
     }
     let mut effects = Vec::new();
+    let mut selected = HashSet::new();
     for (key, id) in records.keys.iter().zip(&records.values) {
         let HashKey::Value(eid) = key else { continue };
         let (Ok(reference), Ok(effect_id)) = (u32::try_from(*id), u32::try_from(*eid)) else {
@@ -68,9 +75,15 @@ pub fn registry(value: &PackValue) -> Option<Value> {
         };
         if let Some(order) = order_by_effect.get(eid) {
             row["order"] = json!(order);
+            selected.insert(row["did"].as_u64()?);
         }
         effects.push(row);
     }
+    // 1485104138 #40 retains older records of the same boon. Slot 11
+    // selects the visible handle. Keep distinct definitions and partial
+    // registries even if the server omitted their category mappings.
+    effects.retain(|row| row.get("order").is_some()
+        || !row["did"].as_u64().is_some_and(|did| selected.contains(&did)));
     Some(json!({"event":"status_effects","replace":true,"effects":effects}))
 }
 
@@ -119,6 +132,59 @@ mod tests {
         assert_eq!(row["duration"], f32::MAX);
         assert!(update(0x82080017, &args[..args.len()-1]).is_none());
     }
+    #[test]
+    fn null_maps_clear_the_strip_but_a_dangling_reference_does_not() {
+        let mut graph = effect_registry(&[]);
+        let PackedEntry::Heap { object, .. } = &mut graph.entries[0] else { unreachable!() };
+        object.slots[4] = u32::MAX;
+        object.slots[11] = u32::MAX;
+        let event = registry(&PackValue::Reference(graph.clone())).unwrap();
+        assert_eq!(event, json!({"event":"status_effects","replace":true,"effects":[]}));
+        let PackedEntry::Heap { object, .. } = &mut graph.entries[0] else { unreachable!() };
+        object.slots[4] = 123456;
+        assert!(registry(&PackValue::Reference(graph)).is_none());
+    }
+
+    #[test]
+    fn indexed_copy_wins_even_if_the_old_record_appears_last() {
+        let grant = |eid, effect| EffectGrant {
+            eid, effect, time_cast: eid as f64, duration: 10800., flags: 0x42,
+        };
+        let mut graph = effect_registry(&[
+            grant(0x3e, 0x6f001b1f), grant(0x3d, 0x6f001b1f), grant(0x4e, 0x6f001dfa),
+        ]);
+        let PackedEntry::Heap { object, .. } = &mut graph.entries[2] else { unreachable!() };
+        let Some(NativeObject::Hash(index)) = &mut object.native else { unreachable!() };
+        index.keys = vec![HashKey::Value(17)];
+        index.values = vec![0x3e];
+        let event = registry(&PackValue::Reference(graph)).unwrap();
+        let effects = event["effects"].as_array().unwrap();
+        assert_eq!(effects.len(), 2);
+        assert_eq!(effects[0]["eid"], 0x3e);
+        assert_eq!(effects[0]["order"], 17);
+        assert_eq!(effects[1]["eid"], 0x4e);
+    }
+
+    #[test]
+    #[ignore = "Set AC2_EFFECT_REPLAY from audit_island_evidence.py --effect-replay"]
+    fn captured_login_strips_match_the_indexed_records() {
+        let file = std::fs::read(std::env::var_os("AC2_EFFECT_REPLAY").unwrap()).unwrap();
+        let cases: Vec<Value> = serde_json::from_slice(&file).unwrap();
+        assert!(!cases.is_empty());
+        for (i, case) in cases.into_iter().enumerate() {
+            let bytes: Vec<u8> = serde_json::from_value(case["graph"].clone()).unwrap();
+            let args = unpack_values(&bytes).unwrap();
+            assert_eq!(args.len(), 1);
+            let state = registry(&args[0]).unwrap();
+            assert_eq!(state["replace"], true);
+            let mut actual: Vec<[u32; 4]> = state["effects"].as_array().unwrap().iter()
+                .map(|row| ["eid", "did", "order", "flags"].map(|k| row[k].as_u64().unwrap() as u32))
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(json!(actual), case["visible"], "login registry {i}");
+        }
+    }
+
     #[test]
     fn registry_uses_instance_id_and_preserves_server_deadline() {
         let registry = effect_registry(&[EffectGrant {

@@ -2,7 +2,7 @@
 #include "AC2DatArchive.h"
 #include "Framework/Commands/InputChord.h"
 
-// Default gmClient keymaps, restricted to gmShortcutUI actions. Movement and
+// Default gmClient keymaps, including gmShortcutUI and target history actions. Movement and
 // camera controls keep their existing user-selected behavior.
 struct FAC2ShortcutKey
 {

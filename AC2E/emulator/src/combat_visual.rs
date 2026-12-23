@@ -49,13 +49,45 @@ pub fn recall_behavior(owner: u64, instance: u16, stamp: u16, behavior: u32, sto
     Ok(wire)
 }
 
-/// Native BehaviorParams with an explicit peace pose, using the same shared
-/// instance/stamp order as combat. This never grants inventory by itself.
+/// The source can only be a published ground object. Inventory and corpse
+/// contents have a visual but no world actor to hide.
+pub(crate) struct ItemDisplay {
+    pub visual: u32,
+    pub ground: Option<u64>,
+}
+
+/// BehaviorParams::StreamPack 00679220. Target_Parent and Target_UnParent
+/// are already in the body clips, so no extra FX messages are necessary.
+pub(crate) fn item_reach(
+    owner: u64, instance: u16, stamp: u16, drop: bool, display: Option<ItemDisplay>,
+) -> Result<Vec<u8>, WorldError> {
+    let mut wire = prefix(DO_BEHAVIOR, owner, instance, stamp)?;
+    let display = display.filter(|v| v.visual >> 24 == 0x1f);
+    let mut fields = 3u32; // Behavior and explicit peace pose.
+    if let Some(item) = &display {
+        fields |= 0x10000;
+        if item.ground.is_some() {
+            fields |= 0x2000;
+        }
+    }
+    wire.extend(fields.to_le_bytes());
+    wire.extend((if drop { PUTDOWN } else { PICKUP }).to_le_bytes());
+    wire.extend(PEACE.to_le_bytes());
+    if let Some(item) = display {
+        if let Some(id) = item.ground {
+            wire.extend(id.to_le_bytes());
+        }
+        wire.extend(item.visual.to_le_bytes());
+        wire.extend(0u32.to_le_bytes()); // Base item appearance.
+        wire.extend(0x0200_0000u32.to_le_bytes()); // Empty appearance hash, bucket index 2.
+    }
+    Ok(wire)
+}
+
 pub fn item_motion(owner:u64,instance:u16,stamp:u16,drop:bool,stop:bool)->Result<Vec<u8>,WorldError> {
-    let mut wire=prefix(if stop {0x10080}else{DO_BEHAVIOR},owner,instance,stamp)?;
-    if !stop {wire.extend(3u32.to_le_bytes());}
+    if !stop { return item_reach(owner, instance, stamp, drop, None); }
+    let mut wire=prefix(0x10080,owner,instance,stamp)?;
     wire.extend((if drop {PUTDOWN}else{PICKUP}).to_le_bytes());
-    if !stop {wire.extend(PEACE.to_le_bytes());}
     Ok(wire)
 }
 
@@ -148,6 +180,18 @@ pub fn obelisk_speed(owner: u64, instance: u16, stamp: u16, active: bool) -> Res
     Ok(vec![motion, private_stat(0x127, velocity), private_stat(0x128, secondary)])
 }
 
+// 1485087416 #2134, #2350 and 1484598119 #23770. AC2E serves the
+// stock parent and appearance table. Icefire renumbered both resources.
+pub(crate) fn mill_descriptor(repaired: bool) -> Vec<u8> {
+    [0x102u32, 0x1f000d95, 0x21, 0x40000002, 0x02000001,
+     0x2000025f, 0x02000001, 0x4100000c, (u32::from(repaired) as f32).to_bits()]
+        .into_iter().flat_map(u32::to_le_bytes).collect()
+}
+pub(crate) fn mill_update(owner: u64, instance: u16, stamp: u16, repaired: bool) -> Result<Vec<u8>, WorldError> {
+    let mut wire = prefix(0x1009f, owner, instance, stamp)?;
+    wire.extend(mill_descriptor(repaired));
+    Ok(wire)
+}
 pub fn appearance(owner:u64, instance:u16, stamp:u16, visual:&[u8]) -> Result<Vec<u8>, WorldError> {
     if crate::appearance::visual_len(visual) != Some(visual.len()) {return Err(WorldError::InvalidValue);}
     let mut wire=prefix(0x1009f,owner,instance,stamp)?;
@@ -184,16 +228,30 @@ pub fn mode_id(owner: u64, instance: u16, stamp: u16, mode: u32) -> Result<Vec<u
 /// PhysicsStory, whose native StoryManager creates a fresh behavior context.
 /// Damage remains in the existing authoritative encounter/victim update path.
 pub fn weapon_attack(owner: u64, instance: u16, stamp: u16, mode: u32) -> Result<Vec<u8>, WorldError> {
-    attack_behavior(owner,instance,stamp,match mode {MAGIC=>MAGIC_AUTO,MISSILE|BOULDER=>MISSILE_AUTO,_=>MELEE_AUTO})
+    attack_behavior(owner,instance,stamp,auto_behavior(mode))
+}
+
+pub(crate) fn auto_behavior(mode: u32) -> u32 {
+    match mode { MAGIC => MAGIC_AUTO, MISSILE | BOULDER => MISSILE_AUTO, _ => MELEE_AUTO }
 }
 pub fn attack_behavior(owner:u64,instance:u16,stamp:u16,behavior:u32)->Result<Vec<u8>,WorldError> {
+    basic_story(owner, instance, stamp, behavior, None)
+}
+pub(crate) fn basic_story(
+    owner: u64, instance: u16, stamp: u16, behavior: u32, skill: Option<(u32, f32)>,
+) -> Result<Vec<u8>, WorldError> {
     let mut wire = prefix(DO_STORY, owner, instance, stamp)?;
-    wire.extend(0x26u32.to_le_bytes()); // Attacker, behavior, basic-attack flag.
+    wire.extend((if skill.is_some() {0x36u32} else {0x26u32}).to_le_bytes());
     wire.extend(owner.to_le_bytes());
-    wire.extend(0x601u32.to_le_bytes()); // Behavior, propagate, send-event.
+    // Paired attacks carry an explicit time scale before propagate/send-event.
+    wire.extend((if skill.is_some() { 0x605u32 } else { 0x601u32 }).to_le_bytes());
     wire.extend(behavior.to_le_bytes());
+    if let Some((_, rate)) = skill {
+        wire.extend(rate.to_le_bytes());
+    }
     wire.extend(1u32.to_le_bytes()); // Propagate to the held weapon.
     wire.extend(0u32.to_le_bytes()); // No interpreted completion callback.
+    if let Some((id, _)) = skill { wire.extend(id.to_le_bytes()); }
     wire.extend(0u32.to_le_bytes()); // No duplicated damage hooks.
     Ok(wire)
 }
@@ -268,6 +326,14 @@ pub fn damage_story_for_skill(victim:u64,instance:u16,stamp:u16,attacker:u64,
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_auto_has_skill_and_no_duplicate_damage_or_request() {
+        let wire = super::basic_story(1, 1, 2, 0x4100008f, Some((0x331, 1.2))).unwrap();
+        let tail: Vec<_> = wire[16..].chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(tail, [0x36, 1, 0, 0x605, 0x4100008f, 1.2f32.to_bits(), 1, 0, 0x331, 0]);
+    }
+
     use super::*;
     #[test]
     fn stop_fx_uses_native_stamp_and_has_no_scalar_payload() {

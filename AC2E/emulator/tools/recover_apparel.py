@@ -78,9 +78,15 @@ def recover(directory):
             # admit new restricted profiles when extending the source corpus.
             if ints.get(0x2bc, 1) != 1: continue
             if records[did]['visual'] != vis: continue
-            # Restrict recovery to the proved simple physics descriptor. More
-            # complicated quest effects need their own server implementation.
-            if profile.portal.read(dids[1]) != struct.pack('<4I',11,dids[1],0x40000001,vis): continue
+            # The Empyrean breastplate uses the same pile properties as the
+            # adjacent Opal boots. Confirm the full record and usage gates.
+            expected = struct.pack('<4I', 11, dids[1], 0x40000001, vis)
+            if did == 0x470037dd and dids[1] == 0x47003841:
+                if (race, slot) != (16, 2) or any(0x2bd <= key <= 0x2cc or key == 0x2d8 for key in ints):
+                    continue
+                expected = struct.pack('<11I', 0x8b, dids[1], 0x40000001, vis,
+                                       1, 0x40000003, 2, 0x4100002d, 1, 0x4100027a, 1)
+            if profile.portal.read(dids[1]) != expected: continue
             for asset in (male, female, dids[1], vis): profile.portal.read(asset)
             p = records[did]['props']
             armor = p.get(0x410000a7, ints.get(0x262))

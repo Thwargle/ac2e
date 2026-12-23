@@ -1,6 +1,14 @@
 #pragma once
 #include "AC2AssetReader.h"
 
+// Some DAT faces repeat a vertex (including the closing point of a fan).
+// Keep polygon and material slots intact, but only submit full triangles.
+inline void AppendAC2Triangle(TArray<int32>& Out, int32 A, int32 B, int32 C)
+{
+    if (A != B && B != C && C != A)
+        Out.Append({A, C, B}); // AC counter-clockwise to Unreal clockwise.
+}
+
 // CBaseMesh/CStaticMesh::StreamPack and CPolygon::UnPack (Legions 7160).
 // Called after render degrades. Material-free meshes still carry the authored
 // walkable ramps; visual triangles and alpha blending do not define collision.
@@ -76,6 +84,6 @@ inline bool ReadAC2StaticCollision(FAC2AssetReader& R, int32 Vertices, TArray<in
     for (int32 I=0;I<Faces.Num();++I)
         if (!Portals.Contains(I))
             for (int32 J=1;J+1<Faces[I].Num();++J)
-                Indices.Append({Faces[I][0],Faces[I][J+1],Faces[I][J]});
+                AppendAC2Triangle(Indices, Faces[I][0], Faces[I][J], Faces[I][J+1]);
     Out=MoveTemp(Indices); return true;
 }

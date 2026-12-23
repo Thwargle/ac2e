@@ -40,7 +40,7 @@ impl Item {
 }
 /// Persisted equipment roll. Zero/None retains historical item semantics.
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-pub struct Roll {pub armor:u16,pub tint:u16,pub level:u16,pub damage:u16,pub crafted:bool,pub wear:u16}
+pub struct Roll {pub magic:crate::armor_magic::Magic,pub armor:u16,pub tint:u16,pub level:u16,pub damage:u16,pub crafted:bool,pub wear:u16,pub cache:u32}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inventory {
     items: BTreeMap<u64, Item>,
@@ -300,8 +300,8 @@ impl Inventory {
                     || item.stack_limit > MAX_STACK
                     || item.quantity > item.stack_limit
                     || item.equipment_mask & !0x7ff != 0
-                    || item.roll.is_some_and(|r|r.armor>1000||r.damage>1000||r.tint>1000||!(1..=150).contains(&r.level)
-                        ||item.quantity!=1||item.stack_limit!=1||if r.crafted { !crate::professions::valid_finish(item) }else if item.definition == crate::totem::TOTEM {crate::totem::charge(item).is_none()}else if r.damage>0{!crate::treasure_weapons::valid_finish(item)}else{r.wear!=0||r.armor==0||crate::apparel::recovered_slot(item.definition,item.visual)!=Some(item.equipment_mask)})
+                    || item.roll.is_some_and(|r|!r.magic.valid(item,r)||r.armor>1000||r.damage>1000||r.tint>1000||!(1..=150).contains(&r.level)
+                        ||item.quantity!=1||item.stack_limit!=1||if r.cache!=0 {crate::order_cache::instance(item).is_none()}else if r.crafted { !crate::professions::valid_finish(item) }else if item.definition == crate::totem::TOTEM {crate::totem::charge(item).is_none()}else if r.damage>0{!crate::treasure_weapons::valid_finish(item)}else{r.wear!=0||r.armor==0||crate::apparel::recovered_slot(item.definition,item.visual)!=Some(item.equipment_mask)})
                     || !matches!(item.location,Location::Bag(slot) if slot<BAG_SLOTS)
                 {
                     return Err(InventoryError::InvalidItem);
@@ -521,6 +521,16 @@ impl Command {
         match self {
             Self::LegacyDense(old) => old.encode().trim_start_matches('p').to_owned(),
             Self::ToolWear {item,previous,used} => format!("j,{item},{previous},{used}"),
+            Self::Grant(item) if item.roll.is_some_and(|r|r.magic!=Default::default()) => {
+                let slot=match item.location {Location::Bag(s)|Location::Equipped(s)=>s};
+                let r=item.roll.unwrap();
+                format!("E,{},{},{},{},{},{},{},{},{},{},{}",item.id,item.definition,item.visual,item.equipment_mask,slot,r.armor,r.tint,r.level,
+                    u8::from(r.crafted)*2+u8::from(r.magic.open),r.magic.spells[0],r.magic.spells[1])
+            },
+            Self::Grant(item) if item.roll.is_some_and(|r|r.cache!=0) => {
+                let slot=match item.location {Location::Bag(s)|Location::Equipped(s)=>s};
+                format!("K,{},{},{},{},{},{},{},{}",item.id,item.definition,item.visual,item.quantity,item.stack_limit,item.equipment_mask,slot,item.roll.unwrap().cache)
+            },
             Self::Grant(item) if item.roll.is_some_and(|r|r.crafted&&r.wear>0) => {
                 let r=item.roll.unwrap();format!("H,{},{},{},{},{},{},{},{},{},{},{},{}",item.id,item.definition,item.visual,item.quantity,item.stack_limit,item.equipment_mask,
                     match item.location{Location::Bag(s)|Location::Equipped(s)=>s},r.armor,r.tint,r.level,r.damage,r.wear)
@@ -595,9 +605,17 @@ impl Command {
         let word = |v: u64| u32::try_from(v).map_err(|_| InventoryError::InvalidItem);
         let command = match (kind, values.as_slice()) {
             ("j",[item,previous,used])=>Self::ToolWear{item:*item,previous:small(*previous)?,used:small(*used)?},
+            ("E",[id,did,visual,mask,slot,armor,tint,level,flags,a,b]) if *flags<4 && (*flags&1!=0 || *a!=0) => Self::Grant(Item{
+                id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:1,stack_limit:1,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
+                roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,crafted:*flags&2!=0,
+                    magic:crate::armor_magic::Magic{spells:[word(*a)?,word(*b)?],open:*flags&1!=0},..Default::default()})}),
+            ("K",[id,did,visual,quantity,limit,mask,slot,key])=>Self::Grant(Item{
+                id:*id, definition:word(*did)?, visual:word(*visual)?, quantity:word(*quantity)?, stack_limit:word(*limit)?,
+                equipment_mask:small(*mask)?, location:Location::Bag(small(*slot)?),
+                roll:Some(crate::order_cache::finish(word(*key)?).ok_or(InventoryError::InvalidItem)?)}),
             ("H",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage,wear])=>Self::Grant(Item{
                 id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
-                roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,wear:small(*wear)?,crafted:true})}),
+                roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,wear:small(*wear)?,crafted:true,..Default::default()})}),
             ("F",[id,did,visual,quantity,limit,mask,slot,armor,tint,level,damage])=>Self::Grant(Item{
                 id:*id,definition:word(*did)?,visual:word(*visual)?,quantity:word(*quantity)?,stack_limit:word(*limit)?,equipment_mask:small(*mask)?,location:Location::Bag(small(*slot)?),
                 roll:Some(Roll{armor:small(*armor)?,tint:small(*tint)?,level:small(*level)?,damage:small(*damage)?,crafted:true,..Default::default()})}),

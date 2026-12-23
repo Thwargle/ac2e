@@ -43,11 +43,16 @@ pub fn close(merchant: u64) -> Result<Vec<u8>, WorldError> {
 }
 /// Matching interpreted layouts; callers must verify their active WLib.
 pub const LAYOUTS: [(usize, u32); 3] = [(0x385d, 4), (0x382e, 11), (0x3812, 10)];
+// 7230 quartermaster materials for the starter quests and Drudge practice.
+const STARTER_STOCK: [Stock; 12] = [Stock::Potion, Stock::Weapon, Stock::Mucor, Stock::Tallow, Stock::Material(0x470010f3), Stock::Material(0x470010f5), Stock::Material(0x47001400),
+    Stock::Material(0x470010f2), Stock::Material(0x470010f4), Stock::Material(0x470010fe),
+    Stock::Material(0x4700141f), Stock::Material(0x470027a3)];
 const STORE_TEMPLATE: u32 = 0x6f00609a;
 const GOLD_DEFINITION: u32 = 0x47001108;
 pub const STOCK: [Stock; 16] = [Stock::Potion, Stock::Weapon, Stock::Mucor, Stock::Tallow, Stock::Material(0x470010f2),Stock::Material(0x470010f3),Stock::Material(0x470010f4),Stock::Material(0x470010f5),Stock::Material(0x470010fe),Stock::Material(0x470027a0),Stock::Material(0x470027a3),Stock::Material(0x4700141f),Stock::Material(0x47001400),Stock::Material(0x47002ad4),Stock::Material(0x470010fa),Stock::Material(0x470027a2)];
 /// Shared bounded AC2E price policy; unknown/quest items cannot be transmuted.
 pub fn sale_value(item:&Item)->Option<(&'static str,u32)> {
+    if let Some(s)=crate::order_cache::instance(item) {return Some((&s.name,s.value));}
     if let Some(stock)=Stock::for_item(item) {Some((stock.name(),stock.sell_price()))}
     else if crate::starter_gear::tradable(item) || crate::apparel::tradable(item) || crate::treasure_weapons::valid_finish(item) {Some(("equipment",3))}
     else {None}
@@ -192,8 +197,12 @@ impl Catalog {
                 (Stock::Mucor.definition(), mucor),
                 (Stock::Tallow.definition(), tallow),
             ]);
-        if legions {for stock in STOCK.iter().skip(4){let d=stock.definition();metadata.insert(d,Metadata::load(portal,d)?);}}
-        let resource_traders = if legions { resource_traders::load(portal)? } else { BTreeMap::new() };
+        let shelf = if legions { &STOCK[..] } else { &STARTER_STOCK[..] };
+        for stock in &shelf[4..] {
+            let d = stock.definition();
+            metadata.insert(d, Metadata::load(portal, d)?);
+        }
+        let resource_traders = if legions || crate::data_profile::unconverted_7230() { resource_traders::load(portal)? } else { BTreeMap::new() };
         for (_, stock) in resource_traders.values() {
             for offer in stock {
                 if let std::collections::btree_map::Entry::Vacant(entry) = metadata.entry(offer.definition()) {
@@ -207,7 +216,7 @@ impl Catalog {
         if let Some((template, stock)) = self.resource_traders.get(&entity) {
             return (*template, stock);
         }
-        let stock = if self.store_template == STORE_TEMPLATE { &STOCK[..4] } else { &STOCK[..] };
+        let stock = if self.store_template == STORE_TEMPLATE { &STARTER_STOCK[..] } else { &STOCK[..] };
         (self.store_template, stock)
     }
     pub fn metadata(&self, definition: u32) -> Option<Metadata> {

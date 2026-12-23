@@ -28,6 +28,16 @@ bool FAC2LandscapeDefs::Decode(TConstArrayView<uint8> Bytes, FString &Error)
         return false;
     }
     TerrainMask = TerrainBits == 32 ? MAX_uint32 : (1u << TerrainBits) - 1;
+    RoadWidth = AC2::F32(Bytes.GetData() + 24);
+    if (!FMath::IsFinite(RoadWidth) || RoadWidth < 0 || RoadWidth > CellSize)
+    {
+        Error = TEXT("Invalid landscape road width");
+        return false;
+    }
+    for (int32 I = 0; I < 4; ++I)
+        RoadOffset += AC2::U32(Bytes.GetData() + 28 + I * 4);
+    const uint32 RoadBits = AC2::U32(Bytes.GetData() + 44);
+    RoadMask = (1u << RoadBits) - 1;
     for (int32 I = 0; I < 256; ++I)
     {
         const float Height = AC2::F32(Bytes.GetData() + 52 + I * 4);
@@ -40,6 +50,47 @@ bool FAC2LandscapeDefs::Decode(TConstArrayView<uint8> Bytes, FString &Error)
         Heights.Add(Height);
     }
     return true;
+}
+
+uint32 AC2PhysicsTerrain(uint32 Material, TConstArrayView<uint8> Bytes)
+{
+    // PhysicsMaterial > PropertyCollection > TerrainType. All landscape and
+    // water materials in the two archives use this single scalar group.
+    constexpr uint32 Default = 0x80000001;
+    if ((Material >> 24) != 0x37 || Bytes.Num() != 40) return Default;
+    auto Word = [&](int32 I) { return AC2::U32(Bytes.GetData() + I*4); };
+    if (Word(0) != Material || Word(1) != 1 || Word(2) != 0x40000001 || Word(3) != 3) return Default;
+    for (int32 I = 4; I < 10; I += 2)
+        if (Word(I) == 0x40000036 && Word(I+1)) return Word(I+1);
+    return Default;
+}
+
+bool AC2OnRoad(const FAC2LandscapeDefs& Defs, const FAC2LandBlock& Land, double X, double Y)
+{
+    // CLandBlock::OnRoad / GetPhysicsMaterial. The four bits below denote
+    // SW, SE, NW, NE. Adjacent points form strips and lone tips taper.
+    constexpr double Side = 10.;
+    if (!Defs.RoadMask || Defs.RoadOffset >= 32 || Land.CellInfo.Num() != 289 ||
+        !(X >= 0 && X < 160 && Y >= 0 && Y < 160)) return false;
+    const int32 I = int32(X / Side), J = int32(Y / Side);
+    auto Road = [&](int32 A, int32 B) { return (Land.CellInfo[A * 17 + B] >> Defs.RoadOffset) & Defs.RoadMask; };
+    const double U = X - I*Side, V = Y - J*Side, W = Defs.RoadWidth;
+    const int32 Corners = (Road(I,J) ? 1 : 0) | (Road(I+1,J) ? 2 : 0) |
+                          (Road(I,J+1) ? 4 : 0) | (Road(I+1,J+1) ? 8 : 0);
+    const bool West = U < W, East = U > Side-W, South = V < W, North = V > Side-W;
+    switch (Corners)
+    {
+    case 1: return U+V < W;
+    case 2: return Side-U+V < W;
+    case 4: return U+Side-V < W;
+    case 8: return Side-U+Side-V < W;
+    case 6: return FMath::Abs(U+V-Side) < W;
+    case 9: return FMath::Abs(U-V) < W;
+    case 15: return true;
+    default:
+        return ((West && (Corners & 5) == 5) || (East && (Corners & 10) == 10) ||
+                (South && (Corners & 3) == 3) || (North && (Corners & 12) == 12));
+    }
 }
 
 bool FAC2LandBlock::Decode(uint32 ExpectedId, TConstArrayView<uint8> Bytes, FString &Error)

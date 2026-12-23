@@ -114,6 +114,10 @@ impl Reader<'_> {
 }
 
 pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
+    decode_with_story(function, bytes, None)
+}
+
+pub fn decode_with_story(function: u32, bytes: &[u8], expansion: Option<&[u8]>) -> Result<Request, WorldError> {
     if let Some(action)=crate::allegiance::membership::decode(function,bytes){return action.map(Request::AllegianceAction);}
     if crate::loot::handles(function){return crate::loot::decode(function,bytes).map(Request::Loot);}
     if bytes.len() > MAX_ARGUMENT_BYTES {
@@ -123,8 +127,9 @@ pub fn decode(function: u32, bytes: &[u8]) -> Result<Request, WorldError> {
     let request = match function {
         0x82130013 => {
             // PlayScenesDone echoes the issued A4 graph with a client-local reference ID.
-            let expected = crate::ui::menhir_story();
-            if bytes.len() != expected.len() || bytes[..8] != expected[..8] || bytes[12..] != expected[12..] {
+            let matches = |expected: &[u8]| bytes.len() >= 12 && bytes.len() == expected.len()
+                && bytes[..8] == expected[..8] && bytes[12..] == expected[12..];
+            if !expansion.is_some_and(matches) && !matches(&crate::ui::menhir_story()) {
                 return Err(WorldError::InvalidValue);
             }
             r.pos = bytes.len();
@@ -412,11 +417,48 @@ pub fn tell_receipt(recipient: &str, text: &str) -> Vec<u8> {
     }.to_broadcast()
 }
 
+/// quest.completed.2.elog, message 14. Amount precedes the nested quest title.
+/// The two variable IDs are stable in the 7148 and 7230 English tables.
+pub fn quest_xp(table: u32, amount: u64) -> Vec<u8> {
+    quest_xp_title(table, 0xa8607cec, amount)
+}
+
+pub fn quest_xp_title(table: u32, key: u32, amount: u64) -> Vec<u8> {
+    use ac2_net::protocol::{ScriptMessage, StringInfo, StringVariable};
+    let title = StringInfo { table_id: table, string_id: key, ..Default::default() };
+    ScriptMessage::DisplayStringInfo {
+        function: CHAT_STRING,
+        kind: 8,
+        text: StringInfo {
+            table_id: 0x250007fa,
+            string_id: 0xdaa117f4,
+            variables: vec![
+                (0xb1400000, StringVariable::Long { kind: 12, value: amount }),
+                (0x23562d3a, StringVariable::Nested(Box::new(title))),
+            ],
+            ..Default::default()
+        },
+    }.to_broadcast()
+}
+
 /// Native StringInfo reference. The client resolves localized text from its DAT.
 pub fn localized(table: u32, key: u32) -> Result<Vec<u8>, WorldError> {
     if table >> 24 != 0x25 || key == 0 { return Err(WorldError::InvalidValue); }
     Ok([5u32,1,1,0x44000100,0,0xffff006a,key,table,0,0]
         .into_iter().flat_map(u32::to_le_bytes).collect())
+}
+
+/// Native craft-result notice. Captured 82050011 uses channel 8 and a
+/// StringInfo reference with no substitutions (one, all, or failed).
+pub fn extraction_notice(major: bool, success: bool) -> Result<Vec<u8>, WorldError> {
+    let key = match (success, major) {
+        (false, _) => 0x8a19b545,
+        (true, false) => 0x8f4550fb,
+        (true, true) => 0x8f4554ff,
+    };
+    let mut args = localized(0x25007a56, key)?;
+    args.extend(integer(8));
+    private_call(CHAT_STRING, &args)
 }
 
 /// 82040019 -> 1aa400b2 -> 9aac000f -> native EndSpecialAttack.
@@ -441,6 +483,41 @@ mod tests {
         assert_eq!(decode(0x82130013, &bytes), Ok(Request::StoryScenesDone));
         bytes[140] ^= 1;
         assert!(decode(0x82130013, &bytes).is_err());
+    }
+    #[test]
+    fn quest_xp_matches_recorded_completion_with_normalized_reference() {
+        let mut event = quest_xp(0x25001300, 1_000_000);
+        assert_eq!(event.len(), 96);
+        event[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let hash = event[12..].iter().fold(0xcbf29ce484222325u64, |hash, &byte|
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3));
+        assert_eq!(hash, 0xa199494b3a407a4d);
+    }
+    #[test]
+    fn sundering_graph_matches_installed_edition_and_checks_the_complete_receipt() {
+        assert!(crate::ui::sundering_story(&[]).is_err());
+        for key in ["AC2_TEST_LEGIONS_PORTAL", "AC2_TEST_7230_PORTAL", "AC2_TEST_ICEFIRE_PORTAL"] {
+            let Some(path) = std::env::var_os(key) else { continue };
+            let mut dat = crate::dat::Dat::open(std::path::PathBuf::from(path)).unwrap();
+            let master = dat.read(0x70001a87).unwrap();
+            let blessing = crate::ui::drudge_story(&master).unwrap();
+            assert_eq!(blessing.len(), 1268);
+            let mut reply = blessing.clone();
+            reply[8..12].copy_from_slice(&0x3456u32.to_le_bytes());
+            assert_eq!(decode_with_story(0x82130013, &reply, Some(&blessing)), Ok(Request::StoryScenesDone));
+            reply[1200] ^= 1;
+            assert!(decode_with_story(0x82130013, &reply, Some(&blessing)).is_err());
+            assert!(crate::ui::drudge_story(&master[..3600]).is_err());
+            let story = crate::ui::sundering_story(&master).unwrap();
+            assert_eq!(story.len(), 1652);
+            let mut receipt = story.clone();
+            receipt[8..12].copy_from_slice(&0x351du32.to_le_bytes());
+            assert_eq!(decode_with_story(0x82130013, &receipt, Some(&story)), Ok(Request::StoryScenesDone));
+            assert!(decode(0x82130013, &receipt).is_err());
+            receipt[1624] ^= 1;
+            assert!(decode_with_story(0x82130013, &receipt, Some(&story)).is_err());
+            assert!(crate::ui::sundering_story(&master[..2500]).is_err());
+        }
     }
     #[test]
     fn requests_have_exact_types_lengths_and_bounded_text() {

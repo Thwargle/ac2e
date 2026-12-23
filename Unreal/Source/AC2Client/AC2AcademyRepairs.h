@@ -1,7 +1,7 @@
 #pragma once
 #include "CoreMinimal.h"
 
-// Bounded reconstruction for misplaced furnishings in the installed Legions DAT.
+// Bounded reconstruction for misplaced furnishings in the academy DATs.
 // These are placement repairs, not recovered retail values. Keep the cell,
 // ordinal, entity and original coordinate guards so other copies stay authored.
 inline bool RepairAC2AcademyPlacement(uint32 Cell,int32 Ordinal,uint32 Entity,
@@ -14,8 +14,9 @@ inline bool RepairAC2AcademyPlacement(uint32 Cell,int32 Ordinal,uint32 Entity,
         // authored height and the small separation between the two emitters.
         Origin+=FVector(1.6,.92,0);return true;
     }
-    const bool MushroomA=Ordinal==2 && Entity==0x4700058a && Origin.Equals(FVector(-291.15,351.79,-69.47),.03);
-    const bool MushroomB=Ordinal==6 && Entity==0x47000592 && Origin.Equals(FVector(-290.24,351.17,-69.52),.03);
+    // Icefire and Legions place the same two clusters here with different template IDs.
+    const bool MushroomA=Ordinal==2 && (Entity==0x4700058a || Entity==0x47003903) && Origin.Equals(FVector(-291.15,351.79,-69.47),.03);
+    const bool MushroomB=Ordinal==6 && (Entity==0x47000592 || Entity==0x47003904) && Origin.Equals(FVector(-290.24,351.17,-69.52),.03);
     if(Cell!=0x03fd012a || (!MushroomA && !MushroomB))return false;
     const FVector Root=Origin*100+BlockOffset;
     // Plant the whole cluster on this sloping floor. Sampling only its root

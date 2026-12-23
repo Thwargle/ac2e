@@ -86,6 +86,16 @@ bool FAC2Setup::Decode(uint32 Id, TConstArrayView<uint8> Bytes)
             if(S.Radius<0)R.Good=false;
             Spheres.Add(S);
         }
+        // CharacterSetup::UnPack stores height, radius, step up and step down
+        // immediately after the spheres. These are separate from mesh bounds.
+        if (R.Good && R.Left())
+        {
+            InteractionHeight = R.Float() * 100.f;
+            InteractionRadius = R.Float() * 100.f;
+            if (InteractionHeight < 0 || InteractionRadius < 0 ||
+                !FMath::IsFinite(InteractionHeight) || !FMath::IsFinite(InteractionRadius))
+                R.Good = false;
+        }
     }
     return R.Good && Rest.Num() == Parents.Num() && Bind.Num() == Parents.Num();
 }
@@ -100,6 +110,22 @@ TArray<FMatrix> FAC2Setup::World(const TArray<FTransform> &Pose, bool IncludeSca
         Out.Add(M);
     }
     return Out;
+}
+void FAC2AnimationImpulse::ReadList(FAC2AssetReader& R,TArray<FAC2AnimationImpulse>& Out,bool Script)
+{
+    Out.Reset();
+    const int32 Count=R.Count(12,4096);
+    for(int32 I=0;I<Count && R.Good;++I)
+    {
+        FAC2AnimationImpulse Cue;
+        Cue.Jump=R.Word()!=0;
+        if(!Cue.Jump)Cue.Velocity=R.Vector();
+        Cue.Number=R.Word();
+        Cue.Phase=R.Float();
+        if((!Script && Cue.Phase<0) || Cue.Phase>1)R.Good=false;
+        if(R.Good)Out.Add(Cue);
+    }
+    if(!R.Good)Out.Reset();
 }
 bool FAC2Animation::Decode(uint32 Id, TConstArrayView<uint8> Bytes)
 {
@@ -175,15 +201,7 @@ bool FAC2Animation::Decode(uint32 Id, TConstArrayView<uint8> Bytes)
             }
         }
         StoryTriggers.Sort();
-        N=R.Count(12,4096);
-        for(int32 I=0;I<N && R.Good;++I)
-        {
-            const bool Jump=R.Word()!=0;
-            if(!Jump)R.Take(12);
-            R.Word();const float Phase=R.Float();
-            if(!FMath::IsFinite(Phase)||Phase<0||Phase>1)R.Good=false;
-            if(Jump)JumpTriggers.Add(Phase);
-        }
+        FAC2AnimationImpulse::ReadList(R,Impulses);
         const bool HasHoldLoop=R.Word()!=0;
         const float Start=R.Float(), End=R.Float();
         if(HasHoldLoop)HoldLoop={Start,End};
@@ -275,7 +293,7 @@ TArray<FAC2Animation::FEffect> FAC2Animator::EffectsBetween(double From,double T
 bool FAC2FXScript::Decode(uint32 Id,TConstArrayView<uint8> Bytes)
 {
     // FxScript::StreamPack 7160 00628970: Trigger list, ImpulseTrigger list, period.
-    Effects.Reset();Period=0;FAC2AssetReader R(Bytes);
+    Effects.Reset();Impulses.Reset();Period=0;FAC2AssetReader R(Bytes);
     if(Id>>24!=0x57 || R.Word()!=Id)return false;
     int32 N=R.Count(28,4096);
     for(int32 I=0;I<N && R.Good;++I)
@@ -287,8 +305,7 @@ bool FAC2FXScript::Decode(uint32 Id,TConstArrayView<uint8> Bytes)
         if(!FMath::IsFinite(E.Phase)||E.Phase>1||!FMath::IsFinite(E.Probability)||!FMath::IsFinite(E.Intensity)||!FMath::IsFinite(E.Variation))R.Good=false;
         Effects.Add(E);
     }
-    N=R.Count(12,4096);
-    for(int32 I=0;I<N && R.Good;++I){if(!R.Word())R.Take(12);R.Take(8);}
+    FAC2AnimationImpulse::ReadList(R,Impulses,true);
     Period=R.Float();return R.End() && FMath::IsFinite(Period) && Period>0 && Period<=300;
 }
 TArray<FAC2Animation::FEffect> FAC2FXScript::EffectsBetween(float From,float To) const

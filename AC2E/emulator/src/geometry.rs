@@ -53,6 +53,7 @@ impl Occupancy {
 
 pub struct Geometry {
     world: Arc<Ac2WorldSource>,
+    lighthouse: Option<Arc<Ac2WorldSource>>,
     terrain: Terrain,
     blocks: BTreeMap<u32,(u64,bool)>,
     clock: u64,
@@ -64,8 +65,37 @@ impl Geometry {
         let dataset=ac2_dat::DatDataset::open(ac2_dat::DatOpenOptions::new(directory)).map_err(error)?;
         let store=Arc::new(ac2_db::ResourceStore::new(dataset));
         let world=Ac2WorldSource::open(store).map_err(error)?.ok_or_else(||error("Missing AC2 world definitions"))?;
-        Ok(Self{world,terrain:Terrain::new(),blocks:BTreeMap::new(),clock:0,loads:0})
+        Ok(Self{world,lighthouse:None,terrain:Terrain::new(),blocks:BTreeMap::new(),clock:0,loads:0})
     }
+    // The mixed 7230 profile has the patched cells but lacks the mesh BSPs.
+    // Only this interior block can use a second, explicitly selected source.
+    pub(crate) fn load_lighthouse(&mut self, server: &Path, client: Option<&Path>) -> io::Result<()> {
+        const BLOCK: u32 = 0x0bf10000;
+        let source = if let Some(directory) = client {
+            let mut base = crate::dat::Dat::open(server.join("cell_1.dat"))?;
+            let mut patched = crate::dat::Dat::open(directory.join("cell_1.dat"))?;
+            for id in 0x0bf10100..=0x0bf10120 {
+                if base.read(id)? != patched.read(id)? {
+                    return Err(error("Tou-Tou client/server room mismatch"));
+                }
+            }
+            Self::open(directory)?.world
+        } else {
+            Arc::clone(&self.world)
+        };
+        let mut check = Terrain::new();
+        let count = ac2_physics::load_block_interiors(
+            &source, &mut check, CellId::new(BLOCK | 0xffff),
+        ).map_err(error)?;
+        if count != 33 {
+            return Err(error(format!("Only {count}/33 Tou-Tou interiors have collision data")));
+        }
+        self.blocks.remove(&BLOCK);
+        self.terrain.remove_block(BLOCK);
+        self.lighthouse = Some(source);
+        Ok(())
+    }
+
     fn resident(&mut self,cell:u32)->bool {
         let block=cell&0xffff0000;self.clock+=1;
         if let Some(entry)=self.blocks.get_mut(&block){entry.0=self.clock;return entry.1;}
@@ -78,11 +108,14 @@ impl Geometry {
             if let Some((&old,_))=self.blocks.iter().min_by_key(|(_,e)|e.0){self.terrain.remove_block(old);self.blocks.remove(&old);}
         }
         let id=CellId::new(block|0xffff);
+        let world = if block == 0x0bf10000 {
+            self.lighthouse.as_ref().unwrap_or(&self.world)
+        } else { &self.world };
         let result=(||{
             // Dungeon-only blocks can have interior geometry without an outdoor mesh.
-            let land=ac2_physics::load_terrain_block(&self.world,&mut self.terrain,id)?;
-            let rooms=ac2_physics::load_block_interiors(&self.world,&mut self.terrain,id)?;
-            ac2_physics::load_block_objects(&self.world,&mut self.terrain,id)?;
+            let land=ac2_physics::load_terrain_block(world,&mut self.terrain,id)?;
+            let rooms=ac2_physics::load_block_interiors(world,&mut self.terrain,id)?;
+            ac2_physics::load_block_objects(world,&mut self.terrain,id)?;
             Ok::<_,ac2_db::ResourceError>(land||rooms>0)
         })();
         let ready=result.unwrap_or_else(|e|{eprintln!("Native collision unavailable for {block:08x}: {e}");false});
@@ -92,6 +125,36 @@ impl Geometry {
     fn position(p:Placement,up:f32)->Position {
         Position::new(p.cell,Frame::new(Vector::new(p.coordinates[0],p.coordinates[1],p.coordinates[2]+up),Quaternion::new(1.,0.,0.,0.)))
     }
+    // CPhysicsObj::CheckRayIntersect can return a valid BSP fraction with
+    // no normal (e.g. the Empyrean starting dais). Never infer walkability
+    // from a hit alone. Require a continuous supporting patch on both axes.
+    fn walkable_hit(&self, ray: &LosParameters) -> bool {
+        if ray.trace_result() != 1 || ray.delta() <= 0.0 { return false; }
+        let normal = ray.impact_normal();
+        if normal.z >= 0.57 { return true; }
+        let cell = ray.final_cell_id();
+        if cell & 0xffff < 0x100 || normal != Vector::ZERO { return false; }
+        let center = ray.end_point();
+        const STEP: f32 = 0.1;
+        let slope = |dx: f32, dy: f32| -> Option<f32> {
+            let mut steepest = 0.0f32;
+            for side in [-1., 1.] {
+                let top = Vector::new(center.x + side * dx, center.y + side * dy, center.z + 0.25);
+                let mut sample = LosParameters::new();
+                sample.set_ray(Ray::from_offset(top, Vector::new(0., 0., -0.5)), cell);
+                self.terrain.los_check(&mut sample);
+                if sample.trace_result() != 1 || sample.delta() <= 0.001 ||
+                    sample.final_cell_id() != cell { return None; }
+                let rise = (sample.end_point().z - center.z).abs();
+                if !rise.is_finite() { return None; }
+                steepest = steepest.max(rise / STEP);
+            }
+            Some(steepest)
+        };
+        slope(STEP, 0.).zip(slope(0., STEP)).is_some_and(|(x, y)| {
+            (1. + x*x + y*y).sqrt().recip() >= 0.57
+        })
+    }
     /// Verified near-foot contact, including upper floors and bridges.
     pub fn contact(&mut self,p:Placement)->bool {
         if !p.valid() || !self.resident(p.cell){return false;}
@@ -100,7 +163,7 @@ impl Geometry {
         self.terrain.los_check(&mut ray);
         // Native primitive rays return a zero-distance hit when starting inside
         // a prop. That is penetration, not supporting ground (as in ground()).
-        ray.trace_result()==1 && ray.delta()>0.001 && ray.impact_normal().z>=0.57 &&
+        ray.delta()>0.001 && self.walkable_hit(&ray) &&
             (ray.end_point().z-p.coordinates[2]).abs()<=0.3
     }
     /// Authoring guard for terrestrial actors; underwater floors are valid
@@ -136,7 +199,7 @@ impl Geometry {
         let mut ray=LosParameters::new();
         ray.set_ray(Ray::from_offset(Self::position(p,up).frame.origin,Vector::new(0.,0.,-up-down)),p.cell);
         self.terrain.los_check(&mut ray);
-        if ray.trace_result()!=1||ray.impact_normal().z<0.57{return None;}
+        if !self.walkable_hit(&ray){return None;}
         let hit=ray.end_point();
         // A ray starting inside solid geometry can report its start as a hit.
         // That is not a floor and must never lift an actor onto a wall/ceiling.
@@ -230,4 +293,151 @@ impl Geometry {
         if !self.body_fits(floor,radius,height){return None;}
         Some(floor)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lighthouse_geometry() {
+    let Some(portal) = std::env::var_os("AC2_TEST_ICEFIRE_PORTAL").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let client = portal.parent().unwrap();
+    for name in ["AC2_TEST_7230_PORTAL", "AC2_TEST_LEGIONS_PORTAL"] {
+        if let Some(path) = std::env::var_os(name).map(std::path::PathBuf::from) {
+            let base = path.parent().unwrap();
+            let mut geometry = Geometry::open(base).unwrap();
+            assert!(geometry.load_lighthouse(base, None).is_err());
+            assert!(geometry.load_lighthouse(base, Some(client)).is_err());
+        }
+    }
+    let mut geometry = Geometry::open(client).unwrap();
+    geometry.load_lighthouse(client, Some(client)).unwrap();
+    let text = include_str!("../content/portal-routes.tsv");
+    let arrivals = text.lines().filter(|line| {
+        line.starts_with("8140d70300000048") || line.starts_with("8140d70300000049")
+    }).map(|line| (line, 6));
+    let actors = include_str!("../content/tou-tou-v1.tsv").lines()
+        .filter(|line| line.starts_with("8140") && !line.starts_with("8140d70300000048"))
+        .map(|line| (line, 3));
+    let mut count = 0;
+    for (line, k) in arrivals.chain(actors) {
+        let row = line.split('\t').collect::<Vec<_>>();
+        let p = Placement {
+            cell: u32::from_str_radix(row[k], 16).unwrap(),
+            coordinates: std::array::from_fn(|i| row[k+1+i].parse().unwrap()),
+            heading: 0,
+        };
+        let feet = geometry.ground(p, 1., 2.).expect("arrival must have a native floor");
+        assert_eq!(p.cell, feet.cell);
+        assert!(p.distance(feet).unwrap() < 0.55);
+        assert!(geometry.body_fits(feet, 0.35, 1.8), "{line}");
+        count += 1;
+    }
+    assert_eq!(count, 5);
+}
+
+#[cfg(test)]
+#[test]
+fn lighthouse_stair_round_trip() {
+    use crate::movement::{ClientPosition, Motion};
+    use ac2_net::protocol::{CellPosition, ClientPosition as Report};
+    use ac2_physics::{PhysicsBody, SetPositionError, PHYSICS_QUANTUM};
+    let Some(portal) = std::env::var_os("AC2_TEST_ICEFIRE_PORTAL").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let client = portal.parent().unwrap();
+    let mut geometry = Geometry::open(client).unwrap();
+    geometry.load_lighthouse(client, Some(client)).unwrap();
+    let point = |text: &str, key: &str, index: usize| {
+        let line = text.lines().find(|line| line.starts_with(key)).unwrap();
+        let row = line.split('\t').collect::<Vec<_>>();
+        Placement {
+            cell: u32::from_str_radix(row[index], 16).unwrap(),
+            coordinates: std::array::from_fn(|i| row[index+1+i].parse().unwrap()),
+            heading: 0,
+        }
+    };
+    let start = point(include_str!("../content/portal-routes.tsv"), "8140d70300000048", 6);
+    let objects = include_str!("../content/tou-tou-v1.tsv");
+    let exit = point(objects, "8140d70300000049", 3);
+    let sapper = point(objects, "8140d7030000004a", 3);
+    let chest = point(objects, "8140d7030000004b", 3);
+
+    assert!(geometry.resident(start.cell));
+    let store = geometry.world.resource_store();
+    let shape = ac2_physics::load_body_shape(store, DataId::new(0x1f000023)).unwrap().unwrap();
+    let motion = ac2_world::load_ac2_motion_interp_desc(store, DataId::new(0x32000000)).unwrap().unwrap();
+    let origin = Geometry::position(start, 0.);
+    let mut human = PhysicsBody::new(origin, shape, Some(Arc::new((*motion).clone())));
+    assert_eq!(human.place(origin, 0, &geometry.terrain), SetPositionError::Ok);
+
+    // Each room winds 270 degrees. Steer along the treads with ordinary
+    // movement input. Never place the body again or prescribe a height.
+    let xy = |p: Placement| (p.coordinates[0], p.coordinates[1]);
+    let mut visited = std::collections::BTreeSet::new();
+    for side in [-80., 80.] {
+        let mut body = human.clone();
+        let mut server = Motion::new(start, 1);
+        let mut time = 0.;
+        let mut route = vec![(-3.8, -3.5)];
+        for i in 0..=6*18 {
+            let angle = (225. + 15. * i as f32).to_radians();
+            route.push((5.35 * angle.cos(), 5.35 * angle.sin()));
+        }
+        route.extend([(0., 0.), (-80., 0.), (-80., side), (-20., side), (-20., 0.), xy(sapper)]);
+        let back = route.iter().copied().rev();
+        let mut rooms = vec![];
+        for (x, y) in route.iter().copied().chain([xy(chest)]).chain(back).chain([xy(start), xy(exit)]) {
+            for tick in 0..1000 {
+                let state = body.movement_state();
+                let id = state.cell_id;
+                if rooms.last() != Some(&id) {
+                    visited.insert(id);
+                    rooms.push(id);
+                }
+                let dx = x - state.origin[0];
+                let dy = y - state.origin[1];
+                if dx.hypot(dy) < 0.42 {
+                    for target in [sapper, chest, exit] {
+                        if (x, y) == xy(target) {
+                            assert_eq!(id, target.cell);
+                            assert!((state.origin[2] - target.coordinates[2]).abs() < 0.55);
+                        }
+                    }
+                    break;
+                }
+                assert!(tick < 999, "stalled approaching {x}, {y} from {state:?}");
+                body.set_heading(dx.atan2(dy).to_degrees().rem_euclid(360.));
+                body.do_motion([0., 0.75, 0.]);
+                body.step_quantum(&geometry.terrain);
+
+                // Exercise the bridge's CPosition pack, the server stamp
+                // checks and the real landing policy on the same descent.
+                let moved = body.movement_state();
+                time += f64::from(PHYSICS_QUANTUM);
+                let bytes = Report {
+                    time,
+                    position: CellPosition { cell: moved.cell_id, origin: moved.origin },
+                    heading_degrees: moved.heading_degrees,
+                    motion: moved.do_motion,
+                    cancel_moveto: false,
+                    instance_stamp: 1,
+                    teleport_stamp: 0,
+                    force_position_stamp: 0,
+                    moveto_stamp: 0,
+                    jump_velocity: None,
+                }.encode();
+                let update = ClientPosition::decode(&bytes[4..]).unwrap();
+                server.accept(update).unwrap();
+                let feet = server.placement;
+                assert_eq!(feet.cell, moved.cell_id);
+                let damage = server.fall.resolve_landing(feet.coordinates[2], 100, || geometry.contact(feet));
+                assert_eq!(damage, 0, "stair fall at {feet:?}");
+            }
+        }
+        assert!(rooms.iter().take(7).copied().eq(0x0bf10100..=0x0bf10106));
+        assert!(rooms.iter().eq(rooms.iter().rev()));
+        assert_eq!(rooms[rooms.len()/2], chest.cell);
+    }
+    assert!(visited.into_iter().eq(0x0bf10100..=0x0bf10120));
 }

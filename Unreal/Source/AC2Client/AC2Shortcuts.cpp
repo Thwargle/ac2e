@@ -7,6 +7,15 @@
 #include "GameFramework/PlayerInput.h"
 #include "Engine/World.h"
 
+namespace
+{
+// gmShortcutUI::CheckShortcut removes type 40000004 at any slot, regardless of its enum value.
+FAC2Shortcut PlayableShortcut(const FAC2Shortcut& Binding)
+{
+    return Binding.IsEnumeration ? FAC2Shortcut{} : Binding;
+}
+}
+
 void SAC2GameUI::LoadShortcuts()
 {
     const auto* P=Mode->Characters.Active();if(!P)return;
@@ -25,11 +34,13 @@ void SAC2GameUI::LoadShortcuts()
     GConfig->GetInt(*Source,TEXT("Rows"),ShortcutRows,GGameUserSettingsIni);ShortcutRows=FAC2ShortcutGrid::Rows(ShortcutRows);
     if(Found){
         TArray<FString> Values;Saved.ParseIntoArray(Values,TEXT(","),false);
-        for(int32 I=0;I<FMath::Min(100,Values.Num());++I)Shortcuts[I]=FAC2Shortcut::Decode(Values[I]);
+        for(int32 I=0;I<FMath::Min(100,Values.Num());++I)Shortcuts[I]=PlayableShortcut(FAC2Shortcut::Decode(Values[I]));
         GConfig->GetInt(*Source,TEXT("Set"),ShortcutSet,GGameUserSettingsIni);ShortcutSet=FMath::Clamp(ShortcutSet,0,9);
     }else{
-        const uint32 Human[]={0xb0,0x60,0xcf},Lugian[]={0x166,0x111,0x1a0},Tumerok[]={0x2cc,0x2a0,0x316};
-        for(int32 I=0;I<3;++I)Shortcuts[I]=FAC2Shortcut::ForSkill((P->Race==2?Lugian:P->Race==4?Tumerok:Human)[I]);
+        constexpr int32 Categories[]={0,2,1};
+        for(int32 I=0;I<3;++I)
+            if(const uint32 Id=FAC2SkillData::Starter(P->Race,Categories[I]))
+                Shortcuts[I]=FAC2Shortcut::ForSkill(Id);
     }
     ShortcutScroll.Snap(ShortcutSet*ShortcutRowHeight);ShortcutTopRow=ShortcutSet;
     RefreshShortcutHeightOption(true);SyncGameOptions();SyncShortcuts();
@@ -44,7 +55,7 @@ void SAC2GameUI::SyncShortcuts()
     // Legacy local customizations are imported once. Future logins use the
     // authoritative profile, including an intentionally empty array.
     if(!ImportLocalShortcuts || !Net->SaveShortcuts(Shortcuts))
-        for(int32 I=0;I<100;++I)Shortcuts[I]=Net->ServerShortcuts[I];
+        for(int32 I=0;I<100;++I)Shortcuts[I]=PlayableShortcut(Net->ServerShortcuts[I]);
     ImportLocalShortcuts=false;LoadedShortcutSession=Net->ShortcutSession;LoadedShortcutRevision=Net->ShortcutRevision;
     GConfig->SetBool(*ShortcutOwner,TEXT("ServerImported"),true,GGameUserSettingsIni);
     SaveShortcuts();
@@ -183,6 +194,11 @@ bool SAC2GameUI::HandleShortcutAction(uint32 Action)
 {
     if(!FAC2ShortcutKeys::IsAction(Action))return false;
     if(ShortcutInputBlocked())return true;
+    if(Action==0x41000028 || Action==0x4100002a)
+    {
+        if(Mode->Network)Mode->Network->SelectRememberedTarget(Action==0x4100002a);
+        return true;
+    }
     LoadShortcuts();
     // Legions 7160 gmShortcutUI::ListenToMessage (00438AC0). The second
     // row requires two visible rows and cannot extend beyond binding 100.
@@ -206,8 +222,7 @@ int32 SAC2GameUI::ShortcutHitIndex(FName Key) const
 void SAC2GameUI::UseShortcutBinding(int32 Index)
 {
     if(ShortcutInputBlocked() || Index<0 || Index>=100)return;
-    const auto Binding=Shortcuts[Index];if(Binding.IsEmpty())return;
-    if(Binding.IsEnumeration)return; // Preserve native enum commands until their execution is implemented.
+    const auto Binding=Shortcuts[Index];if(Binding.IsEmpty() || Binding.IsEnumeration)return;
     // Native ShortcutInfo type 40000003 is passed to CWInterface::ProcessText.
     // Use the same path as Enter, so chat/command validation stays authoritative.
     if(!Binding.Text.IsEmpty()){Submit(Binding.Text);return;}
@@ -223,7 +238,7 @@ void SAC2GameUI::UseShortcutBinding(int32 Index)
     const uint32 Skill=Binding.Skill;
     if(!Mode->Network){if(Index%10==0)Mode->Attack();else if(Index%10==1)Mode->CastBurst(Mode->PreviewEffect);return;}
     if(!ShortcutAllowed(Skill))return;
-    if(!Mode->Network->DirectLogin && (Skill==0xb0 || Skill==0x166 || Skill==0x2cc))Mode->Network->Attack();
+    if(!Mode->Network->DirectLogin && (Skill==0xb0 || Skill==0x166 || Skill==0x2cc || Skill==0x77a || Skill==0x840))Mode->Network->Attack();
     else if(Skill==0x343)Mode->Network->Recall();else Mode->Network->CastSkill(Skill);
 }
 int32 SAC2GameUI::ShortcutItemIndex(const FString& Id) const
@@ -378,7 +393,7 @@ void SAC2GameUI::BuildShortcuts()
         const FString Equipment=Binding.Skill?SkillEquipmentHint(Binding.Skill,EquipmentBlocked):FString();
         const auto ServerNow=Net?Net->ServerTime():TOptional<double>();
         const auto Reset=Binding.Skill && ServerNow.IsSet() && SkillData.Get(Binding.Skill).HasImplements?
-            Net->SkillCooldown(Binding.Skill,SkillData.Get(Binding.Skill).ResetSeconds,ServerNow.GetValue()):FAC2SkillCooldown();
+            Net->SkillCooldown(Binding.Skill,SkillData.Get(Binding.Skill),ServerNow.GetValue()):FAC2SkillCooldown();
         const double Remaining=ServerNow.IsSet()?Reset.Remaining(ServerNow.GetValue()):0.;
         // gmShortcutUI::CheckSkill/UpdateTimeLeft: equipment failure covers the
         // icon completely; a live server reset moves the same native fill down.

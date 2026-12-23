@@ -91,8 +91,16 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
                 Add(0x40000007,0,TEXT(""),2);Add(0x40000004,0,TEXT("Damage: "));Add(0x40000004,0xbe5b6513,TEXT("12 - 18"));Add(0x40000006);Add(0x40000006);
                 Add(0x40000004,0x22649835,TEXT("Cold:"));Add(0x40000006);
                 Add(0x40000007,0,TEXT(""),1);Add(0x40000004,0xfefefefe,TEXT("Unknown appearance keeps readable body text."));
+                Add(0x40000006);Add(0x40000004,0,TEXT("Time remaining: "));Add(0x40000008,0xbe5b6513,TEXT(""),10000);
                 J->SetArrayField(TEXT("nodes"),Nodes);return J;
-            }());Tick();
+            }());
+            // The examination value is an absolute timestamp on the synchronized game clock.
+            auto Sync=[&](double Now){
+                auto Clock=Event(TEXT("clock"),TEXT(""));
+                Clock->SetNumberField(TEXT("server_time"),Now);Net.Handle(Clock);Tick();
+            };
+            Sync(1010);
+            TestTrue(TEXT("Examine uses synchronized hours and minutes"),Shows(TEXT("2:29")));
             auto FindText=[&](const TCHAR* T){return UI->Native.Nodes.FindByPredicate([&](const auto& N){return N.Text==T;});};
             const auto* Title=FindText(TEXT("Focus"));const auto* Heading=FindText(TEXT("Weapon Stats:"));
             const auto* Label=FindText(TEXT("Damage: "));const auto* Number=FindText(TEXT("12 - 18"));const auto* Effect=FindText(TEXT("Cold:"));
@@ -146,6 +154,11 @@ bool FAC2LiveExaminationTest::RunTest(const FString&)
                 }
             }
 #endif
+            Sync(6250);
+            TestTrue(TEXT("Time sync advances the existing examine clock"),Shows(TEXT("1:02")));
+            Sync(10010);
+            TestTrue(TEXT("Expired examination countdown stops at zero"),Shows(TEXT("0:00")));
+            TestTrue(TEXT("Advancing a timer issues no examination requests"),ReadCommands().IsEmpty());
             UI->ClosePanels();Due();ReadCommands();
         }
 

@@ -72,6 +72,7 @@ bool FAC2HeldRunningTest::RunTest(const FString&) {
         TestTrue(FString::Printf(TEXT("Same-frame hand attachment sex %X tall %d, error %.3f cm"),Avatar.Sex,int(Tall),MaxGripError),MaxGripError<.05);
         TestTrue(TEXT("Weapon size is independent of avatar height"),Weapon->GetActorScale3D().Equals(FVector::OneVector,.001));
     }
+    World->EndPlay(EEndPlayReason::Quit);
     Mode->Network.Reset();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
 }
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2HeldItemTest,"AC2.Data.TumerokHeldWeapons",

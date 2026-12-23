@@ -1,0 +1,28 @@
+# Reviewed on Icefire revision 1796681563767140300 and Legions. IDs and animation map suffixes are hexadecimal.
+# skill  map1  map2  behavior  attackIndex:animationHook:milliseconds:speedMetresPerSecond,...  name
+# Zero speed means direct impact. A missing animation hook is flushed at the end of the clip.
+65	14	16	410000b7	1:1:869:40,2:1:869:40	Slithering Flames
+ac	14	16	410000a0	0:1:869:0,1:2:1301:0,2:3:1758:0	Hail Of Blows
+b1	14	16	41000090	0:1:631:0,1:2:1107:0	Twin Blades
+d1	14	16	410000f2	0:1:904:35,1:2:2062:35	Double Shot
+e4	14	16	4100009f	0:1:531:0,1:2:992:0	Paired Attack
+ec	14	16	410000a0	0:1:869:0,1:2:1301:0,2:3:1758:0	Triple Threat
+13e	18	33	410000a3	0:1:568:0,1:2:1040:0,2:3:1615:0,3:4:2124:0,4:5:2493:0,5:6:2862:0	Avalanche
+141	18	33	410000a1	0:1:678:0,1:2:1060:0,2:3:1421:0,3:4:1718:0	Cascade
+142	18	33	4100009a	0:1:319:0,1:1:319:0	Circle Of Pain
+143	18	33	410000a2	0:1:645:0,1:2:998:0,2:3:1327:0,3:4:1655:0,4:5:2318:0	Deluge
+144	18	33	410000a2	0:1:645:0,1:2:998:0,2:3:1327:0,3:4:1655:0,4:5:2318:0	Disruption
+145	18	33	410000a3	0:1:568:0,1:2:1040:0,2:3:1615:0,3:4:2124:0,4:5:2493:0,5:6:2862:0	Dissolution
+147	18	33	410000a0	0:1:331:0,1:2:788:0,2:3:915:0	Flurry
+14b	18	33	4100009b	0:1:343:0,1:2:454:0,2:3:1468:0,3:3:1468:0	Storm of Pain
+14d	18	33	4100009a	0:1:319:0,1:2:327:0,2:3:338:0,3:4:342:0,4:4:342:0	Vortex of Pain
+14e	18	33	41000099	0:1:2032:0,1:2:2667:0,2:2:2667:0	Wheel of Pain
+169	18	33	41000092	0:1:854:0,1:2:1261:0	Double Strike
+198	18	33	4100009f	0:1:670:0,1:2:1417:0	Cross Attack
+19a	18	33	410000f2	0:1:603:35,1:2:608:35	Double Throw
+19d	18	33	410000a0	0:1:331:0,1:2:788:0,2:3:915:0	Harry
+2cb	1c	34	4100008f	0:1:892:0,1:2:1215:0	Echoed Blow
+2db	1c	34	4100008f	0:1:892:0,1:2:1215:0	Bruise
+2e3	1c	34	4100008f	0:1:892:0,1:2:1215:0	Shred Hope
+300	1c	34	4100007a	0:1:1284:25,1:2:2042:35	Twin Shot
+312	1c	34	4100009f	0:1:542:0,1:2:1000:0	Double Thrust

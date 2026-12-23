@@ -31,6 +31,11 @@ struct FAC2BehaviorData
     TMap<uint32,float> Ramps;
     struct FModeRamp {uint32 FromElement,FromMode,ToElement,ToMode;float Seconds;};
     TArray<FModeRamp> ModeRamps;
+    // Authored adjacency order breaks ties between equal-length mode paths.
+    TMap<uint64,TArray<uint64>> ModePaths;
+    static uint64 State(uint32 Element,uint32 Mode){return (uint64(Element)<<32)|Mode;}
+    uint64 NextMode(uint64 From,uint64 To) const;
+    const FTransition* Transition(uint64 From,uint64 To) const;
     float Ramp(uint32 Behavior) const {const auto* R=Ramps.Find(Behavior);return R?*R:.25f;}
     float ModeRamp(uint32 FromElement,uint32 FromMode,uint32 ToElement,uint32 ToMode) const;
     uint32 InitialMode=0;

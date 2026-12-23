@@ -247,12 +247,63 @@ bool FAC2ConcurrentWindowsTest::RunTest(const FString&)
         UI->ShowSkills=false;Tick();UI->ToggleInventory();UI->ToggleInventory();Tick();
         TestEqual(TEXT("Resized dimensions survive reopening"),UI->Native.Bounds(TEXT("InventoryField")).Size(),Before.Size()+FIntPoint(130,110));
         const uint32 Quest=T(TEXT("QuestField"));
-        UI->ShowQuests=true;UI->Native.RootSizes.Add(Quest,FIntPoint(400,750));Tick();
+        // Equal bestowal times retain server order. A profile carries no update notice.
+        Json(TEXT(R"({"event":"quests","replace":true,"items":[{"id":42,"status":268435456,"bestowal":20,"changed":true},{"id":7,"status":268435456,"bestowal":20}]})"));
+        Tick();
+        TestTrue(TEXT("Profile preserves equal-time order and leaves the toolbar quiet"),
+            Net.Quests.Num()==2 && Net.Quests[0].Id==42 && !Net.Quests[0].Changed && !Net.PendingQuestId);
+        auto QuestState=[&](const TCHAR* State){
+            const auto* Button=UI->Native.Find(TEXT("QuestButton"));
+            return Button && Button->State==T(State);
+        };
+        auto UpdateObjective=[&](){
+            Json(TEXT(R"({"event":"quests","replace":false,"items":[{"id":42,"status":268435456,"bestowal":20,"phase":3,"name":{"literal":"Shelter duty"},"journal":{"literal":"Speak to the Scout."},"remaining":7400,"maxed_out":true,"changed":false}]})"));
+            Tick();
+        };
+        UpdateObjective();
+        TestTrue(TEXT("A silent quest update marks the closed toolbar"),!UI->ShowQuests && QuestState(TEXT("changed")));
+        UI->QuestTab=1;
+
+        UI->Native.RootSizes.Add(Quest,FIntPoint(400,750));
+        UI->Action(TEXT("Quests"));Tick();
         const auto* JournalBody=UI->Native.Find(0x85413ff5u);
         const auto* JournalTrim=UI->Native.Find(0xb21c3f68u);
         const auto QuestRect=UI->Native.Bounds(TEXT("QuestField"));
         TestTrue(TEXT("Quest content expands with its window"),JournalBody && JournalBody->Rect.Height()>650 && JournalBody->Rect.Width()>360);
         if(JournalTrim)TestTrue(TEXT("Quest bottom border keeps its authored height"),JournalTrim->Rect.Height()<40 && FMath::Abs(JournalTrim->Rect.Max.Y-QuestRect.Max.Y)<5);
+        auto JournalShows=[&](const TCHAR* Text){
+            return UI->Native.Nodes.ContainsByPredicate([&](const auto& Node){return Node.Window==Quest && Node.Text.Contains(Text);});
+        };
+        TestTrue(TEXT("Opening the journal follows the update and acknowledges the button"),
+            QuestState(TEXT("unchanged")) && UI->QuestTab==0 && UI->ExpandedQuests.Contains(42) && JournalShows(TEXT("Speak to the Scout.")));
+        TestTrue(TEXT("Underway timer takes priority over a maximum-solutions flag"),JournalShows(TEXT("2:03")));
+        UI->JournalAction(TEXT("QuestRow42"));Tick();
+        UpdateObjective();
+        TestTrue(TEXT("An identical reply leaves a read row closed"),!UI->ExpandedQuests.Contains(42) && !Net.Quests[0].Changed);
+        UI->JournalAction(TEXT("QuestRow7"));Tick();
+        Json(TEXT(R"({"event":"quests","replace":false,"items":[{"id":42,"status":805306368,"bestowal":20,"name":{"literal":"Shelter duty"},"retry":177600,"changed":false}]})"));
+        Tick();
+        TestTrue(TEXT("Completion activates Finished with the retry clock and result"),
+            UI->QuestTab==1 && JournalShows(TEXT("Completed")) && JournalShows(TEXT("2 days, 1 hour")));
+        Capture(FPaths::ProjectSavedDir()/TEXT("Screenshots/AC2-journal-completion.png"));
+        UI->Action(TEXT("Quests"));Tick();
+        TestTrue(TEXT("Closing acknowledges the updated row and preserves manual expansion"),
+            !UI->ExpandedQuests.Contains(42) && UI->ExpandedQuests.Contains(7) && !Net.Quests[0].Changed);
+        Json(TEXT(R"({"event":"quests","replace":true,"items":[]})"));
+        UI->ShowQuests=true;Tick();
+        TestTrue(TEXT("A new profile clears the old journal focus"),UI->QuestTab==0 && UI->ExpandedQuests.IsEmpty());
+        // A change below the fold should be brought into view only once.
+        for(uint32 Id=100;Id<130;++Id)
+        {
+            auto& Row=Net.Quests.AddDefaulted_GetRef();
+            Row.Id=Id;Row.Status=0x10000000;Row.Bestowal=Id;
+        }
+        UpdateObjective();
+        TestTrue(TEXT("Offscreen objective scrolls into view"),UI->JournalScroll>0 && JournalShows(TEXT("Speak to the Scout.")));
+        UI->JournalScroll=0;Tick();UpdateObjective();
+        TestTrue(TEXT("Duplicate update leaves the journal scrolled to the top"),UI->JournalScroll==0 && !JournalShows(TEXT("Speak to the Scout.")));
+        Json(TEXT(R"({"event":"quests","replace":true,"items":[]})"));
+        UpdateObjective();
         UI->ShowSkills=true;UI->SkillTab=0;
         UI->Native.RootSizes.Add(T(TEXT("SkillField")),FIntPoint(420,750));Tick();
         const auto* Modify=UI->Native.Find(TEXT("ModifyField"));

@@ -37,8 +37,14 @@ impl Store {
             .ok_or_else(|| invalid("You must be alive to drop items."))?;
         if !placement.valid() || self.drops.len()>=MAX_DROPS {return Err(invalid("No room for more ground items."));}
         let (_,item)=remove(&saved.inventory,item)?;
-        if item.definition==crate::warder_notebook::NOTEBOOK {
+        if crate::sundering::quest_item(item.definition) {
+            return Err(invalid("This item belongs to the Vault of the Sundering quest and must stay with you."));
+        }
+        if crate::warder_missions::protected(item.definition) || item.definition==crate::warder_notebook::NOTEBOOK {
             return Err(invalid("The Warder Scout's Notebook belongs to your quest and cannot be dropped or traded."));
+        }
+        if matches!(item.definition,crate::pumping_iron::BROKEN|crate::pumping_iron::REPAIRED|crate::pumping_iron::FERROUS) {
+            return Err(invalid("Keep the repair materials with you until you complete Pumping Iron."));
         }
         if item.definition==crate::esper_camp::BONE {
             return Err(invalid("The Drudge Cadre Bone belongs to your quest and cannot be dropped or traded."));

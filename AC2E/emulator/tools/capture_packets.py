@@ -113,6 +113,7 @@ class Message:
     time: float | None
     queue: int
     data: bytes
+    stream: int = 0  # Directional session ordinal, local to this recording.
 
 
 def fragments(payload):
@@ -143,7 +144,8 @@ def fragments(payload):
     return result
 
 
-def reassemble(raw, issues=None):
+def reassemble(raw, issues=None, *, track_streams=False):
+    streams = {}
     groups, done, storage = OrderedDict(), OrderedDict(), 0
     for timestamp, flow, payload in datagrams(raw):
         try: parts_in_packet = fragments(payload)
@@ -166,7 +168,8 @@ def reassemble(raw, issues=None):
             if len(parts) == count:
                 del groups[key]; storage -= sum(map(len,parts.values())); done[key] = None
                 if len(done) > 131072: done.popitem(last=False)
-                yield Message(timestamp,queue,b''.join(parts[i] for i in range(count)))
+                stream = streams.setdefault(key[:3], len(streams)) if track_streams else 0
+                yield Message(timestamp,queue,b''.join(parts[i] for i in range(count)),stream)
             while len(groups) > 8192 or storage > 16*1024*1024:
                 _, stale = groups.popitem(last=False); storage -= sum(map(len,stale.values()))
                 if issues is not None: issues['incomplete assembly evicted'] += 1

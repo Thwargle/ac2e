@@ -106,7 +106,10 @@ def convert(game_data):
             did=references[ref]
             try:
                 record=portal.read(did);node_count,pos=header(record,did);fields,pos=root(record,pos)
-                if len(fields)<24 or fields[0]!=skill or fields[2]>7 or fields[3]>150 or fields[20]>1000 or not 1<=fields[17]<=10000:
+                # Preserve the original common/racial masks and accept both
+                # expansion species. Arbitrary combined masks are unsupported.
+                if (len(fields)<24 or fields[0]!=skill or (fields[2]>7 and fields[2] not in (8,16))
+                        or fields[3]>150 or fields[20]>1000 or not 1<=fields[17]<=10000):
                     raise ValueError("unsupported skill common-field bounds")
                 forbidden,required=dependency_maps(record,pos,[fields[4],fields[6]])
                 if skill in forbidden or skill in required:

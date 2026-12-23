@@ -1,4 +1,6 @@
 #include "AC2Network.h"
+#include "AC2Animation.h"
+#include "AC2CharacterMovement.h"
 #include "AC2GameMode.h"
 #include "AC2Explorer.h"
 #include "Components/CapsuleComponent.h"
@@ -11,6 +13,58 @@
 #include "Misc/ScopeExit.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2NativePhysicsActionsTest,"AC2.Data.NativePhysicsActions",
+    EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
+bool FAC2NativePhysicsActionsTest::RunTest(const FString&)
+{
+    auto Tracks=MakeShared<FAC2NetworkSliders>();
+    FAC2AnimatorState State;
+    State.NetworkSliders=Tracks;
+    FAC2AnimatorInput Input;
+    Input.State=&State;
+    constexpr uint32 Scale=0x4000000a,Look=0x40000007;
+    TestEqual(TEXT("Initial scale"),Input.Slider(Scale),1.f);
+    Input.Look.X=.25;
+    TestEqual(TEXT("No network event retains look"),Input.Slider(Look),.25f);
+    Tracks->Move(Scale,0,2);
+    Tracks->Advance(.5);
+    TestEqual(TEXT("Track has a constant rate"),Input.Slider(Scale),.75f);
+    Tracks->Move(Scale,.00001,.1);
+    Tracks->Advance(.5);
+    TestEqual(TEXT("Equivalent target cannot restart a track"),Input.Slider(Scale),.5f);
+    Tracks->Move(Scale,1.,.25);
+    Tracks->Advance(.125);
+    TestEqual(TEXT("Retarget from current value"),Input.Slider(Scale),.75f);
+    Tracks->Advance(3);
+    TestEqual(TEXT("No overshoot"),Input.Slider(Scale),1.f);
+    Tracks->Move(Look,1.,.00001);
+    TestEqual(TEXT("Immediate remote slider"),Input.Slider(Look),1.f);
+    const TMap<uint32,uint32> Owners{{Scale,1},{Look,0}};
+    Tracks->Snapshot({{Scale,FVector2D(0.,-.5)}},Owners);
+    Tracks->Advance(1.);
+    TestEqual(TEXT("Snapshot uses absolute rate"),Input.Slider(Scale),.5f);
+    Tracks->Snapshot({},Owners);
+    TestEqual(TEXT("Absent weenie channel resets"),Input.Slider(Scale),0.f);
+    TestEqual(TEXT("Absent client channel survives"),Input.Slider(Look),1.f);
+    auto* Movement=NewObject<UAC2CharacterMovement>();
+    FAC2MotionValues Air;
+    Air.Terminal=5;
+    Movement->Velocity=FVector(900,-700,300);
+    Movement->ApplyAnimationImpulse(FVector(3,4,0),Air);
+    TestTrue(TEXT("Non-jump trigger leaves the ground and replaces velocity"),
+        Movement->MovementMode==MOVE_Falling && Movement->Velocity.Equals(FVector(300,400,0)));
+    Movement->ApplyAnimationImpulse(FVector(0,-6,8),Air);
+    TestTrue(TEXT("Native air terminal speed caps the complete vector"),
+        Movement->Velocity.Equals(FVector(0,-300,400)));
+    Movement->ApplyAnimationImpulse(FVector::ZeroVector,Air);
+    TestTrue(TEXT("A zero vector cancels prior motion"),Movement->Velocity.IsZero());
+    TestTrue(TEXT("Five metre falloff, unscaled lift"),AC2TargetedImpulse(FVector(300,400,0),
+        FVector::ZeroVector,10,true,.5).Equals(FVector(120,160,50)));
+    TestTrue(TEXT("Coincident source has lift only"),AC2TargetedImpulse(FVector::ZeroVector,
+        FVector::ZeroVector,10,true,-1).Equals(FVector(0,0,-100)));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2LookLifecycleTest,"AC2.Data.PlayerLookLifecycle",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2LookLifecycleTest::RunTest(const FString&)
@@ -75,6 +129,19 @@ bool FAC2LookLifecycleTest::RunTest(const FString&)
     Net.Time=2;Net.ReportPlayerLook(FVector(.2,0,.3));Sent=FPlatformProcess::ReadPipe(Commands);
     TestTrue(TEXT("camera pose is sent after head target expires"),Sent.Contains(TEXT("look_direction")));
     Net.Time=3;Net.ReportPlayerLook(FVector(.2,0,.3));TestTrue(TEXT("unchanged pose emits nothing"),FPlatformProcess::ReadPipe(Commands).IsEmpty());
+    auto Local=MakeUnique<FAC2Network::FObject>();Local->Instance=3;
+    Net.Objects.Add(Net.PlayerId,MoveTemp(Local));
+    auto Hover=MakeShared<FJsonObject>();
+    Hover->SetStringField(TEXT("event"),TEXT("motion"));Hover->SetStringField(TEXT("parameter"),TEXT("hover"));
+    Hover->SetStringField(TEXT("id"),Net.PlayerId);Hover->SetNumberField(TEXT("instance"),3);
+    auto* Movement=CastChecked<UAC2CharacterMovement>(Player->GetCharacterMovement());
+    const float Authored=Movement->GroundNative.Hover;
+    Hover->SetNumberField(TEXT("value"),.75);Net.Handle(Hover);
+    TestEqual(TEXT("Stamped hover reaches the movement profile"),Movement->GroundNative.Hover,.75f);
+    Hover->SetNumberField(TEXT("instance"),2);Hover->SetNumberField(TEXT("value"),-1);Net.Handle(Hover);
+    TestEqual(TEXT("Stale reset ignored"),Movement->GroundNative.Hover,.75f);
+    Hover->SetNumberField(TEXT("instance"),3);Net.Handle(Hover);
+    TestEqual(TEXT("Minus one restores the authored hover"),Movement->GroundNative.Hover,Authored);
     Net.ClearWorld();TestTrue(TEXT("session clear resets all head state"),Net.PlayerLookTarget.IsEmpty()&&Net.LookSelection.IsEmpty()&&Net.LookReporter.Sent==0);
     return true;
 }

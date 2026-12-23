@@ -130,7 +130,19 @@ bool AAC2GameMode::OpenWorld()
     FParse::Value(FCommandLine::Get(), TEXT("AC2Hour="), Hour);
     Sky->SetHour(Hour);
     if (bSmoke)
+    {
         Sky->TimeScale = 0;
+        // The calendar may select an opaque storm that intentionally hides
+        // every pre-fog layer. Use the same visible day as the sky render
+        // regression and exercise forced precipitation separately.
+        for (int32 I=0; I<32 && Sky->DayId()!=0x1a000002; ++I)
+            Sky->SetWeather(I);
+        if (Sky->DayId()!=0x1a000002)
+        {
+            FinishSmoke(false, TEXT("Missing native test sky day 1A000002"));
+            return false;
+        }
+    }
     Far = MakeUnique<FAC2FarTerrain>();
     if (!Far->Open(GetWorld(), DatDirectory, Error))
     {
@@ -442,8 +454,9 @@ void AAC2GameMode::UpdateEnvironment(float Delta)
         FHitResult Hit;
         FCollisionQueryParams Q;
         Q.AddIgnoredActor(P);
+        // A distant overhang above the entire local rain volume is not a roof here.
         bIndoors = InteriorBlock ||
-                   GetWorld()->LineTraceSingleByObjectType(Hit, Viewer, Viewer + FVector(0, 0, 10000),
+                   GetWorld()->LineTraceSingleByObjectType(Hit, Viewer, Viewer + FVector(0, 0, FAC2Effects::RainCeilingCm),
                                                            FCollisionObjectQueryParams(ECC_WorldStatic), Q);
     }
     auto K = Sky->Lighting();
@@ -847,7 +860,13 @@ void AAC2GameMode::SmokeTick(float Delta)
             FinishSmoke(false, FString::Printf(TEXT("Initial scene: floor=%d grounded=%d sky=%d scenery=%d grass=%d avatar=%d mobs=%d grassDepth=%d"), Stream->GroundAt(P->GetActorLocation(), Z), P->GetCharacterMovement()->IsMovingOnGround(), Sky->ObjectCount(), Stream->SceneryCount(), Stream->GrassBatchCount(), P->HasModel(), Mobs.Num(), Stream->GrassDepthReady()));
             return;
         }
-        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: walking floor, uploaded grass and native sky PASS"));
+        const uint32 Surface = Stream->MotionTerrain(P->GetActorLocation(),true);
+        if ((Surface >> 24) != 0x81)
+        {
+            FinishSmoke(false, FString::Printf(TEXT("No landscape motion property at block %04X"), InitialBlock));
+            return;
+        }
+        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: walking floor, uploaded grass and native sky PASS (terrain %08X)"), Surface);
         auto *HUD = Cast<AAC2HUD>(PC->GetHUD());
         if (!HUD || !HUD->GameUI)
         {
@@ -867,12 +886,57 @@ void AAC2GameMode::SmokeTick(float Delta)
             FinishSmoke(false, TEXT("Offline target missing"));
             return;
         }
-        // Exercise damage and a native rendered NPC without depending on random wander paths.
-        Target->SetActorLocation(P->GetActorLocation() + FVector(170, 0, 0));
+        // The fixed eastward offset crosses solid scenery at C654. Require a
+        // walkable, unobstructed spot in melee range before testing the hit.
+        const FVector Spawn = P->GetActorLocation();
+        const auto* PlayerCapsule = P->GetCapsuleComponent();
+        const auto* Capsule = Target->GetCapsuleComponent();
+        FCollisionQueryParams Query;
+        Query.AddIgnoredActor(P);
+        bool Placed = false;
+        // The spawn itself can be a tiny pocket between several trunks.
+        // Stay in this block and find room for both capsules and the next walk.
+        for (int32 Site = 0; Site <= 16 && !Placed; ++Site)
+        {
+            FVector Start = Spawn;
+            const FVector Preferred = Spawn + FRotator(0, 45 * Site, 0).Vector() * (Site <= 8 ? 800 : 1600);
+            if (Site && !Stream->LandingPosition(Preferred, Start, PlayerCapsule->GetScaledCapsuleRadius(),
+                                                  PlayerCapsule->GetScaledCapsuleHalfHeight()))
+                continue;
+            double Water;
+            if (Stream->WaterAt(Start, Water) && Water > Start.Z - PlayerCapsule->GetScaledCapsuleHalfHeight())
+                continue;
+            if (GetWorld()->LineTraceTestByObjectType(Start, Start + FVector(0, 250, 0),
+                                                       FCollisionObjectQueryParams(ECC_WorldStatic), Query))
+                continue;
+            for (int32 I = 0; I < 16; ++I)
+            {
+                FVector Spot;
+                FVector Hint = Start + FRotator(0, -22.5 * I, 0).Vector() * 190;
+                double FloorZ;
+                if (!Stream->GroundAt(Hint, FloorZ)) continue;
+                Hint.Z = FloorZ;
+                if (!AC2::StandingPosition(GetWorld(), Hint, Capsule->GetScaledCapsuleRadius(),
+                                           Capsule->GetScaledCapsuleHalfHeight(), Spot, Target) ||
+                    FVector::Distance(Start, Spot) > 350 ||
+                    GetWorld()->LineTraceTestByObjectType(Start, Spot, FCollisionObjectQueryParams(ECC_WorldStatic), Query))
+                    continue;
+                if (Site) P->SetActorLocation(Start, false, nullptr, ETeleportType::TeleportPhysics);
+                Target->PlaceAt(Spot);
+                Placed = true;
+                break;
+            }
+        }
+        if (!Placed)
+        {
+            FinishSmoke(false, TEXT("No clear melee position near the starting point"));
+            return;
+        }
         Attack();
         if (Target->Health != 75)
         {
-            FinishSmoke(false, TEXT("Offline hit failed"));
+            FinishSmoke(false, FString::Printf(TEXT("Offline hit failed: %s, health=%d held=%d cooldown=%.2f"),
+                *Notice, int32(Target->Health), P->IsHeld(), AttackCooldown));
             return;
         }
         CastBurst();
@@ -977,7 +1041,7 @@ void AAC2GameMode::SmokeTick(float Delta)
         P->SetActorLocation(P->GetActorLocation() + FVector(-1500, -1500, 2200));
         PC->SetControlRotation(FRotator(-8, 45, 0));
         GEngine->ForceGarbageCollection(true);
-        Rain(1);
+        Rain(.25f); // Exercise light rain as well as the earlier full-strength storm.
         SmokeStage = 4;
         StageTime = 0;
     }
@@ -985,7 +1049,15 @@ void AAC2GameMode::SmokeTick(float Delta)
     {
         if (Effects->RainCount() <= 0)
         {
-            FinishSmoke(false, TEXT("Outdoor rain emission failed"));
+            FHitResult Roof;
+            const FVector Eye=PC->PlayerCameraManager?PC->PlayerCameraManager->GetCameraLocation():P->Camera->GetComponentLocation();
+            FCollisionQueryParams Query;
+            Query.AddIgnoredActor(P);
+            GetWorld()->LineTraceSingleByObjectType(Roof,Eye,Eye+FVector(0,0,FAC2Effects::RainCeilingCm),
+                FCollisionObjectQueryParams(ECC_WorldStatic),Query);
+            FinishSmoke(false, FString::Printf(TEXT("Outdoor rain emission failed: camera=%s underwater=%d interior=%04X roof=%s component=%s height=%.1f bounds=%s"),
+                *Eye.ToString(),Sky->IsSubmerged(),InteriorBlock,*GetNameSafe(Roof.GetActor()),*GetNameSafe(Roof.GetComponent()),
+                Roof.Distance,Roof.GetComponent()?*Roof.GetComponent()->Bounds.ToString():TEXT("none")));
             return;
         }
         UE_LOG(LogTemp, Display,
@@ -1025,7 +1097,14 @@ void AAC2GameMode::SmokeTick(float Delta)
             FinishSmoke(false, TEXT("Native water/swimming missing at 5561"));
             return;
         }
-        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: native water and buoyancy PASS"));
+        const FVector Feet = P->GetActorLocation() - FVector(0,0,P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+        const uint32 Surface = Stream->MotionTerrain(Feet,true);
+        if (Surface != 0x8100000c || Stream->MotionTerrain(Feet,false) != Surface)
+        {
+            FinishSmoke(false, FString::Printf(TEXT("Expected native water terrain at 5561, got %08X"),Surface));
+            return;
+        }
+        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: native water and buoyancy PASS (terrain %08X)"),Surface);
         PC->SetControlRotation(FRotator(-15, 180, 0));
         FScreenshotRequest::RequestScreenshot(
             FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Screenshots/AC2Water.png")), true, false);
@@ -1063,7 +1142,7 @@ void AAC2GameMode::SmokeTick(float Delta)
     }
     else if (SmokeStage == 13 && StageTime > 2)
     {
-        LoadCell(0x59600110);
+        LoadCell(SmokeDungeonCell);
         Rain(1);
         SmokeStage = 15;
         StageTime = 0;
@@ -1071,7 +1150,7 @@ void AAC2GameMode::SmokeTick(float Delta)
     else if (SmokeStage == 15 && Stream->AllReady() && !bWaiting && StageTime > 3)
     {
         double Z;
-        if (InteriorBlock != 0x5960 || !Stream->GroundAt(P->GetActorLocation(), Z) ||
+        if (InteriorBlock != (SmokeDungeonCell >> 16) || !Stream->GroundAt(P->GetActorLocation(), Z) ||
             Stream->InteriorCount() < 20 || !P->GetCharacterMovement()->IsMovingOnGround())
         {
             FinishSmoke(false, TEXT("Dungeon cell population/floor missing"));
@@ -1091,7 +1170,13 @@ void AAC2GameMode::SmokeTick(float Delta)
                 FinishSmoke(false, TEXT("Dungeon NPC did not settle on a clear floor"));
                 return;
             }
-        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: %d grounded dungeon NPCs PASS"), Mobs.Num());
+        const uint32 RoomTerrain = Stream->MotionTerrain(P->GetActorLocation(),false,SmokeDungeonCell);
+        if (RoomTerrain != 0x81000011)
+        {
+            FinishSmoke(false, FString::Printf(TEXT("Missing dungeon physics material at %08X, got %08X"),SmokeDungeonCell,RoomTerrain));
+            return;
+        }
+        UE_LOG(LogTemp, Display, TEXT("AC2 world smoke: %d grounded dungeon NPCs PASS (terrain %08X)"), Mobs.Num(),RoomTerrain);
         if (Effects->RainCount() != 0 || !bIndoors)
         {
             FinishSmoke(false, TEXT("Dungeon precipitation suppression failed"));
@@ -1153,7 +1238,13 @@ void AAC2GameMode::SmokeTick(float Delta)
             }
         if (Species.Num() != UE_ARRAY_COUNT(AC2CreaturePreviews) || !Stream->GrassDepthReady())
         {
-            FinishSmoke(false, TEXT("Native creature locomotion or grass depth pass missing"));
+            FString Missing;
+            for (const auto &Creature : AC2CreaturePreviews)
+                if (!Species.Contains(Creature.Visual))
+                    Missing += FString::Printf(TEXT(" %s(%08X)"), Creature.Name, Creature.Visual);
+            FinishSmoke(false, FString::Printf(TEXT("Creature locomotion missing:%s, grass depth ready=%d"),
+                                                Missing.IsEmpty() ? TEXT(" none") : *Missing,
+                                                Stream->GrassDepthReady()));
             return;
         }
         UE_LOG(LogTemp, Display,
@@ -1389,6 +1480,9 @@ void AAC2GameMode::Attack()
                                                 Target->GetActorLocation(),
                                                 FCollisionObjectQueryParams(ECC_WorldStatic), Q))
     {
+        if(bSmoke)UE_LOG(LogTemp, Display, TEXT("AC2 test obstruction: attack %s component=%s hit=%s start=%s bounds=%s"),
+            *GetNameSafe(Hit.GetActor()),*GetNameSafe(Hit.GetComponent()),*Hit.ImpactPoint.ToString(),
+            *PC->GetPawn()->GetActorLocation().ToString(),Hit.GetComponent()?*Hit.GetComponent()->Bounds.ToString():TEXT("none"));
         Notice = TEXT("Target is behind scenery");
         return;
     }

@@ -434,6 +434,25 @@
     "tradable": true
   },
   {
+    "definition": 1191186442,
+    "visual": 520095151,
+    "physical": 1191183846,
+    "appearance": 536871140,
+    "race": 4,
+    "slot": 2,
+    "male": 536871140,
+    "female": 536871140,
+    "armor": null,
+    "hash": 7374268999830781251,
+    "entity_hash": 6877191052651948128,
+    "evidence": [
+      1191188840,
+      1191193350
+    ],
+    "name": "Reed Breastplate",
+    "tradable": true
+  },
+  {
     "definition": 1191186441,
     "visual": 520095158,
     "physical": 1191183853,
@@ -559,6 +578,25 @@
       1191193358
     ],
     "name": "Plumed Shako",
+    "tradable": true
+  },
+  {
+    "definition": 1191196637,
+    "visual": 520100309,
+    "physical": 1191196737,
+    "appearance": 536871974,
+    "race": 16,
+    "slot": 2,
+    "male": 536871974,
+    "female": 536872000,
+    "armor": 10,
+    "hash": 6228228612927359560,
+    "entity_hash": 8983313607927631927,
+    "evidence": [
+      1191196637,
+      1191198892
+    ],
+    "name": "Banded Leather Breastplate",
     "tradable": true
   },
   {

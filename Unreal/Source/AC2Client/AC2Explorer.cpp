@@ -46,6 +46,9 @@ AAC2Explorer::AAC2Explorer(const FObjectInitializer& ObjectInitializer)
 void AAC2Explorer::CalcCamera(float DeltaTime,FMinimalViewInfo& OutResult)
 {
     Super::CalcCamera(DeltaTime,OutResult);
+    // The HMD already supplied a tracked pose. Do not shake or orbit the viewer.
+    if (VRPresentation) return;
+    OutResult.Location+=CameraEffects.Offset;
     if (ShardCameraSockets)
     {
         FVector Eye, Focus;
@@ -134,6 +137,7 @@ void AAC2Explorer::KeyboardTurn(float V)
 }
 bool AAC2Explorer::HasManualMovementInput() const
 {
+    if (VRMoving) return true;
     const auto* PC=Cast<AAC2PlayerController>(Controller);
     return PC && !bHeld && !bDead && !PC->IsMoveInputIgnored() &&
         (!ManualAxes.IsNearlyZero() || !FMath::IsNearlyZero(ManualKeyboardTurn) || bPressedJump ||
@@ -157,10 +161,11 @@ void AAC2Explorer::StartJump()
     {
         if (bSwim)
         {bSwimUp=true;AddMovementInput(FVector::UpVector, 1);}
-        else if(PendingJump<0 && GroundTime>=.5f && GetCharacterMovement()->IsMovingOnGround())
+        else if(!PendingJump && !ImmediateJump && GroundTime>=.5f && GetCharacterMovement()->IsMovingOnGround())
         {
-            PlayBehavior(AC2Motion::Jump);
-            PendingJump=Model?Model->JumpDelay():0;
+            if(PlayBehavior(AC2Motion::Jump) && Model->JumpDelay()>0)
+                PendingJump=Model->BehaviorInstance(AC2Motion::Jump);
+            else ImmediateJump=true;
             GroundTime=0;
         }
     }
@@ -170,13 +175,28 @@ void AAC2Explorer::UpdateSpeed()
 {
     auto* M=Cast<UAC2CharacterMovement>(GetCharacterMovement());
     const uint32 Element=bSwim?AC2Motion::Water:bWade?AC2Motion::SeaFloor:M->IsFalling()?AC2Motion::Air:AC2Motion::Ground;
-    auto Values=Model?Model->MotionData().Values(Element,AC2Locomotion::AnimationMode(Element,NativeMode),0x80000001,GlobalModifier):FAC2MotionValues();
-    auto Ground=Model?Model->MotionData().Values(bWade?AC2Motion::SeaFloor:AC2Motion::Ground,NativeMode,0x80000001,GlobalModifier):FAC2MotionValues();
+    const auto* Game=GetWorld()?GetWorld()->GetAuthGameMode<AAC2GameMode>():nullptr;
+    const auto* Floor=M->CurrentFloor.HitResult.GetComponent();
+    const bool OnLandscape=M->IsMovingOnGround() && Floor && Floor->ComponentHasTag(TEXT("AC2TerrainSurface"));
+    const FVector Feet=GetActorLocation()-FVector(0,0,GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+    const uint32 Terrain=Game && !bFly ? Game->MotionTerrain(Feet,OnLandscape) : 0x80000001;
+    if(Model)Model->SetMotionTerrain(Terrain);
+    const uint32 Modifier=TerrainModifiers.FindRef(Terrain);
+    auto Values=Model?Model->MotionData().Values(Element,AC2Locomotion::AnimationMode(Element,NativeMode),Terrain,GlobalModifier,Modifier):FAC2MotionValues();
+    auto Ground=Model?Model->MotionData().Values(bWade?AC2Motion::SeaFloor:AC2Motion::Ground,NativeMode,Terrain,GlobalModifier,Modifier):FAC2MotionValues();
     for(auto* V:{&Values,&Ground})
     {
+        if(HoverOverride>=0)V->Hover=HoverOverride;
         V->Forward*=VelocityScale;V->Backward*=VelocityScale;V->Strafe*=VelocityScale;V->Vertical*=VelocityScale;
         V->ForwardAccel*=AccelerationScale;V->BackwardAccel*=AccelerationScale;V->StrafeAccel*=AccelerationScale;V->VerticalAccel*=AccelerationScale;
         V->Jump*=JumpScale;
+    }
+    // The capsule and the coordinates reported to the server remain at the feet.
+    if(bModel)
+    {
+        const double Height=BodyBaseZ+(M->IsMovingOnGround()?Ground.Hover*100.:0.);
+        if(!FMath::IsNearlyEqual(Body->GetRelativeLocation().Z,Height))
+            Body->SetRelativeLocation(FVector(0,0,Height));
     }
     M->Native=Values;
     M->GroundNative=Ground;
@@ -215,7 +235,7 @@ void AAC2Explorer::SetHeld(bool Held)
     bHeld = bLocalHold || bServerMovementLocked || bDead;
     if (bHeld)
     {
-        PendingJump=-1;
+        PendingJump=0;ImmediateJump=false;
         StopAutoRun();
         EndJump();
         GetCharacterMovement()->StopMovementImmediately();
@@ -270,9 +290,11 @@ bool AAC2Explorer::ApplyAvatar(uint32 Physics, float Height, float Build, const 
         GetCapsuleComponent()->SetCapsuleSize(Radius, Half);
         AddActorWorldOffset(FVector(0, 0, Half - OldHalf), false, nullptr, ETeleportType::TeleportPhysics);
         Body->SetRelativeScale3D(FVector(Build, Build, Height));
-        Body->SetRelativeLocation(FVector(0, 0, -Half - FootZ * Height));
+        BodyBaseZ = -Half - FootZ * Height;
+        Body->SetRelativeLocation(FVector(0, 0, BodyBaseZ));
         Boom->SetRelativeLocation(FVector(0, 0, Half * .75));
     }
+    if(VRPresentation && !bThirdPerson)Body->SetVisibility(false,true);
     UE_LOG(LogTemp, Display, TEXT("AC2 player native model: %s %s"), bModel ? TEXT("loaded") : TEXT("failed"),
            *Error);
     return bModel;
@@ -286,19 +308,15 @@ void AAC2Explorer::EndPlay(const EEndPlayReason::Type Reason)
 void AAC2Explorer::Tick(float Delta)
 {
     Super::Tick(Delta);
+    CameraEffects.Advance(Delta,GetActorLocation());
     AnimationTime += Delta;
     GroundTime=GetCharacterMovement()->IsMovingOnGround()?GroundTime+Delta:0;
     UpdateSpeed();
-    if(PendingJump>=0)
-    {
-        PendingJump-=Delta;
-        if(PendingJump<=0)
-        {
-            PendingJump=-1;
-            if(!bHeld && !bDead && !bSwim && GetCharacterMovement()->IsMovingOnGround())
-                LaunchCharacter(FVector(0,0,GetCharacterMovement()->JumpZVelocity),false,true);
-        }
-    }
+    auto JumpImpulse=[&](){
+        if(!bHeld && !bDead && !bSwim && !bFly && GetCharacterMovement()->IsMovingOnGround())
+            LaunchCharacter(FVector(0,0,GetCharacterMovement()->JumpZVelocity),false,true);
+    };
+    if(ImmediateJump){ImmediateJump=false;JumpImpulse();}
     if (Model && bModel)
     {
         if(auto* Mode=GetWorld()->GetAuthGameMode<AAC2GameMode>();Mode && !Mode->Network)
@@ -328,7 +346,25 @@ void AAC2Explorer::Tick(float Delta)
         Model->SetAnimationEnvironment(Movement->IsMovingOnGround(),
             Body->GetComponentTransform().InverseTransformVectorNoScale(Movement->CurrentFloor.HitResult.ImpactNormal),AnimationLook);
         Model->Animate(AnimationTime, GetVelocity().Size2D(), &LocalVelocity);
+        // Only the local movement owner consumes animation impulses. Remote
+        // snapshots, previews and equipment must not move the character.
+        Model->ConsumeAnimationImpulses([&](uint64 Instance,bool IsJump,const FVector& Velocity){
+            if(IsJump)
+            {
+                if(PendingJump && PendingJump==Instance){PendingJump=0;JumpImpulse();}
+            }
+            else if(!bHeld && !bDead && !bSwim && !bFly)
+            {
+                const auto* Game=GetWorld()->GetAuthGameMode<AAC2GameMode>();
+                const uint32 Terrain=Game?Game->MotionTerrain(GetActorLocation(),false):0x80000001;
+                const auto Air=Model->MotionData().Values(AC2Motion::Air,
+                    AC2Locomotion::AnimationMode(AC2Motion::Air,NativeMode),Terrain,
+                    GlobalModifier,TerrainModifiers.FindRef(Terrain));
+                CastChecked<UAC2CharacterMovement>(GetCharacterMovement())->ApplyAnimationImpulse(Velocity,Air);
+            }
+        });
     }
+    if(PendingJump && (!Model || Model->BehaviorInstance(AC2Motion::Jump)!=PendingJump))PendingJump=0;
     if (bSwim && !bFly && !bHeld)
     {
         if(bSwimUp)AddMovementInput(FVector::UpVector,1);
@@ -379,12 +415,12 @@ void AAC2Explorer::UpdateWater(bool Present,double Level)
     // Small hysteresis keeps wave/sweep roundoff from alternating ground and swim each tick.
     SetWater(Present && Depth>Height*WaterThreshold-(bSwim?30:0),Level);
 }
-bool AAC2Explorer::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool Hold)
+bool AAC2Explorer::PlayBehavior(uint32 Behavior,uint32 Mode,float Rate,bool Hold,uint32 Effect,uint32 Script,const FAC2BehaviorTarget& TargetInfo)
 {
     // BehaviorParams.mode chooses this clip. DoMode/SetMode own the persistent stance.
     const uint32 ClipMode=Mode?Mode:NativeMode;
     if(bSwim && Behavior!=AC2Motion::Death && Behavior!=AC2Motion::Hit)return false;
-    return Model && Model->PlayBehavior(Behavior,AC2Locomotion::AnimationMode(bSwim?AC2Motion::Water:AC2Motion::Ground,ClipMode),Rate,Hold);
+    return Model && Model->PlayBehavior(Behavior,AC2Locomotion::AnimationMode(bSwim?AC2Motion::Water:AC2Motion::Ground,ClipMode),Rate,Hold,Effect,Script,TargetInfo);
 }
 void AAC2Explorer::StopBehavior(uint32 Behavior){if(Model)Model->StopBehavior(Behavior);}
 void AAC2Explorer::ReleaseBehavior(uint32 Behavior){if(Model)Model->ReleaseBehavior(Behavior);}
@@ -401,11 +437,22 @@ void AAC2Explorer::SetNativeMode(uint32 Mode){NativeMode=Mode;}
 void AAC2Explorer::ResetMotionParameters()
 {
     GlobalModifier=MotionDescriptor=0;VelocityScale=AccelerationScale=JumpScale=1;
+    CameraEffects.Reset();
+    TerrainModifiers.Reset();HoverOverride=-1;
+    SetNetworkSliders(nullptr);
 }
-void AAC2Explorer::SetMotionParameter(const FString& Parameter,double Value)
+void AAC2Explorer::SetNetworkSliders(TSharedPtr<const FAC2NetworkSliders> Sliders)
 {
-    if(!FMath::IsFinite(Value)||Value<0)return;
-    if(Parameter==TEXT("descriptor")){if(Model&&Model->SetMotionDescriptor(uint32(Value)))MotionDescriptor=uint32(Value);}
+    if(Model)Model->SetNetworkSliders(MoveTemp(Sliders));
+}
+void AAC2Explorer::SetMotionParameter(const FString& Parameter,double Value,uint32 Terrain)
+{
+    if(!FMath::IsFinite(Value)||Value>MAX_uint32)return;
+    if(Parameter==TEXT("hover") && (Value==-1 || Value>=0))HoverOverride=float(Value);
+    else if(Value<0)return;
+    else if(Parameter==TEXT("terrain"))TerrainModifiers.Add(Terrain,uint32(Value));
+    else if(Parameter==TEXT("clear_terrain"))TerrainModifiers.Reset();
+    else if(Parameter==TEXT("descriptor")){if(Model&&Model->SetMotionDescriptor(uint32(Value)))MotionDescriptor=uint32(Value);}
     else if(Parameter==TEXT("modifier"))GlobalModifier=uint32(Value);
     else if(Parameter==TEXT("velocity"))VelocityScale=FMath::Clamp(float(Value),0.f,16.f);
     else if(Parameter==TEXT("acceleration"))AccelerationScale=FMath::Clamp(float(Value),0.f,16.f);

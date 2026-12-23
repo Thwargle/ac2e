@@ -3,6 +3,15 @@ use ac2_net::protocol::*;
 use serde_json::{json, Value};
 
 pub fn decode(function: u32, arguments: &[u8]) -> Option<Value> {
+    // CPlayer::RecvCEvt_RemoveRecipe_Done. Single integer DID, as in the
+    // January 16 sword exchange (#42104). Never remove by slot or skill.
+    if function == 0x82060018 {
+        return Some(match unpack_values(arguments).as_deref() {
+            Ok([PackValue::Int(recipe)]) if *recipe >> 24 == 0x6f =>
+                json!({"event":"craft_remove_recipe","recipe":recipe}),
+            _ => json!({"event":"error","message":"Invalid recipe withdrawal"}),
+        });
+    }
     let mut result=match CraftMessage::decode(function, arguments)? {
         Ok(CraftMessage::SetRegistry { skills, recipes }) =>
             json!({"event":"craft_registry","replace":true,"skills":skills,"recipes":recipes}),
@@ -47,8 +56,12 @@ pub fn command(v: &Value) -> Result<ClientEvent, String> {
                 if ingredients.iter().any(|(o,_)|*o==ordinal as u32){return Err("Duplicate ingredient ordinal".into())}
                 ingredients.push((ordinal as u32,item));
             }
-            let helper=if ingredients.is_empty(){super::id(v,"helper")?}else{ingredients[0].1};
-            if [0,u64::MAX].contains(&helper){return Err("Invalid crafting helper".into())}
+            // The Miller's Map uses a null helper and an empty ALHash (#199).
+            let map = recipe == 0x6f005d72 && ingredients.is_empty() && spinner == 0;
+            // Lost Wish #26083 has a null helper and three explicit ingredients.
+            let pattern = recipe == 0x6f001f1d && ingredients.len() == 3 && spinner == 0;
+            let helper=if map || pattern {0} else if ingredients.is_empty(){super::id(v,"helper")?}else{ingredients[0].1};
+            if !map && !pattern && [0,u64::MAX].contains(&helper){return Err("Invalid crafting helper".into())}
             ScriptRequest::CraftExecute{helper,recipe,spinner:spinner as u32,ingredients}
         }
         _=>return Err("Unknown crafting command".into()),
@@ -59,6 +72,15 @@ pub fn command(v: &Value) -> Result<ClientEvent, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captured_recipe_withdrawal_requires_one_recipe_did() {
+        let mut bytes = vec![1,0,0,0,0xa6,2,0,0x6f];
+        assert_eq!(decode(0x82060018,&bytes).unwrap()["recipe"], 0x6f0002a6);
+        bytes[7]=0x47;
+        assert_eq!(decode(0x82060018,&bytes).unwrap()["event"], "error");
+        bytes[7]=0x6f;bytes.push(0);
+        assert_eq!(decode(0x82060018,&bytes).unwrap()["event"], "error");
+    }
     #[test]
     fn server_registry_accepts_zero_root_and_legacy_skill_records() {
         let message=CraftMessage::SetRegistry{skills:vec![0x6f0028d7],recipes:vec![0x6f001f17]};

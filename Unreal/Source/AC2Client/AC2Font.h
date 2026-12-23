@@ -44,6 +44,12 @@ class FAC2Fonts
 {
   public:
     bool Open(const FString &Directory, FString &Error);
+    bool Has(uint32 Id)
+    {
+        FAC2DatEntry Entry;
+        FString Error;
+        return (Id < 0x42001000 ? Portal : Local).Find(Id, Entry, Error);
+    }
     TSharedPtr<FAC2Font> Get(uint32 Id);
     TSharedPtr<FAC2Font> Body(int32 Size = 14);
 

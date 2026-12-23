@@ -107,7 +107,12 @@ def main():
     parser.add_argument('--dat-dir', type=Path, help='save the folder containing your original game DATs')
     parser.add_argument('--update', action='store_true', help='check for and install a verified Linux update, then exit')
     parser.add_argument('--auto-update', choices=['on', 'off'], help='check for updates before launching')
+    parser.add_argument('--vr', action='store_true', help='play in VR using the active OpenXR runtime')
     args, game_args = parser.parse_known_args()
+    if args.vr and any(arg.lower() == '-nohmd' for arg in game_args):
+        parser.error('choose either --vr or -nohmd')
+    if not any(arg.lower() in ('-vr', '-nohmd') for arg in game_args):
+        game_args.append('-vr' if args.vr else '-nohmd')
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'ac2-unreal'
     versions = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'ac2-unreal/versions'
     config.mkdir(parents=True, exist_ok=True)

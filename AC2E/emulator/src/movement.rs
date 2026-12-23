@@ -168,10 +168,32 @@ pub fn server_position(
     position_stamp: u16,
     update: &ClientPosition,
 ) -> Result<Vec<u8>, WorldError> {
+    server_sample(id,instance,position_stamp,update,CreatureStep::Ground)
+}
+
+/// Existing native PositionPack flags. Only the launch carries a vector.
+/// Subsequent airborne samples clear the contact bit until the landing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CreatureStep {
+    Ground,
+    Launch([f32;3]),
+    Air,
+}
+
+pub(crate) fn server_sample(
+    id:u64, instance:u16, position_stamp:u16, update:&ClientPosition, motion:CreatureStep,
+) -> Result<Vec<u8>,WorldError> {
     if id == 0 || instance == 0 {
         return Err(WorldError::InvalidValue);
     }
     update.validate()?;
+    let (flags, velocity) = match (motion,update.jump_velocity) {
+        (CreatureStep::Ground,Some(v)) => (2u32,Some(v)),
+        (CreatureStep::Ground,None) => (4,None),
+        (CreatureStep::Air,None) => (0,None),
+        (CreatureStep::Launch(v),None) if v.iter().all(|x|x.is_finite() && x.abs()<=10000.) => (8,Some(v)),
+        _ => return Err(WorldError::InvalidValue),
+    };
     let mut bytes = Vec::with_capacity(68);
     bytes.extend(SERVER_POSITION.to_le_bytes());
     bytes.extend(id.to_le_bytes());
@@ -181,18 +203,11 @@ pub fn server_position(
     pack_placement(&mut bytes, update.placement);
     bytes.extend(update.motion.to_le_bytes());
     // The native server pack uses bit 2 for contact, not cancel-move-to.
-    bytes.extend(
-        (if update.jump_velocity.is_some() {
-            2u32
-        } else {
-            4u32
-        })
-        .to_le_bytes(),
-    );
+    bytes.extend(flags.to_le_bytes());
     for stamp in [position_stamp, update.stamps[2], update.stamps[1]] {
         bytes.extend(stamp.to_le_bytes());
     }
-    if let Some(v) = update.jump_velocity {
+    if let Some(v) = velocity {
         for value in v {
             bytes.extend(value.to_le_bytes());
         }

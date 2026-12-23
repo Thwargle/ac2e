@@ -135,10 +135,10 @@ void SAC2GameUI::BuildIngredients()
     const uint32 Skill=Num(Recipe,TEXT("skill")),Level=Num(Net->CraftProgress.FindRef(Skill),TEXT("level"));
     const int64 Difficulty=Curve(Recipe,TEXT("difficulty"),Net->CraftSpinner),Delta=int64(Level)-Difficulty;
     const int32 ChanceIndex=int32(FMath::Clamp<int64>(Delta,-500,500))+500;
-    const int32 Chance=Str(Recipe,TEXT("kind"))==TEXT("refine")||Str(Recipe,TEXT("kind"))==TEXT("dye")||Str(Recipe,TEXT("kind"))==TEXT("survey")?100:Net->CraftSuccess.IsValidIndex(ChanceIndex)?int32(Net->CraftSuccess[ChanceIndex]):0;
+    const float Chance=Str(Recipe,TEXT("kind"))==TEXT("refine")||Str(Recipe,TEXT("kind"))==TEXT("dye")||Str(Recipe,TEXT("kind"))==TEXT("survey")?100:Net->CraftSuccess.IsValidIndex(ChanceIndex)?Net->CraftSuccess[ChanceIndex]:0.f;
     FString Title=Name;while(Title.Len()>1&&TitleFont&&TitleFont->Width(Title+TEXT("..."))>202)Title.LeftChopInline(1);
     if(Title!=Name)Title+=TEXT("...");
-    Native.Text.Add(0x5cabf830,Title);Native.Text.Add(0x2b917f5b,!Net->CraftSuccess.IsValidIndex(ChanceIndex)||Str(Recipe,TEXT("kind"))==TEXT("native")?FString::Printf(TEXT("Difficulty %lld"),Difficulty):FString::Printf(TEXT("Difficulty %lld   Base chance %d%%"),Difficulty,Chance));
+    Native.Text.Add(0x5cabf830,Title);Native.Text.Add(0x2b917f5b,!Net->CraftSuccess.IsValidIndex(ChanceIndex)||Str(Recipe,TEXT("kind"))==TEXT("native")?FString::Printf(TEXT("Difficulty %lld"),Difficulty):FString::Printf(TEXT("Difficulty %lld   Base chance %s%%"),Difficulty,*FString::SanitizeFloat(Chance,0)));
     Native.Text.Add(0x3257a864,FString::Printf(TEXT("Cost %llu gold"),Curve(Recipe,TEXT("cost"),Net->CraftSpinner)));
     Native.Text.Add(0x5dcd7380,Net->Combat?TEXT("Return to peace mode."):Net->CraftNotice);
     // The server adds an equipped creation tool's bonus. Base chance alone must

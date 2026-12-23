@@ -4,6 +4,7 @@ Moves directly between checked anchors to test the network/state machine; client
 collision traversal is separately covered by AC2.Data.StarterClearance.
 No production characters, stores, mob stats or quest rewards are modified.
 """
+import argparse
 import json
 import math
 import os
@@ -16,6 +17,11 @@ from prepare_content import prepare
 
 
 def main():
+    from test_expansion_characters import port_pair
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--client-data', default=str(DAT_DIRECTORY))
+    client = parser.parse_args().client_data
+    port = port_pair()
     run = ROOT/'Saved/AC2NetworkTests'/('starters-'+uuid.uuid4().hex)
     run.mkdir(parents=True)
     content = run/'world.tsv'
@@ -30,7 +36,7 @@ def main():
         assert sum(row[1] == entity for row in rows) == count, entity
     peers, results = [], []
     with (run/'server.log').open('w') as log:
-        server = subprocess.Popen([str(SERVER), 'serve', '--bind', '127.0.0.1:19546',
+        server = subprocess.Popen([str(SERVER), 'serve', '--bind', f'127.0.0.1:{port}',
             '--account', 'local', '--data', str(run/'world'), '--game-data', str(DAT_DIRECTORY),
             '--content', str(content), '--encounters', str(ROOT/'AC2E/emulator/content/development-encounters.tsv'),
             '--initialize-ui', 'true', '--portals', 'true', '--seconds', '300'],
@@ -40,7 +46,7 @@ def main():
             assert server.poll() is None, (run/'server.log').read_text()
             for area in catalog['areas']:
                 p = Peer(); peers.append(p)
-                p.send('connect', host='127.0.0.1', port=19546, account='local',dat_directory=str(DAT_DIRECTORY));p.wait('characters')
+                p.send('connect', host='127.0.0.1', port=port, account='local',dat_directory=client);p.wait('characters')
                 p.send('create', name=area['name']+' Shelter', start_area=0, race=area['race'], sex=4096, physical=[[1,1],[2,1]])
                 p.id=p.wait('created')['character']['id'];p.send('enter',id=p.id);p.wait('player')
                 spawn=p.wait('object',lambda e:e['id']==p.id)
@@ -190,6 +196,19 @@ def main():
                 assert math.dist(arrival['position'],area['overworld']['position'])<.02,arrival
                 assert arrival['teleport']==3 and arrival['force']==0, arrival
                 phase(mark,7)
+                intro, search, npc = {
+                    1: (0x40000085, 0x40000016, '4700159f'),
+                    2: (0x40000086, 0x40000018, '470015a0'),
+                    4: (0x40000087, 0x40000017, '470015a1'),
+                }[area['race']]
+
+                def introduction(index, status):
+                    reply = until(p, index, 'quests', lambda e: any(
+                        q['id'] == intro and q['status'] == status for q in e['items']))
+                    return next(q for q in reply['items'] if q['id'] == intro)
+
+                started = introduction(mark, 0x10000000)
+                assert started['level'] == -999 and 0 < started['remaining'] <= 10800, started
                 p.send('ready')
                 until(p,mark,'stop_fx',lambda e:e['id']==p.id and e['fx']==0x41000010)
                 p.send('story_scene_complete',id=story['id'])
@@ -197,6 +216,25 @@ def main():
                 mark=len(p.events);p.send('enter',id=p.id);until(p,mark,'player');p.send('ready');phase(mark,7)
                 restored=until(p,mark,'object',lambda e:e['id']==p.id)
                 assert restored['placement']['cell']==area['overworld']['cell']
+                assert introduction(mark, 0x10000000)['bestowal'] == started['bestowal']
+                explorer, = [line.split('\t') for line in content.read_text(encoding='utf8').splitlines()
+                             if '\t'+npc+'\t' in line]
+                # Check the hint against the actual prepared position, independently
+                # of the named destinations in the later client string tables.
+                block = int(explorer[3], 16) >> 16
+                x = ((block >> 8)*160 + float(explorer[4]) - 20400) / 204
+                y = ((block & 255)*160 + float(explorer[5]) - 20400) / 204
+                where = f"{y:.1f} N, {abs(x):.1f} {'W' if x < 0 else 'E'}"
+                assert where in str(started['journal']), (where, started)
+                actors['explorer'] = dict(id=explorer[0], cell=int(explorer[3],16),
+                                          position=list(map(float,explorer[4:7])))
+                at('explorer')
+                mark = use('explorer')
+                done = introduction(mark, 0x30000000)
+                assert done['phase'] == 0 and done['bestowal'] == started['bestowal']
+                until(p,mark,'quests',lambda e:any(q['id']==search and q['phase']==1 and
+                      q['level']==4 for q in e['items']))
+                print(area['name'], hex(intro), '->', hex(search), flush=True)
                 errors = [e for e in p.events if e['event'] == 'error']
                 assert not errors, (area['name'], errors)
                 credits = [e['credits'] for e in p.events
@@ -208,7 +246,7 @@ def main():
                     # A fresh player can opt out, but only after reading the
                     # warning and confirming the skull. Both survive logout.
                     p = Peer(); peers.append(p)
-                    p.send('connect', host='127.0.0.1', port=19546, account='local')
+                    p.send('connect', host='127.0.0.1', port=port, account='local', dat_directory=client)
                     p.wait('characters')
                     p.send('create', name='Shortcut Traveler', start_area=0, race=area['race'], sex=4096, physical=[[1,1],[2,1]])
                     p.id = p.wait('created')['character']['id']
@@ -229,6 +267,7 @@ def main():
                     arrival = until(p, mark, 'position', lambda e: e['id'] == p.id and e['cell'] == area['overworld']['cell'])
                     assert math.dist(arrival['position'], area['overworld']['position']) < .02, arrival
                     phase(mark, 7)
+                    assert not any(q['id']==0x40000085 for e in p.events if e['event']=='quests' for q in e['items'])
                     results.append(dict(race='Human', route='quick exit', overworld=f"{arrival['cell']:08x}"))
                     p.close()
             (run/'result.json').write_text(json.dumps(results,indent=2));print('PASS',run,json.dumps(results))

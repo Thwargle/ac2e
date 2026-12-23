@@ -28,7 +28,7 @@ bool FAC2ShortcutSyncTest::RunTest(const FString&)
     Mode->Network=MakeUnique<FAC2Network>(Mode);auto& Net=*Mode->Network;
     Net.Phase=TEXT("world");Net.PlayerId=Player.Id;Net.ShortcutScope=TEXT("sync-test");
     const FString Legacy=TEXT("AC2.Shortcuts.")+Player.Id;
-    const FString Saved=FAC2Shortcut::ForText(TEXT("/say My existing shortcut")).Encode();
+    const FString Saved=FAC2Shortcut::ForText(TEXT("/say My existing shortcut")).Encode()+TEXT(",e:17");
     GConfig->SetString(*Legacy,TEXT("SlotsV2"),*Saved,GGameUserSettingsIni);
     void* Commands=nullptr;
     ON_SCOPE_EXIT{
@@ -42,7 +42,7 @@ bool FAC2ShortcutSyncTest::RunTest(const FString&)
     auto Profile=[&](TArray<TSharedPtr<FJsonValue>> Items){auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("event"),TEXT("shortcuts"));J->SetArrayField(TEXT("items"),Items);Net.Handle(J);};
     auto Skill=[](double Value){auto B=MakeShared<FJsonObject>();B->SetStringField(TEXT("kind"),TEXT("skill"));B->SetNumberField(TEXT("value"),Value);return MakeShared<FJsonValueObject>(B);};
     auto UI=SNew(SAC2GameUI).Mode(Mode);UI->LoadShortcuts();
-    TestTrue(TEXT("Existing local bar remains usable while profile is pending"),UI->Shortcuts[0].Text==TEXT("/say My existing shortcut") && Read().IsEmpty());
+    TestTrue(TEXT("Existing local bar remains usable while profile is pending"),UI->Shortcuts[0].Text==TEXT("/say My existing shortcut") && UI->Shortcuts[1].IsEmpty() && Read().IsEmpty());
     Profile({Skill(176)});UI->LoadShortcuts();const auto Imported=Read();
     TestTrue(TEXT("Local bar imports once via native updates"),Imported.Contains(TEXT("shortcut")) && Imported.Contains(TEXT("My existing shortcut")) && Net.ServerShortcuts[0]==UI->Shortcuts[0]);
     FString Backup;GConfig->GetString(*Legacy,TEXT("SlotsV2"),Backup,GGameUserSettingsIni);
@@ -66,8 +66,13 @@ bool FAC2ShortcutSyncTest::RunTest(const FString&)
     UI->Shortcuts[5]=FAC2Shortcut::ForSkill(96);UI->SaveShortcuts();Read();UI->Shortcuts[5]={};UI->SaveShortcuts();
     TestTrue(TEXT("Clearing final slot uploads an explicit empty binding"),Read().Contains(TEXT("empty")) && Net.ServerShortcuts[5].IsEmpty());
     auto Enum=MakeShared<FJsonObject>();Enum->SetStringField(TEXT("kind"),TEXT("enum"));Enum->SetNumberField(TEXT("value"),0);
-    Profile({MakeShared<FJsonValueObject>(Enum)});UI->LoadShortcuts();UI->SaveShortcuts();
-    TestTrue(TEXT("Native enum shortcut survives without being erased or resent"),UI->Shortcuts[0].IsEnumeration && Read().IsEmpty() && FAC2Shortcut::Decode(UI->Shortcuts[0].Encode())==UI->Shortcuts[0]);
+    Profile({Skill(0xb0),MakeShared<FJsonValueObject>(Enum)});
+    UI->LoadShortcuts();
+    const FString Clear=Read();
+    TestTrue(TEXT("An obsolete native slot is cleared on the server"),Clear.Contains(TEXT("\"slot\":1")) && Clear.Contains(TEXT("\"kind\":\"empty\"")) && !Clear.Contains(TEXT("\"slot\":0")));
+    TestTrue(TEXT("Only the obsolete slot becomes available"),UI->Shortcuts[1].IsEmpty() && UI->Shortcuts[0].Skill==0xb0 && Net.ServerShortcuts[1].IsEmpty());
+    UI->LoadShortcuts();UI->SaveShortcuts();
+    TestTrue(TEXT("Rebuilding a cleaned bar sends no duplicate clear"),Read().IsEmpty());
     Mode->Characters.ActiveId=Other.Id;Net.ClearWorld();Net.Phase=TEXT("world");Net.PlayerId=Other.Id;
     Profile({Skill(0x166)});UI->LoadShortcuts();
     TestTrue(TEXT("New character uses its server profile"),UI->Shortcuts[0].Skill==0x166 && UI->Shortcuts[5].IsEmpty() && Read().IsEmpty());

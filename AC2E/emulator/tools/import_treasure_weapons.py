@@ -18,7 +18,16 @@ def recover(directory):
     profile = ContentProfile(directory)
     weapons, withheld = [], []
     try:
-        for line in (Path(__file__).resolve().parents[1] / 'content/loot-items.tsv').read_text(encoding='utf-8').splitlines():
+        from recover_kill_loot import STOCK_GEAR
+        content = Path(__file__).resolve().parents[1] / 'content'
+        rows = (content / 'loot-items.tsv').read_text(encoding='utf-8').splitlines()
+        # These variants were observed in 7230. Only the weapon profiles are
+        # shared, not the 7230 drops or their weights.
+        from import_loot_tables import templates
+        _, _, target = templates(directory)
+        for did in sorted(STOCK_GEAR):
+            rows.append(f"{did:08x}\t{target[did]['visual']:08x}\t{target[did]['name']}")
+        for line in rows:
             fields = line.split('\t')
             if len(fields) != 3 or not fields[0].startswith('47'):
                 continue
@@ -39,6 +48,7 @@ def recover(directory):
                     or profile.visual(did) != visual
                     or profile.portal.read(physical) not in (
                         struct.pack('<4I', 11, physical, 0x40000001, visual),
+                        struct.pack('<11I', 0x8b, physical, 0x40000001, visual, 1, 0x40000002, 2, 0x40000014, 1, 0x40000015, 1),
                         struct.pack('<9I', 0x8b, physical, 0x40000001, visual, 1, 0x40000002, 1, 0x40000015, 1))):
                 raise ValueError(f'unsupported weapon identity {did:08x}')
             sources = {f'{asset:08x}': hashlib.sha256(profile.portal.read(asset)).hexdigest()

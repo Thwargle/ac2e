@@ -708,8 +708,10 @@ pub fn create_inventory_item(
         crate::inventory::Location::Equipped(_) if starter_apparel => 0x60,
         crate::inventory::Location::Equipped(_) => 0x40,
     };
-    bytes.extend((0x02000800u32 | owner_flag).to_le_bytes());
+    let sample = crate::order_cache::instance(item);
+    bytes.extend((0x02000800u32 | owner_flag | if sample.is_some(){0x1004}else{0}).to_le_bytes());
     bytes.extend(item.definition.to_le_bytes());
+    if let Some(s)=sample { bytes.extend(literal_name(&s.name)?); }
     bytes.extend(owner.to_le_bytes());
     if starter_apparel {
         // Fresh creation captures keep worn clothing both contained and wielded
@@ -717,6 +719,7 @@ pub fn create_inventory_item(
         bytes.extend(owner.to_le_bytes());
     }
     bytes.extend(u32::from(item.quantity).to_le_bytes());
+    if let Some(s)=sample { bytes.extend(s.value.to_le_bytes()); }
     Ok(bytes)
 }
 
@@ -729,10 +732,10 @@ pub fn create_hand_item(
     parent_instance: u16,
     location: u32,
 ) -> Result<Vec<u8>, WorldError> {
-    if !matches!(
-        item.location,
-        crate::inventory::Location::Equipped(0x40 | 0x80)
-    ) || !matches!(location, 1..=4)
+    let crate::inventory::Location::Equipped(slot @ (0x40 | 0x80)) = item.location else {
+        return Err(WorldError::InvalidValue);
+    };
+    if (!matches!(location, 1..=4) && !crate::starter_gear::extra_socket(item, slot, location))
         || parent_instance == 0
     {
         return Err(WorldError::InvalidValue);
@@ -759,6 +762,22 @@ pub fn create_hand_item(
     Ok(bytes)
 }
 
+// The native Name bit adds a variable-size StringInfo after the entity.
+// Require an exact descriptor length for both the original and named forms.
+pub(crate) fn inventory_spawn_length(spawn:&[u8], fixed:usize)->bool {
+    if spawn.len()<fixed {return false;}
+    let flags=u32::from_le_bytes(spawn[fixed-20..fixed-16].try_into().unwrap());
+    match flags & 0x1004 {
+        0 => spawn.len()==fixed,
+        0x1004 if spawn.len()>=fixed+4 => {
+            let value=u32::from_le_bytes(spawn[spawn.len()-4..].try_into().unwrap());
+            value>0 && read_literal_name(&spawn[fixed-12..spawn.len()-16])
+                .is_ok_and(|(name,n)| !name.is_empty() && fixed+n+4==spawn.len())
+        }
+        _ => false,
+    }
+}
+
 /// Validate the two generated hand profiles and locate their stamped parent.
 /// Centralize offsets so visibility and equipment updates accept the same wire.
 pub(crate) fn hand_parent(spawn: &[u8]) -> Result<(u64, u16), WorldError> {
@@ -766,9 +785,9 @@ pub(crate) fn hand_parent(spawn: &[u8]) -> Result<(u64, u16), WorldError> {
         return Err(WorldError::InvalidValue);
     }
     let flags = u32::from_le_bytes(spawn[20..24].try_into().unwrap());
-    let offset = match (flags, spawn.len()) {
-        (0x20, 72) => 28,
-        (0xa2, 92) => {
+    let offset = match flags {
+        0x20 if inventory_spawn_length(spawn,72) => 28,
+        0xa2 if inventory_spawn_length(spawn,92) => {
             let definition = u32::from_le_bytes(spawn[76..80].try_into().unwrap());
             let visual = u32::from_le_bytes(spawn[16..20].try_into().unwrap());
             let scale = crate::starter_gear::hand_scale(definition, visual).ok_or(WorldError::InvalidValue)?;
@@ -843,6 +862,201 @@ mod tests {
             [0x29, 0, 1, 0, 7, 0, 0, 0, 0, 0, 0, 0]
         );
     }
+    // Run in a separate process for each DAT profile, like the combo tests.
+    #[test]
+    fn expansion_creation_and_starter_login() {
+        use crate::{bootstrap::Bootstrap, inventory::Location, preferences::Hotbar, store::Store};
+        use ac2_net::protocol::{Build, ServerEvent};
+        let later = std::env::var_os("AC2_CREATION_TEST_7230").is_some();
+        if !later && std::env::var_os("AC2_TEST_7230_PORTAL").is_some() {
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "world::tests::expansion_creation_and_starter_login",
+                        "--nocapture"
+                    ])
+                    .env("AC2_CREATION_TEST_7230", "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let key = if later {
+            "AC2_TEST_7230_PORTAL"
+        } else {
+            "AC2_TEST_LEGIONS_PORTAL"
+        };
+        let Some(portal) = std::env::var_os(key).map(std::path::PathBuf::from) else {
+            return;
+        };
+        let mut profile = Bootstrap::load_profile(portal.parent().unwrap(), !later).unwrap();
+        assert_eq!(crate::data_profile::unconverted_7230(), later);
+        let mut dat = crate::dat::Dat::open(portal).unwrap();
+        let gear = crate::starter_gear::validate(&mut dat).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "ac2-expansion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = Store::open(&path).unwrap();
+        for (race, sex, name, entity, visual) in [
+            (8u32, 4096, "Digger", 0x47003d9b, 0x1f001aa5),
+            (8, 8192, "Miner", 0x47003d9b, 0x1f001aa5),
+            (16, 4096, "Watcher", 0x47003784, 0x1f00199e),
+            (16, 8192, "Guard", 0x470037b2, 0x1f0019a3),
+        ] {
+            let mut wire = CREATE_CHARACTER.to_le_bytes().to_vec();
+            pack_string(&mut wire, b"local", 5).unwrap();
+            let wide: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            pack_string(&mut wire, &wide, name.len()).unwrap();
+            let area = if race == 8 { 0x40000009 } else { 0x40000007 };
+            for value in [
+                entity,
+                area,
+                race,
+                sex,
+                0,
+                0,
+                0x05000003,
+                1,
+                1f32.to_bits(),
+                2,
+                1f32.to_bits(),
+                4,
+                0.5f32.to_bits(),
+            ] {
+                wire.extend(value.to_le_bytes());
+            }
+            let ClientEvent::CreateCharacter { request, account } = decode_client_event(&wire).unwrap()
+            else {
+                panic!("expected native creation")
+            };
+            assert_eq!(account, b"local");
+            assert_eq!(request.name, name);
+            assert!(profile.supports(&request));
+            let id = store.create_native("local", &request).unwrap().id;
+            let selection = profile.selection(id, &request);
+            assert_eq!(selection.parent_visual_did, visual);
+            confirm_character_creation(&selection).unwrap();
+            let start = profile.start(&request);
+            assert!(profile.contains_cell(start.cell));
+            if race == 16 {
+                assert_eq!(start.cell, 0x03d80212);
+                let geometry = profile.geometry.as_mut().unwrap();
+                let floor = geometry.ground(start, 0.5, 8.).expect("Empyrean platform");
+                assert!((floor.coordinates[2] - 16.314).abs() < 0.01);
+                assert!(geometry.body_fits(start, 0.3, 2.));
+                assert!(!geometry.contact(start.translated([0., 0., 1.]).unwrap()));
+            }
+            assert!(
+                profile.terrain_contact(start),
+                "spawn {start:?} ground {:?}",
+                profile.geometry.as_mut().unwrap().ground(start, 2., 5.)
+            );
+            let events = profile.events(id, &request).unwrap();
+            let ServerEvent::PlayerDescription(player) =
+                ServerEvent::decode(&events[2], Build::Admin7148).unwrap()
+            else {
+                panic!("missing PlayerDesc")
+            };
+            assert!(player.ints.contains(&(0x122, race as i32)));
+            assert!(player.ints.contains(&(0x123, sex as i32)));
+            assert!(player.dids.iter().any(|&(_, did)| did == entity));
+            assert!(store.grant_starter_gear("local", id).unwrap());
+            assert!(store.ensure_starter_skills("local", id).unwrap());
+            let c = &store.characters[&id];
+            assert_eq!(
+                crate::starter_gear::appearance(c).unwrap(),
+                selection.appearance.unwrap()
+            );
+            let bar = Hotbar::starter(race, sex);
+            let words: Vec<_> = bar
+                .encode()
+                .unwrap()
+                .chunks_exact(4)
+                .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            let skills: &[u32] = if race == 8 {
+                &[0x840]
+            } else {
+                &[0x77a, 0x5e9, 0x621]
+            };
+            assert_eq!(c.skills.entries().count(), skills.len());
+            for (i, &skill) in skills.iter().enumerate() {
+                assert_eq!(words[i * 2 + 1..i * 2 + 3], [0x40000001, skill]);
+                let entry = c.skills.get(skill).unwrap();
+                assert!(entry.locked && entry.credits == 0 && entry.rank == 1);
+                crate::ui::skill_update(skill, entry).unwrap();
+            }
+            assert_eq!(words[skills.len() * 2 + 1], 0);
+            crate::ui::player_all(
+                None,
+                Some(&bar),
+                Some(&c.inventory),
+                Some(&c.progression),
+                Some(&c.skills),
+            )
+            .unwrap();
+            assert!(c.inventory.dense_bags());
+            assert_eq!(c.inventory.items().count(), if race == 8 { 3 } else { 6 });
+            for item in c.inventory.items() {
+                let meta = gear[&item.definition];
+                let hand = meta.equipment.unwrap();
+                match item.definition {
+                    0x470038b7 | 0x470038b3 | 0x470038b5 => {
+                        assert_eq!(item.location, Location::Equipped(hand.preferred as u16))
+                    }
+                    0x47003e35 => {
+                        assert_eq!(item.location, Location::Bag(2));
+                        assert_eq!(crate::starter_gear::apparel_slot(item, race), Some(2));
+                    }
+                    _ => {
+                        assert!(matches!(item.location, Location::Bag(_)));
+                        let slot = hand.hand_slot(item).unwrap();
+                        let mut held = item.clone();
+                        held.location = Location::Equipped(slot);
+                        let spawn = create_hand_item(&held, id, 1, 1, hand.socket(item, slot).unwrap())
+                            .unwrap();
+                        if item.definition == 0x47003855 {
+                            assert_eq!(hand.socket(item, 0x80), Some(0x20));
+                        }
+                        if item.definition == 0x47003857 {
+                            assert_eq!(hand.socket(item, 0x80), None);
+                        }
+                        assert_eq!(hand_parent(&spawn).unwrap(), (id, 1));
+                        let category = crate::starter_gear::weapon_category(item.definition).unwrap();
+                        let skill = crate::appearance::body(race, sex).unwrap().starters[category];
+                        assert_eq!(
+                            (meta.implement.unwrap(), skill),
+                            match item.definition {
+                                0x47003855 => (0x200000, 0x621),
+                                0x47003857 => (0x100000, 0x5e9),
+                                0x47003858 => (2, 0x77a),
+                                0x47003e33 | 0x47003e34 => (2, 0x840),
+                                _ => unreachable!(),
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        let before = store.characters.clone();
+        store.compact_journal().unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.characters, before);
+        for id in 1..=4 {
+            assert!(!store.grant_starter_gear("local", id).unwrap());
+            assert!(!store.ensure_starter_skills("local", id).unwrap());
+        }
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn native_creation_request_and_all_truncations() {
         // account a, UTF16 name A, 6 scalar choices, one key/float appearance entry.

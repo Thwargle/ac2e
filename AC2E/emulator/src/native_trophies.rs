@@ -55,6 +55,50 @@ pub(crate) struct Trophies {
     pub(crate) corpse_levels: BTreeMap<u32,u32>,
 }
 impl Trophies {
+    // Stock 7230 NPC_DeathTrophy1 and its probability. Capture frequencies
+    // have no bearing on these two slots. Neither enters generic treasure.
+    pub(crate) fn island_trophies(&mut self, dat: &mut Dat,
+        metadata: &mut BTreeMap<u32,Option<Metadata>>) -> io::Result<()> {
+        use crate::lessons::islands::*;
+        // The original 7230 Erobal parent records 1b81 and 1dd5 both
+        // carry a 5% slot. Remains are tradable, including before acceptance.
+        // Use the five-unit stack witnessed in the shutdown Give at 95071.
+        let mut remains = template_item(dat, metadata, REMAINS, 0x1f0001cf)
+            .ok_or_else(|| io::Error::other("Missing Ero-Bal Remain"))?;
+        remains.stack_limit = 5;
+        for low in [0x823,0x824,0x1019,0x1035,0x1046,0x1295,0x16b0,0x16b2,
+                    0x16b4,0x16b6,0x16b8,0x16ba,0x16bb,0x32b7,0x32b8] {
+            let mob = 0x47000000 | low;
+            if self.contains(mob, REMAINS) {return Err(io::Error::other("Duplicate Ero-Bal trophy"));}
+            self.drops.entry(mob).or_default().push((0.05, remains.clone()));
+        }
+        for (mob, definition) in [(DEACON, AMULET), (MASTER, NEST)] {
+            let expected = item(definition, crate::inventory::ITEM_NAMESPACE + 1, 0);
+            let entry = template_item(dat, metadata, definition, expected.visual)
+                .filter(|actual| actual.equipment_mask == expected.equipment_mask)
+                .ok_or_else(|| io::Error::other(format!("Incompatible 7230 trophy {definition:08x}")))?;
+            dat.read(mob)?;
+            if self.contains(mob, definition) { return Err(io::Error::other("Duplicate island trophy")); }
+            self.drops.entry(mob).or_default().push((1.0, entry));
+        }
+        Ok(())
+    }
+
+    // The original 7230 profile omits generic treasure. The three quest
+    // templates are validated independently in warder_missions::validate.
+    pub fn quest_fragments(&mut self) -> io::Result<()> {
+        let drops: ExcavationDrops = serde_json::from_str(include_str!("../content/cragstone-excavation-loot-v1.json"))?;
+        for rule in drops.rules {
+            if crate::warder_missions::PARTS.contains(&rule.definition) {
+                let item=crate::warder_missions::item(rule.definition,1,0);
+                if item.visual!=rule.visual || !(0.0..=1.0).contains(&rule.probability) {
+                    return Err(io::Error::other("Excavation quest item mismatch"));
+                }
+                self.excavation.insert(rule.entity,(rule.probability,item));
+            }
+        }
+        Ok(())
+    }
     pub fn load(dat:&mut Dat,metadata:&mut BTreeMap<u32,Option<Metadata>>)->io::Result<Self> {
         let native: File = serde_json::from_str(include_str!("../content/native-trophies.json"))?;
         let translated: File = serde_json::from_str(include_str!("../content/hero-reference-trophies-v1.json"))?;
@@ -152,6 +196,26 @@ mod tests {
         assert_eq!((jaw[0].0,jaw[0].1.definition),(0.05,0x470039b9));
         // The level 42 Raver has a different equipped club and no matching reference profile.
         assert!(!catalog.contains(0x47001063, beard));
+    }
+    #[test]
+    fn remains_rolls_once_for_ero_bals_and_is_stackable() {
+        let Ok(path)=std::env::var("AC2_TEST_7230_PORTAL") else{return};
+        let mut dat=Dat::open(path).unwrap();
+        let mut catalog=Trophies::default();
+        catalog.island_trophies(&mut dat,&mut BTreeMap::new()).unwrap();
+        let mut seed=528;
+        let mut successes=0;
+        for _ in 0..1000 {
+            let mut items=vec![];
+            catalog.apply(0x47001019,&mut items,&mut seed);
+            if let [i]=items.as_slice() {
+                assert_eq!((i.definition,i.quantity,i.stack_limit),(crate::lessons::islands::REMAINS,1,5));
+                successes+=1;
+            } else {assert!(items.is_empty());}
+        }
+        assert!((1..1000).contains(&successes));
+        assert_eq!(catalog.drops[&0x47000823][0].0,0.05);
+        assert!(!catalog.contains(0x4700101a,crate::lessons::islands::REMAINS));
     }
     #[test]
     fn installed_trophies_validate_against_dat_and_item_transport() {

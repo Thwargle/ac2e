@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) struct Pending {
-    character: u64,
+    pub(super) character: u64,
     selection: Vec<u8>,
     exit_sent: bool,
 }
@@ -31,6 +31,18 @@ mod tests {
         let mut bytes = world::CHARACTER_SET.to_le_bytes().to_vec();
         bytes.resize(4096, 0);
         bytes
+    }
+
+    #[test]
+    fn logout_accepts_late_story_receipts_but_no_new_world_action() {
+        let mut peer = peer();
+        peer.begin_logout(7, selection()).unwrap();
+        let check = |function_id, arguments| peer.check_logout_retry(&world::ClientEvent::ScriptCall { function_id, arguments });
+        let mut bytes = crate::ui::menhir_story();
+        assert!(check(0x82130013, bytes.clone()).is_ok());
+        assert!(check(script::COMBAT_START, bytes.clone()).is_err());
+        bytes[140] ^= 1;
+        assert!(check(0x82130013, bytes).is_err());
     }
 
     #[test]
@@ -131,6 +143,11 @@ impl Peer {
         match (&self.logout_pending, event) {
             (Some(pending), world::ClientEvent::LogOffCharacter { character_id })
                 if pending.character == *character_id => Ok(()),
+            // A multi-fragment PlayScenesDone may finish reassembly after
+            // LogOffCharacter. It is a receipt only, never a world action.
+            (Some(_), world::ClientEvent::ScriptCall { function_id: 0x82130013, arguments })
+                if matches!(script::decode_with_story(0x82130013, arguments, self.expansion_story(arguments)),
+                    Ok(script::Request::StoryScenesDone)) => Ok(()),
             _ => Err(invalid("character logout is still completing")),
         }
     }

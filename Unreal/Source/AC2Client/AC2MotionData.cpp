@@ -60,7 +60,7 @@ bool FAC2BehaviorData::Decode(uint32 Id,TConstArrayView<uint8> Bytes)
     *this={};FAC2AssetReader R(Bytes);if(R.Word()!=Id)return false;
     int32 N=HashCount(R,20);
     for(int32 I=0;I<N&&R.Good;++I)
-    {FModeRamp V{R.Word(),R.Word(),R.Word(),R.Word(),R.Float()};if(V.Seconds<0 || V.Seconds>10)R.Good=false;ModeRamps.Add(V);}
+    {FModeRamp V{R.Word(),R.Word(),R.Word(),R.Word(),R.Float()};if(!FMath::IsFinite(V.Seconds) || V.Seconds<0 || V.Seconds>10)R.Good=false;ModeRamps.Add(V);}
     N=HashCount(R,20);
     for(int32 I=0;I<N&&R.Good;++I){FCombo C;C.Element=R.Word();C.Mode=R.Word();C.Behavior=R.Word();C.Key=R.Word();C.Layer=R.Word();Combos.Add(C);}
     N=HashCount(R,28);
@@ -69,7 +69,17 @@ bool FAC2BehaviorData::Decode(uint32 Id,TConstArrayView<uint8> Bytes)
     N=R.Count(4,4096);for(int32 I=0;I<N&&R.Good;++I)LayerOrder.Add(R.Word());
     N=R.Count(4,4096);R.Take(int64(N)*4); // tweak layers
     N=HashCount(R,12);
-    for(int32 I=0;I<N&&R.Good;++I){R.Word();R.Word();int32 K=R.Count(8,4096);R.Take(int64(K)*8);}
+    for(int32 I=0;I<N&&R.Good;++I)
+    {
+        const uint32 Element=R.Word(),Mode=R.Word();
+        auto& Edges=ModePaths.FindOrAdd(State(Element,Mode));
+        const int32 K=R.Count(8,4096);
+        for(int32 J=0;J<K&&R.Good;++J)
+        {
+            const uint32 ToElement=R.Word(),ToMode=R.Word();
+            Edges.Add(State(ToElement,ToMode));
+        }
+    }
     N=HashCount(R,12);R.Take(int64(N)*12); // mode priorities
     N=HashCount(R,12);
     for(int32 I=0;I<N&&R.Good;++I){uint32 B=R.Word();float Ramp=R.Float();R.Word();Ramps.Add(B,FMath::Clamp(Ramp,0.f,10.f));}
@@ -81,6 +91,41 @@ uint32 FAC2BehaviorData::Key(uint32 Element,uint32 Mode,uint32 Behavior) const
 {
     for(const auto& C:Combos)if(C.Element==Element&&C.Mode==Mode&&C.Behavior==Behavior)return C.Key;
     return 0;
+}
+uint64 FAC2BehaviorData::NextMode(uint64 From,uint64 To) const
+{
+    // BehaviorTable::GetNextTransitionAlongModePath (7148 00684B00).
+    // Keep the first hop of each breadth-first path. Never route through an
+    // unrelated element (e.g. swimming to change ground combat stance).
+    if(From==To)return To;
+    const auto* Direct=ModePaths.Find(From);
+    if(!Direct || Direct->Contains(To))return To;
+    TArray<uint64> Queue;
+    TMap<uint64,uint64> FirstHop;
+    FirstHop.Add(From,From);
+    Queue.Add(From);
+    for(int32 I=0;I<Queue.Num();++I)
+    {
+        const uint64 Current=Queue[I];
+        const auto* Edges=ModePaths.Find(Current);
+        if(!Edges)continue;
+        const uint64 First=FirstHop.FindChecked(Current);
+        for(const uint64 Next:*Edges)
+        {
+            if(Next==To)return First;
+            if((Next>>32)!=(From>>32) && (Next>>32)!=(To>>32))continue;
+            if(FirstHop.Contains(Next))continue;
+            FirstHop.Add(Next,Current==From?Next:First);
+            Queue.Add(Next);
+        }
+    }
+    return To; // No path. Adopt the requested pose with the default zero ramp.
+}
+const FAC2BehaviorData::FTransition* FAC2BehaviorData::Transition(uint64 From,uint64 To) const
+{
+    return Transitions.FindByPredicate([&](const auto& T){
+        return State(T.FromElement,T.FromMode)==From && State(T.ToElement,T.ToMode)==To;
+    });
 }
 float FAC2BehaviorData::ModeRamp(uint32 FromElement,uint32 FromMode,uint32 ToElement,uint32 ToMode) const
 {

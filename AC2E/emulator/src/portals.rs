@@ -221,6 +221,8 @@ pub struct Route {
 }
 #[derive(Default)]
 pub struct Routes(BTreeMap<u64, Route>);
+pub const LIGHTHOUSE_DOOR: u64 = 0x8140d70300000048;
+pub const LIGHTHOUSE_EXIT: u64 = 0x8140d70300000049;
 impl Routes {
     pub fn bundled(content: &Content, game_data: &Path) -> io::Result<Self> {
         let combined = format!("{}\n{}", include_str!("../content/portal-routes.tsv"),
@@ -309,9 +311,12 @@ impl Routes {
                 heading: f[10].parse().map_err(|_| invalid())?,
             };
             let level = f[11].parse::<u16>().map_err(|_| invalid())?;
+            // Only the captured summit instance of the generic Door template.
+            let summit = id == LIGHTHOUSE_DOOR && entity == 0x470045cc
+                && source.cell == 0xde95001d && destination.cell == 0x0bf10100;
             if id >> 48 != 0x8140
                 || id == crate::content::NAMESPACE
-                || !matches!(entity, crate::shelter::SHARD | 0x4700084d | 0x47001451 | 0x47001454 | 0x4700369a)
+                || !summit && !matches!(entity, crate::shelter::SHARD | 0x4700079d | 0x4700084d | 0x47001451 | 0x47001454 | 0x4700369a)
                 || !source.valid()
                 || !destination.valid()
                 || !(1..=150).contains(&level)

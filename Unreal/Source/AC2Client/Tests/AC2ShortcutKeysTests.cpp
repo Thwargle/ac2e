@@ -19,7 +19,7 @@ bool FAC2ShortcutKeysTest::RunTest(const FString&)
 {
     const FString Directory=AC2::ResolveDatDirectory(TEXT(""));FString Error;TArray<FAC2ShortcutKey> Keys;
     if(!TestTrue(TEXT("Default keymaps resolve through installed enum maps"),FAC2ShortcutKeys::Load(Directory,Keys,Error))){AddError(Error);return false;}
-    TestEqual(TEXT("Native hotbar and combat bindings are loaded"),Keys.Num(),33);
+    TestEqual(TEXT("Native hotbar, targeting and combat bindings are loaded"),Keys.Num(),35);
     const FKey Digits[]={EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::Eight,EKeys::Nine,EKeys::Zero};
     auto Mapping=[&](FKey Key,bool Shift,bool Ctrl){const auto* Found=Keys.FindByPredicate([&](const auto& K){return K.Chord==FInputChord(Key,Shift,Ctrl,false,false);});return Found?Found->Action:0u;};
     for(int32 I=0;I<10;++I){
@@ -28,6 +28,8 @@ bool FAC2ShortcutKeysTest::RunTest(const FString&)
         TestEqual(TEXT("Shift number activates second row"),Mapping(Digits[I],true,false),0x4100005fu+I);
     }
     TestEqual(TEXT("Grave toggles combat"),Mapping(EKeys::Tilde,false,false),0x41000013u);
+    TestEqual(TEXT("K selects last attacker"),Mapping(EKeys::K,false,false),0x4100002au);
+    TestEqual(TEXT("L selects previous target"),Mapping(EKeys::L,false,false),0x41000028u);
     TestEqual(TEXT("Minus advances"),Mapping(EKeys::Hyphen,false,false),0x4100003fu);
     TestEqual(TEXT("Shift minus reverses"),Mapping(EKeys::Hyphen,true,false),0x41000040u);
     FAC2DatArchive Portal;TArray<uint8> Bytes;TArray<FAC2ShortcutKey> Decoded;
@@ -135,10 +137,13 @@ bool FAC2ShortcutKeysTest::RunTest(const FString&)
         const auto Find=[&](FName Id){return Changed.Rows.IndexOfByPredicate([&](const auto& R){return R.Id==Id;});};
         const int32 CastIndex=Find(TEXT("Shortcut4100002b")),Forward=Find(TEXT("Forward")),Alt=Find(TEXT("ForwardAlt"));
         const FInputChord NewCast(EKeys::F8,false,false,true,false);
-        TestEqual(TEXT("All gameplay and retail shortcuts are exposed"),Changed.Rows.Num(),29+33+30);
+        TestEqual(TEXT("All gameplay and retail shortcuts are exposed"),Changed.Rows.Num(),29+35+30);
         TestFalse(TEXT("An occupied movement key is rejected"),Changed.Assign(CastIndex,EKeys::W,Error));
         TestFalse(TEXT("Held axes reject modifier chords"),Changed.Assign(Forward,NewCast,Error));
         TestTrue(TEXT("An alternate may be unbound"),Changed.Assign(Alt,{},Error));
+        const int32 Attacker=Find(TEXT("Shortcut4100002a"));
+        TestFalse(TEXT("K is occupied until cleared"),Changed.Assign(Forward,EKeys::K,Error));
+        TestTrue(TEXT("The imported target chord may be cleared"),Changed.Assign(Attacker,{},Error));
         TestTrue(TEXT("Movement can be rebound"),Changed.Assign(Forward,EKeys::K,Error));
         TestTrue(TEXT("The native hotbar action may use a new chord"),Changed.Assign(CastIndex,NewCast,Error));
         const int32 Fifth=Find(TEXT("ShortcutRow5Slot10"));
@@ -184,8 +189,10 @@ bool FAC2ShortcutKeysTest::RunTest(const FString&)
         GConfig->SetString(TEXT("AC2.KeyBindings"),TEXT("Combat"),TEXT("Tilde|0"),Ini);
         GConfig->SetString(TEXT("AC2.KeyBindings"),TEXT("Shortcut41000013"),TEXT("Unbound"),Ini);
         GConfig->SetString(TEXT("AC2.KeyBindings"),TEXT("Map"),TEXT("Z|0"),Ini);
+        GConfig->SetString(TEXT("AC2.KeyBindings"),TEXT("Forward"),TEXT("K|0"),Ini);
         FAC2KeyBindings Legacy=Defaults;
         Legacy.Load(Ini);
+        TestTrue(TEXT("Previously saved movement wins over new defaults"),Legacy.Rows[Forward].Chord.Key==EKeys::K && !Legacy.Rows[Attacker].Chord.Key.IsValid());
         TestTrue(TEXT("Recover the reported grave binding while retaining Map on Z"),
             Legacy.Rows[Toggle].Chord.Key==EKeys::Tilde && !Legacy.Rows[Peace].Chord.Key.IsValid() &&
             Legacy.Rows[Find(TEXT("Map"))].Chord.Key==EKeys::Z);

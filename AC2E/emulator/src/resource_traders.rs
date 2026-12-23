@@ -47,7 +47,7 @@ impl Merchandise {
                 armor: 0,
                 tint: 0,
                 crafted: true,
-                wear: 0,
+                wear: 0, cache:0, magic: Default::default(),
             }),
         }
     }
@@ -76,6 +76,16 @@ pub(super) type Shelves = BTreeMap<u32, (u32, Vec<Stock>)>;
 
 pub(super) fn load(portal: &mut Dat) -> io::Result<Shelves> {
     let stores: Stores = serde_json::from_str(include_str!("../content/native-store-stock.json"))?;
+    // 7230 adds a zero field to each of the seven offers. All prices, currency,
+    // ordinals and item references match the corresponding Legions tables.
+    const STOCK_7230: [&str; 6] = [
+        "a4c2cad67cdb9b4ae64316979257c7278f25853e505ac4e1c0fff1c81cb36fb0",
+        "cc31fd78c110dfb7899df7f97d1accae870b51128780155aab880bd299e56260",
+        "adb472aba499c59a2c05183b6b5db6d9e456f0bf24264ba340f97c9771cbac8c",
+        "c542b3eb6464bae2f25fc6c1a79fe947c267095f4073bd2cdf7e2c669797ab13",
+        "5909ce7e4809c42a47ac4e951b265cefa49b0e6d11c6fba49c9edbc5b44ac74e",
+        "46f513df9a808c8864e41fe01c4f62a9f4ba42d474e22b485c84e5ee590d9013",
+    ];
     let mut shelves = BTreeMap::new();
     for store in stores
         .stores
@@ -84,7 +94,12 @@ pub(super) fn load(portal: &mut Dat) -> io::Result<Shelves> {
     {
         let vendor = 0x47002f8e + (store.store - 0x6f003570);
         let signature = format!("{:x}", Sha256::digest(portal.read(store.store)?));
-        if signature != store.sha256 || store.vendors != [vendor] || store.offers.len() != 7 {
+        let expected = if crate::data_profile::unconverted_7230() {
+            STOCK_7230[(store.store - 0x6f003570) as usize]
+        } else {
+            &store.sha256
+        };
+        if signature != expected || store.vendors != [vendor] || store.offers.len() != 7 {
             return Err(io::Error::other(
                 "unsupported resource trader store template",
             ));

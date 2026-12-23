@@ -18,7 +18,8 @@ pub(super) fn begin(peer:&mut Peer,character:u64,action:Action,store:&Store,
     let saved=&store.characters[&character];
     if !saved.progression.alive(){return Err(invalid("You must be alive to move items."));}
     let origin=scene.player_placement(character).ok_or_else(||invalid("Wait until you arrive."))?;
-    match &action {
+    use crate::combat_visual::ItemDisplay;
+    let display = match &action {
         Action::Drop(request)=>{
             request.moved.checked_command(character,&saved.inventory).map_err(other)?;
             let drop=store.drop_candidate(&peer.session.account,character,request.moved.item,origin)?;
@@ -26,26 +27,47 @@ pub(super) fn begin(peer:&mut Peer,character:u64,action:Action,store:&Store,
             if saved.professions.1.jobs.get(&request.moved.item).is_some_and(|j|j.point.is_none()) {
                 return Err(invalid("Active survey maps cannot be dropped."));
             }
+            Some(ItemDisplay { visual: drop.item.visual, ground: None })
         },
         Action::Pickup(id)=>{
             if !scene.combat_distance(character,*id).is_some_and(|d|d<=4.){return Err(invalid("Move within four meters to pick up the item."));}
-            store.pickup_candidate(&peer.session.account,character,*id)?;
+            let candidate = store.pickup_candidate(&peer.session.account,character,*id)?;
+            // The candidate already has a new inventory ID. Only the old
+            // world ID can be used to hide the object during this reach.
+            Some(ItemDisplay { visual: candidate.visual, ground: Some(*id) })
         },
-        Action::Loot(crate::loot::Request::Take{container,player,item})=>{
+        Action::Loot(crate::loot::Request::Take{container,player,item,..})=>{
             if *player!=character || !scene.combat_distance(character,*container).is_some_and(|d|d<=4.) {
                 return Err(invalid("Move within four meters of your loot."));
             }
             let placed = item.is_none() && matches!(scene.examination_content(character,*container).and_then(|o|o.service), Some(crate::services::Service::Chest{..}));
-            if !placed {
+            if *container==crate::lessons::islands::CHEST_INSTANCE {
+                if !peer.book_view.is_some_and(|(owner,id)|owner==character && item.is_none_or(|i|i==id)){
+                    return Err(invalid("Open the Battered Chest first."));
+                }
+                item.map(|_| ItemDisplay{visual:0x1f0018af,ground:None})
+            } else if *container==crate::warder_missions::CHEST_INSTANCE {
+                if !peer.potion_view.is_some_and(|(owner,id)|owner==character && item.is_none_or(|i|i==id)){
+                    return Err(invalid("Open the Drudge Potion Chest first."));
+                }
+                item.map(|_| ItemDisplay{visual:0x1f000da7,ground:None})
+            } else if placed { None } else {
                 let reward=loot.get(*container,character,now).ok_or_else(||invalid("No loot is available to your character."))?;
-                if reward.items.is_empty() || item.is_some_and(|id|!reward.items.iter().any(|i|i.id==id)) {
+                if reward.items.is_empty() {
                     return Err(invalid("That item is no longer in the container."));
                 }
-                if item.is_some() && saved.inventory.free_slot().is_none(){return Err(invalid("Your backpack is full."));}
+                if let Some(id) = item {
+                    let entry = reward.items.iter().find(|i| i.id == *id)
+                        .ok_or_else(|| invalid("That item is no longer in the container."))?;
+                    if saved.inventory.free_slot().is_none(){return Err(invalid("Your backpack is full."));}
+                    Some(ItemDisplay { visual: entry.visual, ground: None })
+                } else {
+                    None // Take All has no single object to clone.
+                }
             }
         },
         Action::Loot(_)=>return Err(invalid("This action has no pickup animation.")),
-    }
+    };
     let drop=matches!(action,Action::Drop(_));
     let duration=crate::combat_visual::item_motion_ms(saved.creation.as_ref().map_or(1,|r|r.race),drop);
     let instance=saved.instance;
@@ -60,7 +82,7 @@ pub(super) fn begin(peer:&mut Peer,character:u64,action:Action,store:&Store,
         peer.combat=false;
     }
     let (next,stamp)=peer.emotes.next_visual(instance).map_err(other)?;
-    let wire=crate::combat_visual::item_motion(character,instance,stamp,drop,false).map_err(other)?;
+    let wire=crate::combat_visual::item_reach(character,instance,stamp,drop,display).map_err(other)?;
     peer.validate_scene_batch(std::slice::from_ref(&wire))?;
     updates.extend(scene.broadcast(character,wire).map_err(other)?);
     scene.save_visual_stamp(character,stamp).map_err(other)?;peer.emotes=next;

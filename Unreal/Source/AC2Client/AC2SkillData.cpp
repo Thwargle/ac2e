@@ -15,7 +15,7 @@ bool Root(FAC2AssetReader& R,uint32 Id,TArray<uint32>& Fields,int32& References)
 }
 bool FAC2SkillData::Open(const FString& Directory)
 {
-    Records.Reset();Panels.Reset();Cache.Reset();PanelCache.Reset();Curves.Reset();MissileCache.Reset();
+    Records.Reset();Panels.Reset();Cache.Reset();PanelCache.Reset();Curves.Reset();HookCache.Reset();
     FString Error;TArray<uint8> Bytes;
     if(!Portal.Open(Directory/TEXT("portal.dat"),1,Error) || !Local.Open(Directory/TEXT("local_English.dat"),3,Error) ||
         !Portal.Read(0x700016e2,Bytes,Error))return false;
@@ -39,6 +39,23 @@ bool FAC2SkillData::Open(const FString& Directory)
     for(int32 I=2;I<Refs;++I){if(P.Word()!=0x24000100)return false;const uint32 Did=P.Word();
         if(Did>>24!=0x70 || !Keys.Contains(I))return false;Panels.Add(Keys[I],Did);}
     return P.Good;
+}
+
+// SkillData kind 0x44, indexed by melee, missile, magic. The Drudge
+// tree has one granted attack. An absent category must not cast a Human skill.
+uint32 FAC2SkillData::Starter(uint32 Race,int32 Category)
+{
+    if(Category<0 || Category>2)return 0;
+    static constexpr uint32 Human[]={0xb0,0xcf,0x60},Lugian[]={0x166,0x1a0,0x111},
+        Tumerok[]={0x2cc,0x316,0x2a0},Empyrean[]={0x77a,0x621,0x5e9};
+    switch(Race){
+    case 1:return Human[Category];
+    case 2:return Lugian[Category];
+    case 4:return Tumerok[Category];
+    case 8:return Category==0?0x840:0;
+    case 16:return Empyrean[Category];
+    default:return 0;
+    }
 }
 
 uint32 FAC2SkillData::RootPanel(uint32 Race,int32 Tab)
@@ -122,7 +139,11 @@ const FAC2SkillInfo& FAC2SkillData::Get(uint32 Id)
     if(Fields.Num()>49){Info.LeftWeapons=Fields[49];Info.HasImplements=true;}
     // Native IsSkillHarmful -> SkillData 022c004a reads field 70, bit 0x400.
     // A damage amount is not equivalent: harmful debuffs and misses still count.
-    if(Fields.Num()>70)Info.Harmful=(Fields[70]&0x400)!=0;
+    if(Fields.Num()>70){
+        Info.Harmful=(Fields[70]&0x400)!=0;
+        // ActiveSkill 022c00da, Legions 1088bc and 7230 10c87c.
+        Info.IgnoreSharedReset=(Fields[70]&0x40000)!=0;
+    }
     uint32 Last=FMath::Max(Fields[19],Fields[22]);
     for(int32 Index:{4,6})if(Fields[Index]!=MAX_uint32)Last=FMath::Max(Last,Fields[Index]);
     if(Last>=uint32(Refs) || Last>128)return Info;
@@ -163,13 +184,14 @@ const FAC2SkillInfo& FAC2SkillData::Get(uint32 Id)
     return Info;
 }
 
-TOptional<FAC2SkillMissile> FAC2SkillData::Missile(uint32 Id,uint32 AttackHook)
+TOptional<FAC2SkillHook> FAC2SkillData::Hook(uint32 Id,uint32 AttackHook)
 {
-    if(!MissileCache.Contains(Id))
+    if(!HookCache.Contains(Id))
     {
-        auto& Out=MissileCache.Add(Id);FString Error;TArray<uint8> Bytes;
         const uint32 Did=Records.FindRef(Id);
-        if(!Did || !Portal.Read(Did,Bytes,Error))return {};
+        if(!Did)return {};
+        auto& Out=HookCache.Add(Id);FString Error;TArray<uint8> Bytes;
+        if(!Portal.Read(Did,Bytes,Error))return {};
         FAC2AssetReader R(Bytes);TArray<uint32> Fields;int32 Refs=0;
         if(!Root(R,Did,Fields,Refs) || Fields.Num()<=65 || Fields[0]!=Id)return {};
         // Packed-reference objects have unique stream markers. Reject ambiguous
@@ -184,20 +206,35 @@ TOptional<FAC2SkillMissile> FAC2SkillData::Missile(uint32 Id,uint32 AttackHook)
             if(!Objects.IsValidIndex(Ref))return false;const int32 Start=Objects[Ref];
             if(!Words.IsValidIndex(Start+3) || Words[Start]!=0x44000100)return false;
             const uint32 Actual=Words[Start+2];
-            if(Type?Actual!=Type:(Actual!=0x01bf0000 && Actual!=0x16e40000 && Actual!=0x16e50000))return false;
+            if(Type && Actual!=Type)return false;
             const uint32 N=Words[Start+3]&0xffffff;
             if(N>4096 || Start+4+N>uint32(Words.Num()))return false;
+            // Skill 3F8 has a derived 35-word class whose package moved between builds.
+            if(!Type && !((Actual==0x01bf0000 && N==31) ||
+                ((Actual==0x16e40000 || Actual==0x16e50000) && N==33) ||
+                (Id==0x3f8 && (Actual==0x321e0000 || Actual==0x2dde0000) && N==35)))return false;
             Items.Append(Words.GetData()+Start+4,N);return true;
         };
         TArray<uint32> Hooks;
         if(!List(Fields[65],0xffff0061,Hooks))return {};
-        TArray<FAC2SkillMissile> Parsed;
+        TArray<FAC2SkillHook> Parsed;
         for(uint32 Ref:Hooks){
-            TArray<uint32> Hook;if(!List(Ref,0,Hook) || Hook.Num()<24)return {};
-            FAC2SkillMissile M;M.Entity=Hook[6];M.Holding=Hook[17];
-            M.Clone=(Hook[19]&0x100)!=0;M.Thrown=(Hook[19]&0x80)!=0;
-            FMemory::Memcpy(&M.Speed,&Hook[23],4);
-            FMemory::Memcpy(&M.SourceHeight,&Hook[11],4);FMemory::Memcpy(&M.TargetHeight,&Hook[3],4);
+            TArray<uint32> Values;if(!List(Ref,0,Values))return {};
+            // IFun B400BF -> AttackHook getters -> FXAndBehaviorInfo 2B0001..5.
+            // Indices are zero-based. The result, not the skill flags, selects the row.
+            auto Read=[&](int32 Index){
+                const uint32 V=Values[Index];
+                return (V>>24==0x40 || V>>24==0x41 || V>>24==0x81)?V:0u;
+            };
+            auto& Entry=Parsed.AddDefaulted_GetRef();
+            Entry.AnimationHook=Values[13];
+            Entry.Hit={Read(18),Read(15),Read(27),Read(29),Read(7)};
+            Entry.ResultB={Read(28),Read(20),Read(9),Read(14),Read(26)};
+            Entry.Result9={Read(5),Read(30),Read(4),Read(8),Read(25)};
+            auto& M=Entry.Missile;M.Entity=Values[6];M.Holding=Values[17];
+            M.Clone=(Values[19]&0x100)!=0;M.Thrown=(Values[19]&0x80)!=0;
+            FMemory::Memcpy(&M.Speed,&Values[23],4);
+            FMemory::Memcpy(&M.SourceHeight,&Values[11],4);FMemory::Memcpy(&M.TargetHeight,&Values[3],4);
             uint32 Visual=M.Entity;TSet<uint32> Seen;
             while(Visual>>24==0x47 && !Seen.Contains(Visual) && Seen.Num()<32){
                 Seen.Add(Visual);TArray<uint8> Entity;
@@ -208,14 +245,19 @@ TOptional<FAC2SkillMissile> FAC2SkillData::Missile(uint32 Id,uint32 AttackHook)
                 Visual=E.Word();if(!E.Good)break;
             }
             if(Visual>>24==0x1f)M.Visual=Visual;
-            Parsed.Add(M);
         }
         Out=MoveTemp(Parsed);
     }
     // ActiveSkill::GetAttackHook delegates to gRArray::get (zero-based).
-    const auto& Entries=MissileCache[Id];
+    const auto& Entries=HookCache[Id];
     if(!Entries.IsValidIndex(AttackHook))return {};
-    const auto& M=Entries[AttackHook];
+    return Entries[AttackHook];
+}
+TOptional<FAC2SkillMissile> FAC2SkillData::Missile(uint32 Id,uint32 AttackHook)
+{
+    const auto Entry=Hook(Id,AttackHook);
+    if(!Entry)return {};
+    const auto& M=Entry->Missile;
     if((!M.Clone && M.Entity>>24!=0x47) || !FMath::IsFinite(M.Speed) || M.Speed<=0 || M.Speed>1000 ||
         !FMath::IsFinite(M.SourceHeight) || !FMath::IsFinite(M.TargetHeight))return {};
     return M;
@@ -265,7 +307,7 @@ bool FAC2SkillData::Supported(uint32 Id,uint32 Race)
     // Race zero also contains NPC, kingdom and other grants, not all-player skills.
     const auto& I=Get(Id);
     const bool Common=Id==3||Id==4||Id==5||Id==9||Id==10||Id==11||Id==14||Id==15||Id==16;
-    return I.Valid && (Race==1||Race==2||Race==4) && (I.Race==Race || (I.Race==0&&Common)) &&
+    return I.Valid && (Race==1||Race==2||Race==4||Race==8||Race==16) && (I.Race==Race || (I.Race==0&&Common)) &&
         I.Level<=50 && I.Kind!=4 && I.Kind!=0x44 && I.Kind!=0x45 && I.Kind!=0x51 && I.Kind!=0x71;
 }
 FAC2SkillActions FAC2SkillData::Actions(uint32 Id,const FAC2SkillContext& C,bool Untrainable)

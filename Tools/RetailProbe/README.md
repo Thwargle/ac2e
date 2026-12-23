@@ -66,16 +66,17 @@ For example, using a local Icefire dataset containing Shelter Sentry:
 ```powershell
 cargo run --release --manifest-path Tools/RetailProbe/Cargo.toml -- 'D:\Games\Icefire' --use-selection 47002e05 | Out-File -Encoding utf8 Saved/selection-oracle.json
 $env:AC2_SELECTION_ORACLE = (Resolve-Path Saved/selection-oracle.json).Path
-cargo test --manifest-path Network/Bridge/Cargo.toml icefire_selection_and_use_match_installed_dat_path -- --ignored
+$env:AC2_DAT_DIR = 'D:\Games\Icefire'
+cargo test --manifest-path Network/Bridge/Cargo.toml selection_and_use_match_installed_dat_path -- --ignored
 ```
 
-The Icefire-specific test checks both general and combat selection notifications, repeated-target
-suppression, the explicit examination request, and the complete use descriptor.
-Entity IDs vary by dataset; a missing WState is an error. This offline sequence
-does not replay live player qualities, quest state, server responses, or dialogue
-rendering. Stock Legions emits only the general selection request in this path;
-use `--usage` for the shared descriptor comparison. Keep generated references
-under ignored `Saved/`.
+The test selects the expected calls from the WLib in `AC2_DAT_DIR`. Legions
+sends a general selection. Icefire adds a combat selection and a summary
+examination. Both suppress repeated selections and pass the current target
+when entering combat. Generate each fixture with an entity present in the
+corresponding DAT. These checks cover outgoing calls and the use descriptor.
+Live player qualities, quest state, server responses and dialogue rendering
+are outside the probe. Keep generated references under ignored `Saved/`.
 
 `--use-selection <entity DID> --combat --selected` executes the installed
 `CPlayer::RequestAttackStateChange` path after selecting a synthetic object.

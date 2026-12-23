@@ -556,6 +556,23 @@ bool FAC2CharacterCatalog::Open(const FString &Directory, FString &Error)
         Error = TEXT("Unsupported native character matrix");
         return false;
     }
+    // The second CharTemplate hash owns the client/weenie slider policy.
+    SliderControllers.Reset();
+    FString TemplateError;
+    if (Portal.Read(0x2f000000, Bytes, TemplateError))
+    {
+        FAC2AssetReader Template(MoveTemp(Bytes));
+        if (Template.Word() == 0x2f000000 && Template.Take(12ll * (Template.Word() & 0xffffff)))
+        {
+            const uint32 Count = Template.Word() & 0xffffff;
+            if (Count <= uint32(Template.Left() / 8))
+                for (uint32 I = 0; I < Count; ++I)
+                {
+                    const uint32 Id = Template.Word();
+                    SliderControllers.Add(Id, Template.Word());
+                }
+        }
+    }
     if (!Local.Open(FPaths::Combine(Directory, TEXT("local_English.dat")), 3, Error) ||
         !Portal.Read(0x34000000, Bytes, Error))
         return false;

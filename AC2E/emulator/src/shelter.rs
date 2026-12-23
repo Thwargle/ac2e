@@ -19,6 +19,26 @@ pub const WARNING_SKULL: u32 = 0x47001586;
 const HUMAN_EXIT_WARNING: u64 = 0x8140000000031070;
 const HUMAN_WARNING_SKULL: u64 = 0x8140000000031071;
 pub const HUMAN_QUICK_EXIT: u64 = 0x8140000000031072;
+pub const EMPYREAN_QUICK_EXIT: u64 = 0x8140000000034072;
+const ALEAX: u32 = 0x47003e45;
+pub const EMPYREAN_GUIDES: [(u64, u32); 5] = [
+    (0x814091739695d88b, EXIT_WARNING),
+    (0x8140b8ca1030d936, WARNING_SKULL),
+    (0x8140000000034001, ALEAX),
+    (0x8140c6cee87d12ed, 0x47001573),
+    (0x814091cd222f1341, 0x47001574),
+];
+pub fn empyrean_guide(entity: u32, instance: u64) -> bool {
+    EMPYREAN_GUIDES.contains(&(instance, entity))
+        || crate::sundering::servitor(instance,entity)
+        || matches!((instance,entity),
+            (0x8140000000034022,0x47001575) | (0x8140000000034023,0x47001576)
+            | (0x8140000000034024,0x47001577) | (0x8140000000034025,0x47001578))
+}
+pub fn check_quick_exit(book: &Book) -> std::io::Result<()> {
+    if book.quick_exit < 2 { return Err(std::io::Error::other(QUICK_EXIT_REQUIREMENT)); }
+    Ok(())
+}
 pub const QUICK_EXIT_REQUIREMENT: &str = "Read the Exit Warning Stone, then use the Warning Skull before entering this portal.";
 pub const PORTAL: u64 = 0x8140000000030047;
 // Clear arrival beside the scout, outside the authored seven-meter Menhir Shard.
@@ -33,7 +53,7 @@ pub fn recover_vault_arrival(point:crate::movement::Placement) -> crate::movemen
 }
 pub const JOURNAL: u32 = 0x4000ff05; // AC2E identity; original quest ID not recovered.
 pub fn supported(entity: u32, instance: u64) -> bool {
-    match entity {
+    empyrean_guide(entity, instance) || match entity {
         EXIT_WARNING => instance == HUMAN_EXIT_WARNING,
         WARNING_SKULL => instance == HUMAN_WARNING_SKULL,
         _ => matches!(entity, GUARD | LIEUTENANT | SENTRY | SCOUT | ADVANCE | 0x47001573..=0x4700157c),
@@ -55,6 +75,7 @@ pub fn guidance(phase: u8) -> &'static str {
 pub fn introduction(book: &Book, entity: u32) -> Option<(u32, u32, Option<Command>)> {
     let phase = book.shelter_phase();
     Some(match entity {
+        ALEAX => (0x250084cf, 0x29d5cc4e, None),
         EXIT_WARNING => (0x2500169e, 0x6c459364, (book.quick_exit == 0).then_some(Command::ReadExitWarning)),
         WARNING_SKULL if book.quick_exit == 0 => (0x2500164f, 0x63691d8f, None),
         WARNING_SKULL => (0x2500164f, 0x2824fd4c, (book.quick_exit == 1).then_some(Command::ConfirmExitSkull)),
@@ -77,7 +98,7 @@ pub fn introduction(book: &Book, entity: u32) -> Option<(u32, u32, Option<Comman
 /// crediting only the unpaid portion if the Scout already rewarded the player.
 pub fn quick_exit(book: &Book, progression: &crate::progression::Progression)
     -> std::io::Result<(Book, crate::progression::Progression)> {
-    if book.quick_exit < 2 { return Err(std::io::Error::other(QUICK_EXIT_REQUIREMENT)); }
+    check_quick_exit(book)?;
     if book.shelter_phase() == 7 { return Ok((book.clone(), progression.clone())); }
     let xp = if book.shelter_phase() < 4 { 105 } else if book.advance_xp_paid { 0 } else { 65 };
     let next = book.apply(&Command::LeaveThroughQuickExit).map_err(std::io::Error::other)?;
@@ -88,6 +109,23 @@ pub fn quick_exit(book: &Book, progression: &crate::progression::Progression)
 }
 
 /// Complete the full tutorial and relocate in a single store transaction.
+/// The three captured Menhir exits bestow a regional introduction. The
+/// two quick exits and pre-existing sx2 records keep their old semantics.
+pub fn arrive(book: &Book, progression: &crate::progression::Progression, shard: u64, time: u64)
+    -> std::io::Result<(Book, crate::progression::Progression)> {
+    let region = match crate::starters::shard_race(shard) {
+        Some(1) => crate::quests::Region::Arwic,
+        Some(2) => crate::quests::Region::Esper,
+        Some(4) => crate::quests::Region::LostWish,
+        _ => return Err(std::io::Error::other("Unknown Shelter shard")),
+    };
+    let (mut next, state) = shard_exit(book, progression)?;
+    if book.shelter_phase() == 6 {
+        next.introduce(region, time)?;
+    }
+    Ok((next, state))
+}
+
 pub fn shard_exit(book: &Book, progression: &crate::progression::Progression)
     -> std::io::Result<(Book, crate::progression::Progression)> {
     if book.shelter_phase() == 7 { return Ok((book.clone(), progression.clone())); }
@@ -103,6 +141,9 @@ pub fn shard_exit(book: &Book, progression: &crate::progression::Progression)
 
 struct ItemProfile { definition:u32, visual:u32, physical:u32, appearance:u32, hash:u64 }
 const ITEMS: &[ItemProfile] = &[
+    ItemProfile{definition:crate::sundering::HEART,visual:0x1f000f1c,physical:0x47000261,appearance:0x20000021,hash:0xda19e4b538360fcd},
+    ItemProfile{definition:crate::sundering::EYE,visual:0x1f000f1c,physical:0x47000261,appearance:0x20000021,hash:0xb54d3a406ab2f2fb},
+    ItemProfile{definition:crate::sundering::GLYPH,visual:0x1f0001cf,physical:0x4700026a,appearance:0,hash:0x57dc9e21f8c221d5},
     ItemProfile{definition:TOOL,visual:0x1f000771,physical:0x47000779,appearance:0x20000021,hash:0xb158fe7e464bd1aa},
     ItemProfile{definition:GLYPH,visual:0x1f0001cf,physical:0x4700026a,appearance:0,hash:0x5a95a5ca45673770},
     ItemProfile{definition:0x47001583,visual:0x1f0018de,physical:0x470034fe,appearance:0x20000268,hash:0xc5d340d20e895fbd},
@@ -152,12 +193,15 @@ pub fn creature_guidance(book:&Book,inventory:&crate::inventory::Inventory,entit
     Some(guidance(book.shelter_phase()).to_owned())
 }
 pub fn exchange(command:Command)->bool {
-    matches!(command,Command::ShelterTool|Command::ShelterGlyph|Command::ShelterAdvance|Command::ShelterComplete)
+    matches!(command,Command::Sundering(_)|Command::ShelterTool|Command::ShelterGlyph|Command::ShelterAdvance|Command::ShelterComplete)
 }
 /// Canonical exchange shared by request handling, durable writes and replay.
 pub fn plan(book:&Book,inventory:&crate::inventory::Inventory,command:Command,first:u64)
     ->std::io::Result<(Vec<crate::inventory::Command>,Vec<crate::progression::Command>,Book)> {
     use crate::inventory::Command as I;
+    if let Command::Sundering(step) = command {
+        return crate::sundering::plan(book, inventory, step, first);
+    }
     if !exchange(command) {return Err(std::io::Error::other("Unknown Shelter exchange"));}
     let mut next=book.apply(&command).map_err(std::io::Error::other)?;
     let mut bag=inventory.clone();let mut items=Vec::new();let mut rewards=Vec::new();
@@ -183,7 +227,35 @@ pub fn plan(book:&Book,inventory:&crate::inventory::Inventory,command:Command,fi
     }
     Ok((items,rewards,next))
 }
-pub fn text(table: u32, key: u32) -> Result<Vec<u8>, WorldError> {
+pub fn text(table: u32, key: u32, player: &crate::store::Character) -> Result<Vec<u8>, WorldError> {
+    if matches!((table,key), (0x250084cf,0x29d5cc4e) | (0x250084d0..=0x250084d1,0x98a44633)
+        | (0x250084d2,0xd37b968a | 0x86a0560a | 0x01a0a3d3 | 0xbd799d64)
+        | (0x250084d2,0x1e699d43 | 0x468d3f04)
+        | (0x250084cf..=0x250084d1 | 0x250084d3,0x42e60a37)
+        | (0x250084d3,0x466b19fd)) {
+        // Servitors address the player by name or title. StringInfo::ApplyMetasToPlayerName
+        // (00650900) supplies gender and vowel tags for the localized choice.
+        use ac2_net::protocol::{ScriptMessage, StringInfo, StringVariable};
+        let creation = player.creation.as_ref().ok_or(WorldError::InvalidValue)?;
+        let name = ac2_db::apply_meta_tags_to_name(
+            &player.name.encode_utf16().collect::<Vec<_>>(),
+            creation.sex == crate::appearance::MALE,
+        );
+        let variable = StringVariable::Nested(Box::new(StringInfo {
+            literal: Some(String::from_utf16(&name).map_err(|_| WorldError::InvalidValue)?),
+            ..Default::default()
+        }));
+        return Ok(ScriptMessage::DisplayStringInfo {
+            function: script::CHAT_STRING,
+            kind: 1,
+            text: StringInfo {
+                table_id: table,
+                string_id: key,
+                variables: vec![(0x15b20d98, variable)],
+                ..Default::default()
+            },
+        }.to_broadcast());
+    }
     let mut args = script::localized(table, key)?;
     args.extend(script::integer(1));
     script::private_call(script::CHAT_STRING, &args)
@@ -193,7 +265,15 @@ pub fn text(table: u32, key: u32) -> Result<Vec<u8>, WorldError> {
 mod tests {
     use super::*;
     #[test]
-    fn quick_exit_actions_only_belong_to_the_wired_human_instances() {
+    fn quick_exit_actions_only_belong_to_the_wired_instances() {
+        let empty = Book::default();
+        for (instance, entity) in EMPYREAN_GUIDES {
+            assert!(supported(entity, instance));
+            assert!(introduction(&empty, entity).is_some());
+            assert!(!supported(EXIT_WARNING, instance) || entity == EXIT_WARNING);
+            assert!(!supported(WARNING_SKULL, instance) || entity == WARNING_SKULL);
+        }
+        assert!(!supported(ALEAX, HUMAN_EXIT_WARNING));
         assert!(supported(EXIT_WARNING, HUMAN_EXIT_WARNING));
         assert!(supported(WARNING_SKULL, HUMAN_WARNING_SKULL));
         assert!(!supported(EXIT_WARNING, HUMAN_WARNING_SKULL));

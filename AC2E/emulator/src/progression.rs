@@ -23,7 +23,10 @@ pub struct Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Progression {
     pub obelisk_courage: bool,
+    pub moarsman_vim: bool,
     pub renewed_focus: bool,
+    pub tanacha_boon: bool,
+    pub sound_heart: bool,
     pub quest_points: u32,
     pub xp: u64,
     pub available_xp: u64,
@@ -37,7 +40,10 @@ impl Default for Progression {
     fn default() -> Self {
         Self {
             obelisk_courage: false,
+            moarsman_vim: false,
             renewed_focus: false,
+            tanacha_boon: false,
+            sound_heart: false,
             quest_points: 0,
             xp: 0,
             available_xp: 0,
@@ -52,7 +58,10 @@ impl Default for Progression {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     SetObeliskCourage(bool),
+    SetMoarsmanVim(bool),
     SetRenewedFocus(bool),
+    SetTanachaBoon(bool),
+    SetSoundHeart(bool),
     AwardQuestPoints(u32),
     AwardXp(u64),
     SpendXp(u64),
@@ -87,6 +96,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn moarsman_vim_stacks_with_focus_and_clamps_when_removed() {
+        let base=Progression::default().apply(&Command::SetRenewedFocus(true)).unwrap();
+        let boosted=base.apply(&Command::SetMoarsmanVim(true)).unwrap();
+        assert_eq!(boosted.max_vigor(),base.max_vigor()+50);
+        let full=boosted.apply(&Command::RecoverVigor(100)).unwrap();
+        let removed=full.apply(&Command::SetMoarsmanVim(false)).unwrap();
+        assert_eq!(removed.vigor,base.max_vigor());
+    }
+    #[test]
     fn renewed_focus_changes_vigor_capacity_and_clamps_on_expiry() {
         let base = Progression::default();
         let grant = Command::SetRenewedFocus(true);
@@ -99,6 +117,18 @@ mod tests {
         let restored = active.apply(&Command::RecoverVigor(40)).unwrap();
         let expired = restored.apply(&Command::SetRenewedFocus(false)).unwrap();
         assert_eq!(expired, base);
+    }
+
+    #[test]
+    fn sound_heart_stacks_with_courage_without_healing_or_double_counting() {
+        let base = Progression::default().apply(&Command::SetObeliskCourage(true)).unwrap();
+        let grant = Command::SetSoundHeart(true);
+        assert_eq!(Command::decode(&grant.encode()).unwrap(), grant);
+        let active = base.apply(&grant).unwrap().apply(&grant).unwrap();
+        assert_eq!((active.max_health(), active.health), (170, 100));
+        let healed = active.apply(&Command::Heal(70)).unwrap();
+        let expired = healed.apply(&Command::SetSoundHeart(false)).unwrap();
+        assert_eq!((expired.health, expired.max_health()), (130,130));
     }
 
     #[test]
@@ -205,8 +235,20 @@ impl Progression {
                 next.obelisk_courage = active;
                 next.health = next.health.min(next.max_health());
             }
+            Command::SetSoundHeart(active) => {
+                next.sound_heart = active;
+                next.health = next.health.min(next.max_health());
+            }
+            Command::SetMoarsmanVim(active) => {
+                next.moarsman_vim = active;
+                next.vigor = next.vigor.min(next.max_vigor());
+            }
             Command::SetRenewedFocus(active) => {
                 next.renewed_focus = active;
+                next.vigor = next.vigor.min(next.max_vigor());
+            }
+            Command::SetTanachaBoon(active) => {
+                next.tanacha_boon = active;
                 next.vigor = next.vigor.min(next.max_vigor());
             }
             Command::AwardQuestPoints(0) => return Err(ProgressionError::InvalidCommand),
@@ -402,7 +444,10 @@ impl Command {
     pub fn encode(&self) -> String {
         match self {
             Self::SetObeliskCourage(active) => format!("oc,{}", u8::from(*active)),
+            Self::SetSoundHeart(active) => format!("sh,{}", u8::from(*active)),
+            Self::SetMoarsmanVim(active) => format!("mv,{}", u8::from(*active)),
             Self::SetRenewedFocus(active) => format!("rf,{}", u8::from(*active)),
+            Self::SetTanachaBoon(active) => format!("tb,{}", u8::from(*active)),
             Self::AwardQuestPoints(v) => format!("p,{v}"),
             Self::AwardXp(v) => format!("x,{v}"),
             Self::SpendXp(v) => format!("a,{v}"),
@@ -439,7 +484,10 @@ impl Command {
         let value = u32::try_from(value).map_err(|_| ProgressionError::InvalidCommand)?;
         Ok(match kind {
             "oc" if value <= 1 => Self::SetObeliskCourage(value == 1),
+            "sh" if value <= 1 => Self::SetSoundHeart(value == 1),
+            "mv" if value <= 1 => Self::SetMoarsmanVim(value == 1),
             "rf" if value <= 1 => Self::SetRenewedFocus(value == 1),
+            "tb" if value <= 1 => Self::SetTanachaBoon(value == 1),
             "p" => Self::AwardQuestPoints(value),
             "g" => Self::AwardGold(value),
             "s" => Self::SpendGold(value),

@@ -42,6 +42,7 @@ class FAC2WorldStream
     TArray<FAC2AmbientPoint> AmbientPoints(const FVector& Player) const;
     bool PlayerOutside() const;
     uint32 SoundTerrain(const FVector& Position) const;
+    uint32 MotionTerrain(const FVector& Feet, bool OnLandscape, uint32 ObjectCell=0) const;
     bool AllReady() const;
     FString Status() const;
     int32 Radius = 2;

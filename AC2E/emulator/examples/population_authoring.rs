@@ -91,7 +91,14 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     let validate_interior_bodies=captured_bodies || data["validate_interior_bodies"].as_bool().unwrap_or(false);
     let portals_only = data["portals"].as_array().is_some_and(|rows| !rows.is_empty())
         && ["npcs", "camps", "interiors"].iter().all(|key| data[*key].as_array().is_none_or(Vec::is_empty));
-    let note=if portals_only {"# Captured portal positions and facing. Native player approach validated."}
+    // A fixed interaction point belongs to a static mesh, not a walking
+    // character. Validate the recorded approaches instead of snapping its
+    // pivot to a nearby patch of walkable terrain.
+    let fixtures_only = data["npcs"].as_array().is_some_and(|npcs| !npcs.is_empty() &&
+        npcs.iter().all(|entry| entry.get("fixture").is_some()))
+        && data["camps"].as_array().is_some_and(Vec::is_empty);
+    let note=if fixtures_only {"# Captured fixture transforms. Player approaches checked against native collision."}
+        else if portals_only {"# Captured portal positions and facing. Native player approach validated."}
         else if captured_bodies && data["camps"].as_array().is_some_and(|entries|!entries.is_empty()) {"# Captured dungeon placements and inferred outdoor homes. Native floor and body clearance verified."}
         else if captured_bodies && data["npcs"].as_array().is_some_and(|entries| !entries.is_empty()) {"# Captured creature positions and guide-based quest NPC positions. Native ground validated."}
         else if captured_bodies {"# Recorded creature positions and facing. Native floor and body clearance verified."}
@@ -147,6 +154,31 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     for (kind,entries) in [("camp",&data["camps"]),("npc",&data["npcs"])] {
         for entry in entries.as_array().ok_or("entries")? {
             let id=entry["id"].as_u64().ok_or("id")?;
+            if let Some(frame) = entry.get("fixture") {
+                let entity = entry["entity"].as_u64().ok_or("fixture template")? as u32;
+                let point = |c: &[Value]| -> Result<[f32; 3], &'static str> {
+                    if c.len() != 3 { return Err("fixture needs three coordinates"); }
+                    Ok([c[0].as_f64().ok_or("fixture x")? as f32,
+                        c[1].as_f64().ok_or("fixture y")? as f32,
+                        c[2].as_f64().ok_or("fixture z")? as f32])
+                };
+                let placement = Placement {
+                    cell: frame[0].as_u64().ok_or("fixture cell")? as u32,
+                    coordinates: point(&frame.as_array().ok_or("fixture transform")?[1..])?, heading: 0,
+                };
+                let approaches = entry["approaches"].as_array().ok_or("fixture approaches")?;
+                if !placement.valid() || approaches.is_empty() { return Err("invalid fixture".into()); }
+                for xyz in approaches {
+                    let approach = Placement { coordinates: point(xyz.as_array().ok_or("approach point")?)?, ..placement };
+                    if !geometry.dry_ground(approach) || !geometry.body_fits(approach, 0.3, 1.8)
+                        || approach.distance(placement).is_none_or(|d| d > pyrealium::windmill::MILL_REACH) {
+                        return Err(format!("unsupported approach {approach:?} for {id:016x}").into());
+                    }
+                }
+                append(id, entity, placement, Some(entry))?;
+                occupied.push(placement);
+                continue;
+            }
             let center=[entry["land"][0].as_f64().ok_or("x")?,entry["land"][1].as_f64().ok_or("y")?];
             let roster=if kind=="camp" {entry["roster"].as_array().unwrap().iter().map(|v|v.as_u64().unwrap() as u32).collect::<Vec<_>>()} else {vec![entry["entity"].as_u64().unwrap() as u32]};
             let roaming=entry.get("roaming_homes").map(|v|v.as_array().ok_or("roaming homes")).transpose()?;
@@ -373,7 +405,7 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
         }
     }
     let text=lines.join("\n")+"\n";std::fs::write(&a[2],&text)?;
-    let mut report=json!({"version":1,"inferred":!captured_bodies,"native_ground_verified":true,
+    let mut report=json!({"version":1,"inferred":!captured_bodies && !fixtures_only,"native_ground_verified":true,
         "source_sha256":format!("{:x}",Sha256::digest(&bytes)),"manifest_sha256":format!("{:x}",Sha256::digest(text.as_bytes())),
         "existing_outdoor_sha256":format!("{:x}",Sha256::digest(base_lines.join("\n").as_bytes())),
         "groups":groups,"rejected":failures,"included":ids.len()});

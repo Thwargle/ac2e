@@ -63,6 +63,8 @@ bool FAC2NativeUI::Open(const FString &Directory, FString &Error)
 {
     if (!Local.Open(FPaths::Combine(Directory, TEXT("local_English.dat")), 3, Error))
         return false;
+    Strings.Reset();
+    CountdownPatterns.Reset();
     for (uint32 Id :
          {0x22000001u, 0x22000002u, 0x22000005u, 0x2200002bu, 0x22000006u, 0x22000007u, 0x22000008u, 0x22000022u})
     {
@@ -113,6 +115,69 @@ FString FAC2NativeUI::Localized(uint32 Key, uint32 Table)
     const uint64 CacheKey=(uint64(Table)<<32)|Key;
     if(!Strings.Contains(CacheKey))Strings.Add(CacheKey,AC2ReadUIString(Local,Table,Key));
     return Strings[CacheKey];
+}
+FString FAC2NativeUI::Countdown(double Seconds)
+{
+    // TimeDisplay::ComputeTimeLeft uses whole units and strict thresholds of 1, 1 and 60.
+    constexpr int32 Day = 86400, Month = 31 * Day;
+    const int32 Total = FMath::IsFinite(Seconds) ? int32(FMath::Clamp(Seconds, 0., double(MAX_int32))) : 0;
+    const TCHAR* Format;
+    const TCHAR* First;
+    const TCHAR* Second;
+    int32 Major, Minor;
+    if (Total / Month > 1)
+    {
+        Format = TEXT("ID_Time_Months"); First = TEXT("months"); Second = TEXT("days");
+        Major = Total / Month; Minor = Total % Month / Day;
+    }
+    else if (Total / Day > 1)
+    {
+        Format = TEXT("ID_Time_Days"); First = TEXT("days"); Second = TEXT("hours");
+        Major = Total / Day; Minor = Total % Day / 3600;
+    }
+    else if (Total / 60 > 60)
+    {
+        Format = TEXT("ID_Time_Hours"); First = TEXT("hours"); Second = TEXT("minutes");
+        Major = Total / 3600; Minor = Total % 3600 / 60;
+    }
+    else
+    {
+        Format = TEXT("ID_Time_Minutes"); First = TEXT("minutes"); Second = TEXT("seconds");
+        Major = Total / 60; Minor = Total % 60;
+    }
+
+    // Cache DAT templates so a visible clock never rereads the locale archive each frame.
+    const uint32 Key = T(Format);
+    FString* Pattern = CountdownPatterns.Find(Key);
+    if (!Pattern)
+    {
+        FString Template = AC2FormatUIString(Local, 0x25000012, Key, {{T(First), TEXT("%1")}, {T(Second), TEXT("%2")}});
+        Pattern = &CountdownPatterns.Add(Key, MoveTemp(Template));
+    }
+    FString Result = *Pattern;
+    const bool LongForm = Total / Day > 1;
+    if (LongForm)
+    {
+        // English time templates use #n:{plural|singular[1]} for each unit.
+        auto ResolveUnit = [&Result](const TCHAR* Tag, int32 Count) {
+            const int32 Start = Result.Find(Tag);
+            if (Start == INDEX_NONE) return;
+            const int32 Choice = Result.Find(TEXT("|"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+            const int32 End = Result.Find(TEXT("[1]}"), ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+            if (Choice == INDEX_NONE || End <= Choice) return;
+            const int32 Word = Start + FCString::Strlen(Tag);
+            const FString Label = Count == 1 ? Result.Mid(Choice + 1, End - Choice - 1) : Result.Mid(Word, Choice - Word);
+            Result = Result.Left(Start) + Label + Result.Mid(End + 4);
+        };
+        ResolveUnit(TEXT("#1:{"), Major);
+        ResolveUnit(TEXT("#2:{"), Minor);
+        Result.ReplaceInline(TEXT("#1:"), TEXT(""));
+        Result.ReplaceInline(TEXT("#2:"), TEXT(""));
+    }
+    Result.ReplaceInline(TEXT("%1"), *FString::FromInt(Major));
+    const FString MinorText = LongForm ? FString::FromInt(Minor) : FString::Printf(TEXT("%02d"), Minor);
+    Result.ReplaceInline(TEXT("%2"), *MinorText);
+    return Result;
 }
 const TCHAR* FAC2NativeUI::PanelRoot(const TCHAR* Field) const
 {

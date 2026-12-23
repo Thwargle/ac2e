@@ -7,7 +7,8 @@ pub const TUMEROK_RETURN: u64 = 0x8140000000030030;
 pub const LUGIAN_RETURN: u64 = 0x8140000000030031;
 
 pub fn race_name(race: u32) -> &'static str {
-    match race { appearance::LUGIAN => "Lugian", appearance::TUMEROK => "Tumerok", _ => "Human" }
+    match race { appearance::LUGIAN => "Lugian", appearance::TUMEROK => "Tumerok",
+        appearance::DRUDGE => "Drudge", appearance::EMPYREAN => "Empyrean", _ => "Human" }
 }
 pub fn greeting(race: u32, book: &Book) -> String {
     format!("Welcome, {} adventurer. {}", race_name(race), book.guidance())

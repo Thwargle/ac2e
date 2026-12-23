@@ -42,6 +42,10 @@ bool FAC2AvatarSequenceTest::RunTest(const FString&)
             Advance(.5f);
             TestEqual(Label+TEXT(" inactive controls agree"),Pose(Actor),Pose(ControlActor));
             Assets.SetAnimationState(AC2Motion::Ground,AC2Motion::AvatarActive);
+            const auto Hover=Assets.BehaviorInstance(0x4100000f);
+            TestTrue(Label+TEXT(" native hover track begins"),Hover!=0);
+            Assets.SetAnimationState(AC2Motion::Ground,AC2Motion::AvatarActive);
+            TestEqual(Label+TEXT(" repeated hover cannot restart its transition"),Assets.BehaviorInstance(0x4100000f),Hover);
             Advance(.5f);TestNotEqual(Label+TEXT(" hover changes pose at the same clock time"),Pose(Actor),Pose(ControlActor));
             TestTrue(Label+TEXT(" click plays native selection"),Assets.PlayBehavior(AC2Motion::AvatarSelect));
             const float Duration=Assets.BehaviorDuration(AC2Motion::AvatarSelect);

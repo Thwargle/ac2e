@@ -85,6 +85,8 @@ bool FAC2GeneralChatTest::RunTest(const FString&)
             }
         };
         ExpectRequest(TEXT("/tell Older Name,hello there"),TEXT("tell"),TEXT("hello there"),TEXT("Older Name"));
+        ExpectRequest(TEXT("/tell \"Other Player\", He said \"yes\";  twice."),TEXT("tell"),TEXT("He said \"yes\";  twice."),TEXT("Other Player"));
+        ExpectRequest(TEXT("/tell \"Other Player\" hello"),TEXT("tell"),TEXT("hello"),TEXT("Other Player"));
         ExpectRequest(TEXT("/SEND Birch hello"),TEXT("tell"),TEXT("hello"),TEXT("Birch"));
         ExpectRequest(TEXT("/r my answer, thanks"),TEXT("tell"),TEXT("my answer, thanks"),TEXT("Other Player"));
         ExpectRequest(TEXT("/RT again"),TEXT("tell"),TEXT("again"),TEXT("Birch"));
@@ -93,7 +95,7 @@ bool FAC2GeneralChatTest::RunTest(const FString&)
         Chat->SetObjectField(TEXT("speaker"),Npc);Net.Handle(Chat);Net.Handle(Receipt);
         ExpectRequest(TEXT("/REPLY hello"),TEXT("tell"),TEXT("hello"),TEXT("New Sender"));
         ExpectRequest(TEXT("/retell hello"),TEXT("tell"),TEXT("hello"),TEXT("Birch"));
-        for(const TCHAR* Invalid:{TEXT("/r"),TEXT("/reply   "),TEXT("/tell , hello"),TEXT("/t No Message,"),TEXT("/rr hello")}){
+        for(const TCHAR* Invalid:{TEXT("/r"),TEXT("/reply   "),TEXT("/tell , hello"),TEXT("/tell \"Unclosed name"),TEXT("/t No Message,"),TEXT("/rr hello")}){
             Enter(Invalid);TestTrue(TEXT("Malformed private command sends nothing"),Read().IsEmpty());
         }
         ExpectRequest(TEXT("/c nearby"),TEXT("say"),TEXT("nearby"));

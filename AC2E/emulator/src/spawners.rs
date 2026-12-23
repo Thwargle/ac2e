@@ -20,6 +20,7 @@ pub enum Action { Spawn(u64), Remove(u64) }
 
 #[derive(Clone, Copy, Debug)]
 enum State {
+    Dormant,
     Live,
     Waiting { due: u64 },
     Spawning,
@@ -117,10 +118,22 @@ impl Spawners {
     pub fn initialize(&mut self, now: u64) {
         self.due.clear();
         for (&id, point) in &mut self.points {
+            if crate::warder_missions::reinforcement(id) || id == crate::lessons::islands::DEACON_POINT {
+                point.state = State::Dormant;
+                continue;
+            }
             let due = now.saturating_add(point.policy.initial_delay_ms);
             point.state = State::Waiting { due };
             self.due.push(Reverse((due, id)));
         }
+    }
+    pub fn activate_deacon(&mut self, now: u64) -> bool {
+        let id = crate::lessons::islands::DEACON_POINT;
+        let Some(point) = self.points.get_mut(&id) else { return false };
+        if !matches!(point.state, State::Dormant) { return false; }
+        point.state = State::Waiting { due: now };
+        self.due.push(Reverse((now, id)));
+        true
     }
     pub fn died(&mut self, id: u64, now: u64, corpse_ms: u64) -> bool {
         let Some(point) = self.points.get_mut(&id) else { return false };
@@ -129,6 +142,12 @@ impl Spawners {
         let refill_at = now.saturating_add(point.policy.regeneration_ms);
         point.state = State::Corpse { remove_at, refill_at };
         self.due.push(Reverse((remove_at, id)));
+        for child in crate::warder_missions::sentry_helpers(id) {
+            if let Some(p) = self.points.get_mut(child).filter(|p| matches!(p.state, State::Dormant)) {
+                p.state = State::Waiting { due: now };
+                self.due.push(Reverse((now, *child)));
+            }
+        }
         true
     }
     /// Acknowledge actual world removal, including a child removed by a script.
@@ -140,6 +159,10 @@ impl Spawners {
             State::Live => now.saturating_add(point.policy.regeneration_ms),
             _ => return, // Repeated notifications must not postpone regeneration.
         };
+        if crate::warder_missions::reinforcement(id) || id == crate::lessons::islands::DEACON_POINT {
+            point.state = State::Dormant;
+            return;
+        }
         point.state = State::Waiting { due };
         self.due.push(Reverse((due, id)));
         self.wake_roaming(id,due);
@@ -268,6 +291,25 @@ mod tests {
     fn population() -> Spawners {
         Spawners::new([(7, Policy { initial_delay_ms: 500, regeneration_ms: 3000 }),
             (8, Policy { initial_delay_ms: 0, regeneration_ms: 5000 })].into_iter()).unwrap()
+    }
+    #[test]
+    fn sentry_death_wakes_only_its_dormant_pair_and_never_clones_a_live_helper() {
+        let id=0x8140e8f462e0303f;
+        let [first,second]=*<&[u64;2]>::try_from(crate::warder_missions::sentry_helpers(id)).unwrap();
+        let other=crate::warder_missions::sentry_helpers(0x8140fa3d4b34de61)[0];
+        let policy=Policy{initial_delay_ms:0,regeneration_ms:1000};
+        let mut sp=Spawners::new([id,first,second,other].map(|id|(id,policy)).into_iter()).unwrap();
+        sp.initialize(0);
+        assert_eq!(sp.poll(0),vec![Action::Spawn(id)]);
+        assert!(sp.spawned(id) && sp.died(id,1,100));
+        assert!(!sp.died(id,2,100));
+        assert_eq!(sp.poll(2),vec![Action::Spawn(first),Action::Spawn(second)]);
+        assert!(sp.spawned(first) && sp.spawned(second));
+        sp.removed(first,4);
+        sp.removed(id,4);
+        assert_eq!(sp.poll(1500),vec![Action::Spawn(id)]);
+        assert!(sp.spawned(id) && sp.died(id,1501,100));
+        assert_eq!(sp.poll(1501),vec![Action::Spawn(first)]);
     }
     #[test]
     fn roaming_homes_share_admission_corpse_and_regeneration() {

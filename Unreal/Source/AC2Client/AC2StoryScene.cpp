@@ -56,6 +56,10 @@ public:
                 Brush.SetResourceObject(Texture);
                 Brush.ImageSize = FVector2D(Texture->GetSizeX(), Texture->GetSizeY());
             }
+            else if (Frame.Video == 0x4100a865)
+            {
+                UE_LOG(LogTemp, Display, TEXT("Drudge closing picture unavailable in this DAT, retaining the previous picture"));
+            }
             else UE_LOG(LogTemp, Warning, TEXT("AC2 story picture %08X is unavailable"), Frame.Video);
         }
         // StoryField1/2 in layout 22000005 use an 800 x 600 canvas. Each has a
@@ -119,6 +123,9 @@ public:
         double Elapsed = Delta;
         while (Elapsed >= Remaining)
         {
+            // Keep the time spent on this image across caption-only frames.
+            // Advance resets the fade only when it installs a new picture.
+            Fade = FMath::Min(Fade + float(Remaining), 1.f);
             Elapsed -= Remaining;
             if (NextFrame == Frames.Num()) { Complete(); return; }
             Advance();
@@ -152,7 +159,9 @@ private:
     void Advance()
     {
         const auto& Frame = Frames[NextFrame++];
-        if ((Frame.Tracks & 1) && ImageId != Frame.Video)
+        // A missing illustration must not replace a valid brush with null.
+        // Preserve an explicit zero (clear), and advance the other tracks.
+        if ((Frame.Tracks & 1) && ImageId != Frame.Video && (!Frame.Video || Images.Contains(Frame.Video)))
         {
             OldImage->SetImage(Images.Find(ImageId));
             ImageId = Frame.Video;
@@ -216,7 +225,8 @@ bool AAC2Explorer::PlayShardScene(const TArray<FAC2StoryFrame>& Frames, TFunctio
     PC->FlushPressedKeys();
     PC->SetIgnoreMoveInput(true);
     PC->SetIgnoreLookInput(true);
-    Viewport->AddViewportWidgetContent(ShardScene.ToSharedRef(), 45);
+    if (auto* H=Cast<AAC2HUD>(PC->GetHUD())) H->AddSurface(ShardScene.ToSharedRef(),45);
+    else Viewport->AddViewportWidgetContent(ShardScene.ToSharedRef(), 45);
     FSlateApplication::Get().SetKeyboardFocus(ShardScene);
     return true;
 }
@@ -227,7 +237,8 @@ void AAC2Explorer::FinishShardScene(bool Notify)
     auto Widget = MoveTemp(ShardScene);
     Widget->Stop();
     const bool RestoreFocus = FSlateApplication::IsInitialized() && Widget->HasKeyboardFocus();
-    if (auto* Viewport = ShardViewport.Get()) Viewport->RemoveViewportWidgetContent(Widget.ToSharedRef());
+    if (auto* H=ShardController.IsValid()?Cast<AAC2HUD>(ShardController->GetHUD()):nullptr) H->RemoveSurface(Widget.ToSharedRef());
+    else if (auto* Viewport = ShardViewport.Get()) Viewport->RemoveViewportWidgetContent(Widget.ToSharedRef());
     if (auto* PC = ShardController.Get())
     {
         PC->SetIgnoreMoveInput(false);
@@ -370,6 +381,86 @@ bool FAC2MenhirPresentationTest::RunTest(const FString&)
             Advance(20);
             TestEqual(TEXT("Skip completes immediately and only once"),Completions,2);
             Scene->Stop();
+        }
+
+        // Read the installed scene, including the build-specific picture IDs.
+        // Verify the voice lookup independently of the audio-disabled test world.
+        if (TestTrue(TEXT("Open story master"), Portal.Read(0x70001a87,Bytes,Error)))
+        {
+            auto CheckScene = [&](uint32 SceneId, uint32 NameKey, int32 Count, double Duration, uint32 WaveId)
+            {
+                Frames.Reset();
+                const int32 Before = Completions;
+                double Total = 0;
+                for (int32 Offset = 4; Offset + 36 + Count*48 <= Bytes.Num(); Offset += 4)
+                {
+                    const uint8* Info = Bytes.GetData()+Offset;
+                    if (AC2::U32(Info-4)!=0xffff00a3 || AC2::U32(Info)!=SceneId ||
+                        AC2::U32(Info+4)!=NameKey || AC2::U32(Info+32)!=uint32(Count)) continue;
+                    for (int32 Index = 0; Index < Count; ++Index)
+                    {
+                        const uint8* Key = Info+36+Index*48;
+                        auto& Frame = Frames.AddDefaulted_GetRef();
+                        FMemory::Memcpy(&Frame.Duration, Key+8, sizeof(double));
+                        Total += Frame.Duration;
+                        Frame.Video = AC2::U32(Key+16);
+                        Frame.Tracks = AC2::U32(Key+44);
+                        Frame.Voice = AC2::U32(Key+24);
+                        if (!Index)
+                        {
+                            TArray<uint8> Sound;
+                            TestTrue(TEXT("Local Expansion narration is available"),
+                                (Frame.Tracks & 4) && Portal.Read(Frame.Voice,Sound,Error) && Sound.Num()==24 &&
+                                AC2::U32(Sound.GetData()+20)==WaveId && English.Read(WaveId,Sound,Error) &&
+                                Sound.Num()>1000000 && FMemory::Memcmp(Sound.GetData()+8,"RIFF",4)==0);
+                        }
+                        // Frames without a text track keep the last caption, just
+                        // as caption-only keyframes hold the current picture.
+                        if (Frame.Tracks & 16) Frame.Subtitle = FString::FromInt(Index+1);
+                        else if (Index) Frame.Subtitle = Frames[Index-1].Subtitle;
+                    }
+                    break;
+                }
+                TestEqual(TEXT("Expansion frame count"),Frames.Num(),Count);
+                TestTrue(TEXT("Expansion scene duration"),FMath::IsNearlyEqual(Total,Duration,0.00001));
+                Scene = BuildWidget();
+                if (TestTrue(TEXT("Expansion story prepared"),Scene->Ready()))
+                {
+                    const FGeometry Geometry;
+                    // Sample inside each frame. Tick receives a float delta but
+                    // the DAT uses doubles (e.g. 3.6 rounds down as a float).
+                    Scene->Tick(Geometry,0,.01f);
+                    uint32 ExpectedPicture = 0;
+                    for (const auto& Frame : Frames)
+                    {
+                        if (!(Frame.Tracks & 1))
+                            TestTrue(TEXT("Caption holds prior image"), !Frame.Video && ExpectedPicture != 0);
+                        else if (Scene->Images.Contains(Frame.Video))
+                            ExpectedPicture = Frame.Video;
+                        else
+                        {
+                            TestTrue(TEXT("Only the absent stock Drudge ending can use the prior illustration"),
+                                Stock && SceneId==0x40000068 && Frame.Video==0x4100a865 &&
+                                ExpectedPicture==0x4100a784 && Scene->Images.Contains(ExpectedPicture));
+                            TestEqual(TEXT("Previous brush stays visible"),Scene->NewImage->GetRenderOpacity(),1.f);
+                        }
+                        TestEqual(TEXT("Active picture"), Scene->ImageId, ExpectedPicture);
+                        TestEqual(TEXT("Active caption"), Scene->Caption->GetText().ToString(),Frame.Subtitle);
+                        Scene->Tick(Geometry,0,float(Frame.Duration));
+                    }
+                    Scene->Tick(Geometry,0,1.f);
+                    TestEqual(TEXT("Expansion completion fires once"),Completions,Before+1);
+                    Scene = BuildWidget();
+                    Scene->OnKeyDown(Geometry,FKeyEvent(EKeys::Escape,FModifierKeysState(),0,false,0,0));
+                    Scene->Tick(Geometry,0,120.f);
+                    TestEqual(TEXT("Expansion skip completes once"),Completions,Before+2);
+                    Scene->Stop();
+                }
+            };
+            CheckScene(0x40000067,0xdebef74e,33,94.5,Stock ? 0x61000051 : 0x61000022);
+            CheckScene(0x40000068,0xf016863c,25,104.5,Stock ? 0x61000052 : 0x61000023);
+            if (TestTrue(TEXT("Open vault story master"),Portal.Read(0x70001a86,Bytes,Error)))
+                CheckScene(0x4000000b,0xd41385e2,15,91.5,Stock ? 0x61000006 : 0x6100001c);
         }
     }
     Actor->Destroy();

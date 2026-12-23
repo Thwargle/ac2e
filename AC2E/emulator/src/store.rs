@@ -27,9 +27,9 @@ fn npc_bounty_candidate(c: &Character, npc: u32, time: u64) -> io::Result<crate:
     c.quests.recovered.accept(bounty.quest.id, level, time)
 }
 
-fn collection_candidate(c: &Character, npc: u32, offered: Option<u64>, time: u64, first: u64)
+fn collection_candidate(legacy: bool, c: &Character, npc: u32, offered: Option<u64>, time: u64, first: u64)
     -> io::Result<(crate::inventory::Inventory, crate::progression::Progression, crate::recovered_quests::Book)> {
-    let plan = if crate::slavetaker::operation(npc) {crate::slavetaker::plan} else {crate::omishan_collection::plan};
+    let plan = if crate::slavetaker::operation(npc) && legacy {crate::slavetaker::plan_legacy} else if crate::slavetaker::operation(npc) {crate::slavetaker::plan} else {crate::omishan_collection::plan};
     let (items, changes, book) = plan(&c.quests.recovered, &c.inventory, npc, offered, c.progression.level().number, time, first)?;
     let (bag, state) = if items.is_empty() && changes.is_empty() { (c.inventory.clone(), c.progression.clone()) }
         else { crate::player_transaction::candidate(&c.inventory, &c.progression, &items, &changes, Some(first))? };
@@ -103,7 +103,14 @@ pub struct Character {
     legacy_kit_received: bool,
     legacy_supplies_received: bool,
     pub starter_gear: bool,
+    pub drudge_intro_pending: bool,
     pub binding: Option<Placement>,
+}
+
+impl Character {
+    pub fn is_drudge(&self) -> bool {
+        self.creation.as_ref().is_some_and(|r| r.race == crate::appearance::DRUDGE)
+    }
 }
 
 pub struct Store {
@@ -214,6 +221,31 @@ impl Store {
             .filter(|id| id >> 48 == crate::inventory::ITEM_NAMESPACE >> 48)
             .ok_or_else(|| invalid("item identity exhausted"))
     }
+    /// Save the chosen floor before world entry. A disconnected player can
+    /// retry the presentation without rerolling the location or starter kit.
+    pub fn start_drudge(&mut self, account: &str, id: u64, floor: Placement) -> io::Result<()> {
+        if self.placement(id).is_some() || !floor.valid() || floor.cell & 0xffff > 64
+            || !self.characters.get(&id).is_some_and(|c| c.account == account && !c.deleted
+                && c.instance == 0 && !c.drudge_intro_pending && c.is_drudge()) {
+            return Err(invalid("Invalid Drudge arrival"));
+        }
+        self.append_record(&format!("di1\t{id}\t{}", encode_placement(floor)))?;
+        self.positions.insert(id, floor);
+        self.positions_dirty = true;
+        self.characters.get_mut(&id).unwrap().drudge_intro_pending = true;
+        Ok(())
+    }
+
+    pub fn finish_drudge_intro(&mut self, account: &str, id: u64) -> io::Result<()> {
+        if !self.characters.get(&id).is_some_and(|c| c.account == account && !c.deleted
+            && c.instance > 0 && c.drudge_intro_pending) {
+            return Err(invalid("No pending Drudge introduction"));
+        }
+        self.append_record(&format!("di2\t{id}"))?;
+        self.characters.get_mut(&id).unwrap().drudge_intro_pending = false;
+        Ok(())
+    }
+
     pub fn grant_starter_gear(&mut self, account: &str, id: u64) -> io::Result<bool> {
         let character = self.characters.get(&id)
             .filter(|character| character.account == account && !character.deleted)
@@ -222,7 +254,8 @@ impl Store {
         let request = character.creation.as_ref().ok_or_else(|| invalid("Starter gear needs a saved creation profile."))?;
         let first = self.next_item_id()?;
         let next = crate::starter_gear::candidate(request, &character.inventory, first)?;
-        self.append_record(&format!("t4\t{id}\t{first}"))?;
+        let revision = crate::starter_gear::revision(request.race);
+        self.append_record(&format!("{revision}\t{id}\t{first}"))?;
         let character = self.characters.get_mut(&id).unwrap();
         character.inventory = next;
         character.starter_gear = true;
@@ -235,20 +268,16 @@ impl Store {
             .get(&id)
             .filter(|c| c.account == account && !c.deleted)
             .ok_or_else(|| invalid("starter skills require an owned character"))?;
-        let Some((race, sex)) = character
-            .creation
-            .as_ref()
-            .map(|request| (request.race, request.sex))
-            .filter(|&(race, sex)| crate::appearance::body(race, sex).is_some())
-        else {
-            return Ok(false);
-        };
-        if character.skills.has_starter_skills(race, sex) || !character.progression.alive() {
+        let Some(body) = character.creation.as_ref()
+            .and_then(|r| crate::appearance::body(r.race, r.sex)) else { return Ok(false) };
+        if !character.progression.alive() { return Ok(false); }
+        let missing = body.starters.iter().filter(|&&id| character.skills.get(id).is_none()).count();
+        if missing == 0 || character.skills.entries().count() + missing > 128 {
             return Ok(false);
         }
         let skills = character
             .skills
-            .with_starter_skills(&character.progression, race, sex)
+            .with_starter_skills(&character.progression, body.race, body.sex)
             .map_err(io::Error::other)?;
         self.append_record(&format!("k5\t{id}"))?;
         self.characters.get_mut(&id).unwrap().skills = skills;
@@ -342,20 +371,36 @@ impl Store {
         self.positions_dirty = true;
         Ok(())
     }
+    #[cfg(test)]
     pub fn relocate_training_portal(&mut self, account: &str, id: u64, placement: Placement, portal: u64) -> io::Result<()> {
+        self.relocate_training_portal_at(account, id, placement, portal, crate::recovered_quests::now())
+    }
+    pub fn relocate_training_portal_at(&mut self, account: &str, id: u64, placement: Placement, portal: u64, time: u64) -> io::Result<()> {
         let character = self.characters.get(&id).filter(|c| c.account == account && !c.deleted && c.progression.alive()).ok_or_else(|| invalid("Travel requires an owned living character"))?;
-        if portal == crate::shelter::HUMAN_QUICK_EXIT || crate::starters::shard_route(portal).is_some() {
+        let quick = portal == crate::shelter::EMPYREAN_QUICK_EXIT;
+        if quick || portal == crate::sundering::SHARD || portal == crate::shelter::HUMAN_QUICK_EXIT || crate::starters::shard_route(portal).is_some() {
             if !placement.valid() { return Err(invalid("Invalid Shelter exit destination")); }
-            let (operation, result) = if portal == crate::shelter::HUMAN_QUICK_EXIT {
+            let (operation, result) = if portal == crate::sundering::SHARD {
+                ("sx5", crate::sundering::arrive(&character.quests, &character.progression, time))
+            } else if quick {
+                ("sx3", crate::sundering::exit(&character.quests, &character.progression, true))
+            } else if portal == crate::shelter::HUMAN_QUICK_EXIT {
                 ("sx1", crate::shelter::quick_exit(&character.quests, &character.progression))
             } else {
-                ("sx2", crate::shelter::shard_exit(&character.quests, &character.progression))
+                ("sx6", crate::shelter::arrive(&character.quests, &character.progression, portal, time))
             };
             let (book, progression) = result?;
-            self.append_record(&format!("{operation}\t{id}\t{}", encode_placement(placement)))?;
+            let abandoned = if quick {
+                crate::sundering::abandoned_item(&character.quests, &character.inventory)?
+            } else { None };
+            let mut record = format!("{operation}\t{id}\t{}", encode_placement(placement));
+            if operation == "sx5" { record.push_str(&format!("\t{time}")); }
+            if operation == "sx6" { record.push_str(&format!("\t{time}\t{portal}")); }
+            self.append_record(&record)?;
             let saved = self.characters.get_mut(&id).unwrap();
             saved.quests = book;
             saved.progression = progression;
+            if let Some((_, inventory)) = abandoned { saved.inventory = inventory; }
             self.positions.insert(id, placement);
             self.positions_dirty = true;
             return Ok(());
@@ -557,8 +602,8 @@ impl Store {
         let result=c.quests.exploration.converse(entity,c.progression.level().number,time)?;
         if result.book==c.quests.exploration {return Ok(());}
         let state=result.settle(&c.progression)?;
-        self.append_record(&format!("q9\t{id}\t{entity}\t{time}"))?;
-        let c=self.characters.get_mut(&id).unwrap();c.quests.exploration=result.book;c.progression=state;Ok(())
+        self.append_record(&format!("q10\t{id}\t{entity}\t{time}"))?;
+        let c=self.characters.get_mut(&id).unwrap();c.quests.set_exploration(result.book);c.progression=state;Ok(())
     }
     /// Warder introductions and their rewards share one immutable durable event.
     pub fn warder_conversation(&mut self,account:&str,id:u64,entity:u32,time:u64)->io::Result<()> {
@@ -567,7 +612,7 @@ impl Store {
         let result=c.quests.warder.converse(entity,c.progression.level().number,c.quests.esper.completed>0,time)?;
         if result.book==c.quests.warder {return Ok(());}
         let state=crate::quest_points::apply(&c.progression, &result.rewards)?;
-        self.append_record(&format!("wr1\t{id}\t{entity}\t{time}"))?;
+        self.append_record(&format!("wr2\t{id}\t{entity}\t{time}"))?;
         let c=self.characters.get_mut(&id).unwrap();c.quests.warder=result.book;c.progression=state;Ok(())
     }
     /// Version-two NPC hunt progression and its XP are one durable event.
@@ -578,7 +623,7 @@ impl Store {
         let result=c.quests.hunting.converse(entity,&c.progression,time)?;
         if result.book==c.quests.hunting {return Ok(());}
         let (bag,state,_)=result.settle(&c.inventory,&c.progression,first)?;
-        self.append_record(&format!("qh7\t{id}\t{entity}\t{time}\t{first}"))?;
+        self.append_record(&format!("qh8\t{id}\t{entity}\t{time}\t{first}"))?;
         let c=self.characters.get_mut(&id).unwrap();c.quests.hunting=result.book;c.progression=state;c.inventory=bag;Ok(())
     }
     pub fn accept_npc_bounty(&mut self, account: &str, id: u64, npc: u32, time: u64) -> io::Result<()> {
@@ -604,9 +649,9 @@ impl Store {
         let first = self.next_item_id()?;
         let c = self.characters.get(&id).filter(|c| c.account == account && !c.deleted && c.progression.alive())
             .ok_or_else(||invalid("Quest owner unavailable"))?;
-        let (bag, state, book) = collection_candidate(c, npc, offered, time, first)?;
+        let (bag, state, book) = collection_candidate(false, c, npc, offered, time, first)?;
         if bag == c.inventory && book == c.quests.recovered && state == c.progression {return Ok(());}
-        let kind = if crate::slavetaker::operation(npc) {"qsc1"} else {"qsh1"};
+        let kind = if crate::slavetaker::operation(npc) {"qsc2"} else {"qsh1"};
         self.append_record(&format!("{kind}\t{id}\t{npc}\t{}\t{time}\t{first}", offered.unwrap_or(0)))?;
         let c = self.characters.get_mut(&id).unwrap();
         c.inventory = bag; c.progression = state; c.quests.recovered = book;
@@ -635,6 +680,10 @@ impl Store {
             else {crate::player_transaction::candidate(&c.inventory,&c.progression,&items,&changes,Some(first))?};
         self.append_record(&format!("s2\t{id}\t{}\t{first}",command.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=inventory;c.progression=progression;c.quests=quests;
+        if command==crate::quests::Command::Sundering(crate::sundering::Step::Vault) {
+            self.positions.insert(id,crate::sundering::VAULT);
+            self.positions_dirty=true;
+        }
         if command==crate::quests::Command::ShelterGlyph {self.positions.insert(id,crate::shelter::VAULT);self.positions_dirty=true;}
         Ok(())
     }
@@ -670,17 +719,22 @@ impl Store {
         let (recovered,xp)=quests.recovered.kill(entity,character.progression.level().number,time);
         quests.recovered=recovered;
         quests.hunting=quests.hunting.kill(entity,time);
+        quests.lost_wish.kill(entity,time);
+        let osteth_rewards=quests.osteth.killed(entity,time,&character.inventory);
         quests.notebook=quests.notebook.killed(entity,time);
+        let mission_rewards=quests.missions.killed(entity,time);
         let mut progression=character.progression.clone();
         for command in commands {progression=progression.apply(command).map_err(io::Error::other)?;}
         if xp>0 {progression=progression.apply(&crate::progression::Command::AwardXp(xp)).map_err(io::Error::other)?;}
+        progression=crate::quest_points::apply(&progression,&osteth_rewards)?;
+        progression=crate::quest_points::apply(&progression,&mission_rewards)?;
         quests.recovered.settle_completion_points(&character.quests.recovered, &mut progression)?;
         let shared = encounter_share_candidates(&self.characters, id, shares)?;
         let changes = crate::player_transaction::encode_changes(commands);
         let record = if shares.is_empty() {
-            format!("qk8\t{id}\t{entity:08x}\t{time}\t{changes}")
+            format!("qk11\t{id}\t{entity:08x}\t{time}\t{changes}")
         } else {
-            format!("qk9\t{id}\t{entity:08x}\t{time}\t{changes}\t{}", encode_encounter_shares(shares))
+            format!("qk11\t{id}\t{entity:08x}\t{time}\t{changes}\t{}", encode_encounter_shares(shares))
         };
         self.append_record(&record)?;
         let character = self.characters.get_mut(&id).unwrap();
@@ -801,14 +855,57 @@ impl Store {
         character.quests = quests;
         Ok(())
     }
-    /// Inventory, lesson entitlement, journal and XP are committed together.
+    pub fn osteth_transaction(&mut self, account: &str, id: u64, action: crate::osteth::Action, time: u64) -> io::Result<()> {
+        let first = self.next_item_id()?;
+        let c = self.characters.get(&id).filter(|c| c.account == account && !c.deleted && (c.progression.alive() || action == crate::osteth::Action::Fail))
+            .ok_or_else(|| invalid("Osteth owner unavailable"))?;
+        let plan = crate::osteth::plan(&c.quests.osteth, &c.inventory, c.progression.level().number, c.creation.as_ref().map_or(1, |r| r.race), action, first, time)?;
+        let (bag, state) = plan.candidate(&c.inventory, &c.progression, first)?;
+        self.append_record(&format!("os1\t{id}\t{}\t{time}\t{first}", action.encode()))?;
+        let c = self.characters.get_mut(&id).unwrap();
+        c.inventory = bag;
+        c.progression = state;
+        c.quests.osteth = plan.state;
+        Ok(())
+    }
+    pub fn lost_wish_transaction(&mut self, account: &str, id: u64, action: crate::lost_wish::Action, time: u64) -> io::Result<()> {
+        let first = self.next_item_id()?;
+        let c = self.characters.get(&id).filter(|c| c.account == account && !c.deleted && c.progression.alive())
+            .ok_or_else(|| invalid("Lost Wish owner unavailable"))?;
+        let plan = crate::lost_wish::plan(&c.quests.lost_wish, &c.inventory, action, first, time)?;
+        let (bag, state) = crate::player_transaction::candidate(&c.inventory, &c.progression, &plan.items, &plan.rewards, Some(first))?;
+        self.append_record(&format!("lw1\t{id}\t{}\t{time}\t{first}", action.encode()))?;
+        let c = self.characters.get_mut(&id).unwrap();
+        c.inventory = bag;
+        c.progression = state;
+        c.quests.lost_wish = plan.state;
+        Ok(())
+    }
     pub fn arwic_transaction(&mut self,account:&str,id:u64,action:crate::arwic_mines::Action,time:u64)->io::Result<()> {
         let first=self.next_item_id()?;
         let c=self.characters.get(&id).filter(|c|c.account==account&&!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Lesson owner unavailable"))?;
-        let plan=crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)?;
+        let plan=crate::arwic_mines::current_plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
         if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty() {return Ok(());}
         let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
-        self.append_record(&format!("m2\t{id}\t{}\t{time}\t{first}",action.encode()))?;
+        self.append_record(&format!("m3\t{id}\t{}\t{time}\t{first}",action.encode()))?;
+        let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;Ok(())
+    }
+    pub fn mission_transaction(&mut self,account:&str,id:u64,action:crate::warder_missions::Action,time:u64)->io::Result<()> {
+        let first=self.next_item_id()?;
+        let c=self.characters.get(&id).filter(|c|c.account==account&&!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Warder owner unavailable"))?;
+        let plan=crate::warder_missions::plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
+        if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty() {return Ok(());}
+        let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
+        self.append_record(&format!("wm1\t{id}\t{}\t{time}\t{first}",serde_json::to_string(&action).map_err(io::Error::other)?))?;
+        let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;Ok(())
+    }
+    pub fn pump_transaction(&mut self,account:&str,id:u64,action:crate::pumping_iron::Action,time:u64)->io::Result<()> {
+        let first=self.next_item_id()?;
+        let c=self.characters.get(&id).filter(|c|c.account==account&&!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Pump owner unavailable"))?;
+        let plan=crate::pumping_iron::plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
+        if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty() {return Ok(());}
+        let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
+        self.append_record(&format!("pi1\t{id}\t{}\t{time}\t{first}",action.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;Ok(())
     }
     pub fn notebook_transaction(&mut self,account:&str,id:u64,action:crate::warder_notebook::Action,time:u64)->io::Result<()> {
@@ -823,20 +920,20 @@ impl Store {
     pub fn esper_transaction(&mut self,account:&str,id:u64,action:crate::esper_camp::Action,time:u64)->io::Result<()> {
         let first=self.next_item_id()?;
         let c=self.characters.get(&id).filter(|c|c.account==account&&!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Esper owner unavailable"))?;
-        let plan=crate::esper_camp::plan(&c.quests,&c.inventory,action,first,time)?;
+        let plan=crate::esper_camp::current_plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
         if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty() {return Ok(());}
         let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
-        self.append_record(&format!("e1\t{id}\t{}\t{time}\t{first}",action.encode()))?;
+        self.append_record(&format!("e2\t{id}\t{}\t{time}\t{first}",action.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;Ok(())
     }
     /// Quest items, survey ownership, journal and XP share one durable record.
     pub fn windmill_transaction(&mut self,account:&str,id:u64,action:crate::windmill::Action,time:u64)->io::Result<()> {
         let first=self.next_item_id()?;
         let c=self.characters.get(&id).filter(|c|c.account==account&&!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Windmill owner unavailable"))?;
-        let plan=crate::windmill::plan(&c.quests,&c.inventory,&c.professions,action,first,time)?;
+        let plan=crate::windmill::current_plan(&c.quests,&c.inventory,&c.professions,c.progression.level().number,action,first,time)?;
         if plan.quests==c.quests && plan.items.is_empty() && plan.rewards.is_empty(){return Ok(());}
         let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
-        self.append_record(&format!("w1\t{id}\t{}\t{time}\t{first}",action.encode()))?;
+        self.append_record(&format!("w2\t{id}\t{}\t{time}\t{first}",action.encode()))?;
         let c=self.characters.get_mut(&id).unwrap();c.inventory=bag;c.progression=state;c.quests=plan.quests;c.professions=plan.professions;Ok(())
     }
     /// Atomically save blossom collection, recipe knowledge and item changes.
@@ -1082,6 +1179,7 @@ impl Store {
             legacy_kit_received: false,
             legacy_supplies_received: false,
             starter_gear: false,
+            drudge_intro_pending: false,
             binding: None,
         };
         let line = match creation {
@@ -1459,25 +1557,25 @@ fn decode_journal_collect(
             }
             continue;
         }
-        if fields.len()==4 && fields[0]=="wr1" {
+        if fields.len()==4 && matches!(fields[0],"wr1"|"wr2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Warder owner"))?;
             let entity=fields[2].parse::<u32>().map_err(|_|invalid("Warder NPC"))?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("Warder time"))?;
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Warder owner unavailable"))?;
-            let result=c.quests.warder.converse(entity,c.progression.level().number,c.quests.esper.completed>0,time)?;
+            let result=c.quests.warder.converse_version(entity,c.progression.level().number,c.quests.esper.completed>0,time,fields[0]=="wr1")?;
             if result.book==c.quests.warder {return Err(invalid("Warder event did not advance"));}
             c.progression=crate::quest_points::apply(&c.progression, &result.rewards)?;
             c.quests.warder=result.book;continue;
         }
-        if fields.len()==4 && fields[0]=="q9" {
+        if fields.len()==4 && matches!(fields[0],"q9"|"q10") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("exploration owner"))?;
             let entity=fields[2].parse::<u32>().map_err(|_|invalid("exploration NPC"))?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("exploration time"))?;
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("exploration owner unavailable"))?;
-            let result=c.quests.exploration.converse(entity,c.progression.level().number,time)?;
+            let result=c.quests.exploration.converse_version(entity,c.progression.level().number,time,fields[0]=="q10")?;
             if result.book==c.quests.exploration {return Err(invalid("exploration event did not advance"));}
             c.progression=result.settle(&c.progression)?;
-            c.quests.exploration=result.book;continue;
+            c.quests.set_exploration(result.book);continue;
         }
         if fields.len()==4 && matches!(fields[0],"qh1"|"qh2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("hunting owner"))?;
@@ -1489,7 +1587,7 @@ fn decode_journal_collect(
             c.progression=crate::quest_points::apply(&c.progression, &result.rewards())?;
             c.quests.hunting=result.book;continue;
         }
-        if fields.len()==5 && matches!(fields[0],"qh3"|"qh4"|"qh5"|"qh6"|"qh7") {
+        if fields.len()==5 && matches!(fields[0],"qh3"|"qh4"|"qh5"|"qh6"|"qh7"|"qh8") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("hunting owner"))?;
             let npc=fields[2].parse::<u32>().map_err(|_|invalid("hunting NPC"))?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("hunting time"))?;
@@ -1497,23 +1595,23 @@ fn decode_journal_collect(
             let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1);
             if Some(first)!=expected {return Err(invalid("hunting item sequence"));}
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("hunting owner unavailable"))?;
-            let version=match fields[0] {"qh3"=>3,"qh4"=>4,"qh5"=>5,"qh6"=>6,_=>7};
+            let version=match fields[0] {"qh3"=>3,"qh4"=>4,"qh5"=>5,"qh6"=>6,"qh7"=>7,_=>8};
             let result=c.quests.hunting.converse_version(npc,&c.progression,time,version)?;
             if result.book==c.quests.hunting {return Err(invalid("hunting event did not advance"));}
             let (bag,state,_)=result.settle(&c.inventory,&c.progression,first)?;
             c.quests.hunting=result.book;c.inventory=bag;c.progression=state;continue;
         }
-        if fields.len() == 6 && matches!(fields[0], "qsh1" | "qsc1") {
+        if fields.len() == 6 && matches!(fields[0], "qsh1" | "qsc1" | "qsc2") {
             let id = fields[1].parse::<u64>().map_err(|_|invalid("collection owner"))?;
             let npc = fields[2].parse::<u32>().map_err(|_|invalid("collection NPC"))?;
-            if (fields[0] == "qsc1") != crate::slavetaker::operation(npc) {return Err(invalid("collection NPC mismatch"));}
+            if (fields[0] != "qsh1") != crate::slavetaker::operation(npc) {return Err(invalid("collection NPC mismatch"));}
             let item = fields[3].parse::<u64>().map_err(|_|invalid("collection item"))?;
             let time = fields[4].parse().map_err(|_|invalid("collection time"))?;
             let first = fields[5].parse().map_err(|_|invalid("collection item sequence"))?;
             let high = records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE);
             if high.checked_add(1) != Some(first) {return Err(invalid("collection item sequence"));}
             let c = records.get_mut(&id).filter(|c|!c.deleted && c.progression.alive()).ok_or_else(||invalid("collection owner unavailable"))?;
-            (c.inventory, c.progression, c.quests.recovered) = collection_candidate(c, npc, (item != 0).then_some(item), time, first)?;
+            (c.inventory, c.progression, c.quests.recovered) = collection_candidate(fields[0]=="qsc1", c, npc, (item != 0).then_some(item), time, first)?;
             continue;
         }
         if fields.len() == 4 && fields[0] == "qb1" {
@@ -1539,7 +1637,7 @@ fn decode_journal_collect(
             c.quests.recovered=book;continue;
         }
         if (fields.len() == 5 && matches!(fields[0],"q6"|"qk1"|"qk2"|"qk3"|"qk4"|"qk5"|"qk6"|"qk7"|"qk8"))
-            || (fields.len() == 6 && fields[0] == "qk9") {
+            || (fields.len() == 6 && fields[0] == "qk9") || (matches!(fields.len(), 5 | 6) && matches!(fields[0], "qk10" | "qk11")) {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("recovered quest owner"))?;
             let entity=u32::from_str_radix(fields[2],16).map_err(|_|invalid("recovered quest entity"))?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("recovered quest time"))?;
@@ -1550,6 +1648,7 @@ fn decode_journal_collect(
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("recovered kill owner"))?;
             use crate::recovered_quests::HuntRules;
             let rules = match fields[0] {
+                "qk10" | "qk11" => HuntRules::EarlyHunts,
                 "qk8" | "qk9" => HuntRules::SlimelordRevision,
                 "qk7" => HuntRules::PublishedRewards,
                 "qk4" | "qk5" | "qk6" => HuntRules::Hero,
@@ -1562,10 +1661,13 @@ fn decode_journal_collect(
             book.settle_completion_points(&c.quests.recovered, &mut state)?;
             c.quests=c.quests.record_kill(entity);c.quests.recovered=book;
             if fields[0]!="q6" {
-                let version=match fields[0] {"qk1"=>1,"qk4"=>3,"qk5"=>4,"qk6"=>5,"qk7"|"qk8"|"qk9"=>7,_=>2};
+                let version=match fields[0] {"qk1"=>1,"qk4"=>3,"qk5"=>4,"qk6"=>5,"qk10"|"qk11"=>8,"qk7"|"qk8"|"qk9"=>7,_=>2};
                 c.quests.hunting=c.quests.hunting.kill_version(entity,time,version);
             }
-            if matches!(fields[0],"qk3"|"qk4"|"qk5"|"qk6"|"qk7"|"qk8"|"qk9") {c.quests.notebook=c.quests.notebook.killed(entity,time);}
+            if matches!(fields[0], "qk10" | "qk11") { c.quests.lost_wish.kill(entity,time); }
+            if fields[0]=="qk11" { state=crate::quest_points::apply(&state,&c.quests.osteth.killed(entity,time,&c.inventory))?; }
+            if matches!(fields[0],"qk3"|"qk4"|"qk5"|"qk6"|"qk7"|"qk8"|"qk9"|"qk10"|"qk11") {c.quests.notebook=c.quests.notebook.killed(entity,time);
+                state=crate::quest_points::apply(&state,&c.quests.missions.killed(entity,time))?;}
             c.progression = state;
             publish_encounter_shares(&mut records, shared);
             continue;
@@ -1728,15 +1830,34 @@ fn decode_journal_collect(
                 (c.inventory,c.progression)=crate::player_transaction::candidate(&c.inventory,&c.progression,&items,&changes,Some(first))?;
             }
             c.quests=quests;
+            if command==crate::quests::Command::Sundering(crate::sundering::Step::Vault) {
+                relocations.insert(id,(revision,crate::sundering::VAULT));
+            }
             if command==crate::quests::Command::ShelterGlyph {relocations.insert(id,(revision,crate::shelter::VAULT));}
             continue;
         }
-        if fields.len() == 3 && matches!(fields[0], "sx1" | "sx2") {
+        if (fields.len() == 3 && matches!(fields[0], "sx1" | "sx2" | "sx3" | "sx4"))
+            || (fields.len() == 4 && fields[0] == "sx5")
+            || (fields.len() == 5 && fields[0] == "sx6") {
             let id = fields[1].parse::<u64>().map_err(|_| invalid("Invalid Shelter exit owner"))?;
             let placement = decode_placement(fields[2])?;
             let c = records.get_mut(&id).filter(|c| !c.deleted && c.progression.alive())
                 .ok_or_else(|| invalid("Unavailable Shelter exit owner"))?;
-            (c.quests, c.progression) = if fields[0] == "sx1" {
+            if fields[0] == "sx3" {
+                if let Some((_, inventory)) = crate::sundering::abandoned_item(&c.quests, &c.inventory)? {
+                    c.inventory = inventory;
+                }
+            }
+            (c.quests, c.progression) = if fields[0] == "sx6" {
+                let time = fields[3].parse().map_err(|_| invalid("Invalid Shelter arrival time"))?;
+                let portal = fields[4].parse().map_err(|_| invalid("Invalid Shelter shard"))?;
+                crate::shelter::arrive(&c.quests, &c.progression, portal, time)?
+            } else if fields[0] == "sx5" {
+                let time = fields[3].parse().map_err(|_| invalid("Invalid Arwic arrival time"))?;
+                crate::sundering::arrive(&c.quests, &c.progression, time)?
+            } else if matches!(fields[0],"sx3"|"sx4") {
+                crate::sundering::exit(&c.quests,&c.progression,fields[0]=="sx3")?
+            } else if fields[0] == "sx1" {
                 crate::shelter::quick_exit(&c.quests, &c.progression)?
             } else {
                 crate::shelter::shard_exit(&c.quests, &c.progression)?
@@ -1816,7 +1937,7 @@ fn decode_journal_collect(
                 .map_err(|_| invalid("invalid starter skill grant"))?;
             continue;
         }
-        if fields.len() == 3 && fields[0] == "t4" {
+        if fields.len() == 3 && matches!(fields[0], "t4" | "t5") {
             let id = fields[1].parse::<u64>().map_err(|_| invalid("invalid starter owner"))?;
             let first = fields[2].parse::<u64>().map_err(|_| invalid("invalid starter identity"))?;
             let high = records.values().map(|character| character.inventory.high_water()).max()
@@ -1826,6 +1947,9 @@ fn decode_journal_collect(
                 .filter(|character| !character.deleted && !character.starter_gear)
                 .ok_or_else(|| invalid("invalid repeated starter grant"))?;
             let request = character.creation.as_ref().ok_or_else(|| invalid("starter grant without creation"))?;
+            if fields[0] != crate::starter_gear::revision(request.race) {
+                return Err(invalid("starter revision does not match race"));
+            }
             character.inventory = crate::starter_gear::candidate(request, &character.inventory, first)?;
             character.starter_gear = true;
             character.legacy_kit_received = true;
@@ -2028,7 +2152,33 @@ fn decode_journal_collect(
             publish_encounter_shares(&mut records, shared);
             continue;
         }
-        if fields.len()==5 && matches!(fields[0],"m1"|"m2") {
+        if fields.len() == 5 && fields[0] == "os1" {
+            let id = fields[1].parse::<u64>().map_err(|_| invalid("Osteth owner"))?;
+            let action = crate::osteth::Action::decode(fields[2])?;
+            let time = fields[3].parse().map_err(|_| invalid("Osteth time"))?;
+            let first = fields[4].parse().map_err(|_| invalid("Osteth item"))?;
+            let expected = records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1);
+            if Some(first) != expected { return Err(invalid("Osteth item sequence")); }
+            let c = records.get_mut(&id).filter(|c|!c.deleted && (c.progression.alive() || action == crate::osteth::Action::Fail)).ok_or_else(|| invalid("Osteth owner unavailable"))?;
+            let plan = crate::osteth::plan(&c.quests.osteth, &c.inventory, c.progression.level().number, c.creation.as_ref().map_or(1, |r| r.race), action, first, time)?;
+            (c.inventory, c.progression) = plan.candidate(&c.inventory, &c.progression, first)?;
+            c.quests.osteth = plan.state;
+            continue;
+        }
+        if fields.len() == 5 && fields[0] == "lw1" {
+            let id = fields[1].parse::<u64>().map_err(|_| invalid("Lost Wish owner"))?;
+            let action = crate::lost_wish::Action::decode(fields[2])?;
+            let time = fields[3].parse().map_err(|_| invalid("Lost Wish time"))?;
+            let first = fields[4].parse().map_err(|_| invalid("Lost Wish item"))?;
+            let expected = records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1);
+            if Some(first) != expected { return Err(invalid("Lost Wish item sequence")); }
+            let c = records.get_mut(&id).filter(|c|!c.deleted && c.progression.alive()).ok_or_else(|| invalid("Lost Wish owner unavailable"))?;
+            let plan = crate::lost_wish::plan(&c.quests.lost_wish, &c.inventory, action, first, time)?;
+            (c.inventory, c.progression) = crate::player_transaction::candidate(&c.inventory, &c.progression, &plan.items, &plan.rewards, Some(first))?;
+            c.quests.lost_wish = plan.state;
+            continue;
+        }
+        if fields.len()==5 && matches!(fields[0],"m1"|"m2"|"m3") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid lesson owner"))?;
             let action=crate::arwic_mines::Action::decode(fields[2])?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid lesson time"))?;
@@ -2038,7 +2188,35 @@ fn decode_journal_collect(
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Lesson owner unavailable"))?;
             let plan=if fields[0]=="m1" {
                 crate::arwic_mines::plan_with_iron_limit(&c.quests,&c.inventory,action,first,time,u32::from(u16::MAX))
-            } else {crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)}?;
+            } else if fields[0]=="m2" {
+                crate::arwic_mines::plan(&c.quests,&c.inventory,action,first,time)
+            } else {
+                crate::arwic_mines::current_plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)
+            }?;
+            let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
+            c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
+        }
+        if fields.len()==5 && fields[0]=="wm1" {
+            let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid Warder owner"))?;
+            let action=serde_json::from_str(fields[2]).map_err(io::Error::other)?;
+            let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid Warder time"))?;
+            let first=fields[4].parse::<u64>().map_err(|_|invalid("Invalid Warder identity"))?;
+            let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Warder identity overflow"))?;
+            if first!=expected {return Err(invalid("Warder item identity mismatch"));}
+            let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Warder owner unavailable"))?;
+            let plan=crate::warder_missions::plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
+            let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
+            c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
+        }
+        if fields.len()==5 && fields[0]=="pi1" {
+            let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid Pump owner"))?;
+            let action=crate::pumping_iron::Action::decode(fields[2])?;
+            let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid Pump time"))?;
+            let first=fields[4].parse::<u64>().map_err(|_|invalid("Invalid Pump identity"))?;
+            let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Pump identity overflow"))?;
+            if first!=expected {return Err(invalid("Pump item identity mismatch"));}
+            let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Pump owner unavailable"))?;
+            let plan=crate::pumping_iron::plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?;
             let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
             c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
         }
@@ -2054,7 +2232,7 @@ fn decode_journal_collect(
             let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
             c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
         }
-        if fields.len()==5 && fields[0]=="e1" {
+        if fields.len()==5 && matches!(fields[0],"e1"|"e2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid Esper owner"))?;
             let action=crate::esper_camp::Action::decode(fields[2])?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid Esper time"))?;
@@ -2062,11 +2240,15 @@ fn decode_journal_collect(
             let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Esper identity overflow"))?;
             if first!=expected {return Err(invalid("Esper item identity mismatch"));}
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Esper owner unavailable"))?;
-            let plan=crate::esper_camp::plan(&c.quests,&c.inventory,action,first,time)?;
+            let plan=if fields[0]=="e1" {
+                crate::esper_camp::plan(&c.quests,&c.inventory,action,first,time)?
+            } else {
+                crate::esper_camp::current_plan(&c.quests,&c.inventory,c.progression.level().number,action,first,time)?
+            };
             let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
             c.inventory=bag;c.progression=state;c.quests=plan.quests;continue;
         }
-        if fields.len()==5 && fields[0]=="w1" {
+        if fields.len()==5 && matches!(fields[0],"w1"|"w2") {
             let id=fields[1].parse::<u64>().map_err(|_|invalid("Invalid windmill owner"))?;
             let action=crate::windmill::Action::decode(fields[2])?;
             let time=fields[3].parse::<u64>().map_err(|_|invalid("Invalid windmill time"))?;
@@ -2074,7 +2256,11 @@ fn decode_journal_collect(
             let expected=records.values().map(|c|c.inventory.high_water()).max().unwrap_or(crate::inventory::ITEM_NAMESPACE).checked_add(1).ok_or_else(||invalid("Windmill identity overflow"))?;
             if first!=expected{return Err(invalid("Windmill item identity mismatch"));}
             let c=records.get_mut(&id).filter(|c|!c.deleted&&c.progression.alive()).ok_or_else(||invalid("Windmill owner unavailable"))?;
-            let plan=crate::windmill::plan(&c.quests,&c.inventory,&c.professions,action,first,time)?;
+            let plan=if fields[0]=="w1" {
+                crate::windmill::plan(&c.quests,&c.inventory,&c.professions,action,first,time)
+            } else {
+                crate::windmill::current_plan(&c.quests,&c.inventory,&c.professions,c.progression.level().number,action,first,time)
+            }?;
             let (bag,state)=if plan.items.is_empty()&&plan.rewards.is_empty(){(c.inventory.clone(),c.progression.clone())}else{crate::player_transaction::candidate(&c.inventory,&c.progression,&plan.items,&plan.rewards,Some(first))?};
             c.inventory=bag;c.progression=state;c.quests=plan.quests;c.professions=plan.professions;continue;
         }
@@ -2239,6 +2425,25 @@ fn decode_journal_collect(
             c.instance = instance;
             continue;
         }
+        if (fields.len() == 3 && fields[0] == "di1") || (fields.len() == 2 && fields[0] == "di2") {
+            let id = fields[1].parse::<u64>().map_err(|_| invalid("Invalid Drudge owner"))?;
+            let c = records.get_mut(&id).filter(|c| !c.deleted && c.is_drudge())
+                .ok_or_else(|| invalid("Unavailable Drudge owner"))?;
+            if fields[0] == "di1" {
+                let floor = decode_placement(fields[2])?;
+                if c.instance != 0 || c.drudge_intro_pending || floor.cell & 0xffff > 64 {
+                    return Err(invalid("Invalid Drudge arrival"));
+                }
+                relocations.insert(id, (revision, floor));
+                c.drudge_intro_pending = true;
+            } else {
+                if c.instance == 0 || !c.drudge_intro_pending {
+                    return Err(invalid("No pending Drudge introduction"));
+                }
+                c.drudge_intro_pending = false;
+            }
+            continue;
+        }
         if fields.len() == 2 && matches!(fields[0], "d1" | "r1") {
             let id = fields[1]
                 .parse::<u64>()
@@ -2313,6 +2518,7 @@ fn decode_journal_collect(
                 legacy_kit_received: false,
                 legacy_supplies_received: false,
                 starter_gear: false,
+                drudge_intro_pending: false,
                 binding: None,
             },
         );
@@ -2551,6 +2757,142 @@ mod tests {
         {let s=Store::open(&dir).unwrap();assert!(s.characters[&1].skills.get(0x55).is_none());}
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn drudge_intro_replay_preserves_location_and_never_restarts_completed_scenes() {
+        let dir = std::env::temp_dir().join(format!("ac2-drudge-intro-{}", std::process::id()));
+        let mut store = Store::open(&dir).unwrap();
+        let mut creation = request("Drudge Arrival");
+        creation.race = crate::appearance::DRUDGE;
+        creation.start_area = crate::drudge::AREA;
+        creation.sex = crate::appearance::FEMALE;
+        let id = store.create_native("local", &creation).unwrap().id;
+        let p = Placement { cell: 0x66af0025, coordinates: [95.94961, 86.60311, 135.90503], heading: 213 };
+        assert!(store.start_drudge("other", id, p).is_err());
+        assert!(store.start_drudge("local", id, Placement::HUMAN_START).is_err());
+        store.start_drudge("local", id, p).unwrap();
+        assert!(store.start_drudge("local", id, p).is_err());
+        assert!(store.finish_drudge_intro("local", id).is_err());
+        store.begin_instance("local", id).unwrap();
+        store.compact_journal().unwrap();
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        assert!(store.characters[&id].drudge_intro_pending);
+        assert_eq!(store.placement(id), Some(p));
+        let moved = p.translated([1., 0., 0.]).unwrap();
+        store.set_placement(id, moved).unwrap();
+        store.flush_positions().unwrap();
+        assert!(store.finish_drudge_intro("other", id).is_err());
+        store.finish_drudge_intro("local", id).unwrap();
+        store.compact_journal().unwrap();
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        assert!(!store.characters[&id].drudge_intro_pending);
+        assert_eq!(store.placement(id), Some(moved));
+        assert!(store.finish_drudge_intro("local", id).is_err());
+        assert!(store.start_drudge("local", id, p).is_err());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empyrean_shortcut_requires_confirmation_and_skips_human_rewards() {
+        use crate::{quests::Command as Q, shelter::EMPYREAN_QUICK_EXIT};
+        let dir = std::env::temp_dir().join(format!("ac2-empyrean-exit-{}",std::process::id()));
+        let dest = Placement{cell:0x74ba0008,coordinates:[5.11786,154.12,266.168],heading:0};
+        let id;
+        {
+            let mut store = Store::open(&dir).unwrap();
+            let mut creation = request("Quick Exit");
+            creation.race = crate::appearance::EMPYREAN;
+            creation.sex = crate::appearance::FEMALE;
+            creation.start_area = 0x40000007;
+            id = store.create_native("local", &creation).unwrap().id;
+            use crate::sundering::{Step::*, HEART};
+            for step in [Aleax, Bester, Calatin] {
+                store.shelter_exchange("local", id, Q::Sundering(step)).unwrap();
+            }
+            for (slot, did) in [(0, HEART), (1, 0x47001583)] {
+                let item = crate::shelter::item(did, store.next_item_id().unwrap(), slot).unwrap();
+                store.inventory_command("local", id, crate::inventory::Command::Grant(item)).unwrap();
+            }
+            store.quest_command("local", id, Q::ReadExitWarning).unwrap();
+            assert!(store.relocate_training_portal("local",id,dest,EMPYREAN_QUICK_EXIT).is_err());
+            assert!(crate::shelter::owned(&store.characters[&id].inventory, HEART).is_some());
+            assert_eq!(store.placement(id), None);
+            store.quest_command("local", id, Q::ConfirmExitSkull).unwrap();
+        }
+        {
+            let mut store = Store::open(&dir).unwrap();
+            store.relocate_training_portal("local",id,dest,EMPYREAN_QUICK_EXIT).unwrap();
+            store.compact_journal().unwrap();
+        }
+        {
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(store.placement(id), Some(dest));
+            assert_eq!(store.characters[&id].quests.shelter_phase(), 0);
+            assert_eq!(store.characters[&id].progression.xp, 0);
+            assert_eq!(store.characters[&id].quests.sundering, crate::sundering::Step::Skipped);
+            let bag = &store.characters[&id].inventory;
+            assert_eq!(bag.items().count(), 1);
+            assert!(crate::shelter::owned(bag, 0x47001583).is_some());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn sundering_replay_preserves_bound_items_and_single_use_rewards() {
+        use crate::sundering::{self as tower, Step::*};
+        use crate::quests::Command::Sundering;
+        use crate::{inventory::Command::Grant, shelter};
+        let dir = std::env::temp_dir().join(format!("ac2-sundering-{}",std::process::id()));
+        let mut store = Store::open(&dir).unwrap();
+        let mut creation = request("Tower Visit");
+        creation.race = crate::appearance::EMPYREAN;
+        creation.sex = crate::appearance::FEMALE;
+        creation.start_area = 0x40000007;
+        let id = store.create_native("local", &creation).unwrap().id;
+        for step in [Aleax, Bester, Calatin] {
+            store.shelter_exchange("local", id, Sundering(step)).unwrap();
+        }
+        let destination = Placement {cell: 0x74ba0008, coordinates: [5.11786,154.12,266.168], heading: 0};
+        for (did, step) in [(tower::HEART, Heart), (tower::EYE, Eye), (tower::GLYPH, Vault)] {
+            if did != tower::GLYPH {
+                let slot = store.characters[&id].inventory.free_slot().unwrap();
+                let item = shelter::item(did, store.next_item_id().unwrap(), slot).unwrap();
+                store.inventory_command("local", id, Grant(item)).unwrap();
+            }
+            let item = shelter::owned(&store.characters[&id].inventory, did).unwrap();
+            assert!(store.drop_candidate("local", id, item, destination).is_err());
+            assert!(store.chest_deposit("local", id, 42, item, 1, 0, 12).is_err());
+            assert!(store.quest_command("local", id, Sundering(step)).is_err());
+            assert!(store.shelter_exchange("other", id, Sundering(step)).is_err());
+            store.compact_journal().unwrap();
+            drop(store);
+            store = Store::open(&dir).unwrap();
+            assert_eq!(shelter::owned(&store.characters[&id].inventory, did), Some(item));
+            store.shelter_exchange("local", id, Sundering(step)).unwrap();
+            assert!(store.shelter_exchange("local", id, Sundering(step)).is_err());
+            assert_eq!(shelter::owned(&store.characters[&id].inventory, did), None);
+        }
+        assert_eq!(store.placement(id), Some(tower::VAULT));
+        assert!(store.relocate_training_portal("local", id, destination, tower::SHARD).is_err());
+        store.shelter_exchange("local", id, Sundering(Exodus)).unwrap();
+        assert!(store.shelter_exchange("local", id, Sundering(Exodus)).is_err());
+        store.relocate_training_portal_at("local", id, destination, tower::SHARD, 501).unwrap();
+        store.relocate_training_portal_at("local", id, destination, tower::SHARD, 502).unwrap();
+        store.compact_journal().unwrap();
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.placement(id), Some(destination));
+        assert_eq!(store.characters[&id].quests.sundering, Complete);
+        assert_eq!(store.characters[&id].quests.explorer_intro, Some(crate::quests::Introduction {
+            region: crate::quests::Region::Arwic, started: 501, completed: 0,
+        }));
+        assert_eq!(store.characters[&id].progression.xp, 105);
+        assert_eq!(store.characters[&id].inventory.items().count(), 3);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn shelter_shortcut_replays_travel_and_only_the_unpaid_reward() {
         use crate::{quests::Command as Q, shelter};
@@ -2990,7 +3332,7 @@ mod tests {
             assert_eq!(s.file.metadata().unwrap().len(),length);s.compact_journal().unwrap();
         }
         {
-            let s=Store::open(&dir).unwrap();let c=&s.characters[&1];assert_eq!(c.progression.xp,30);
+            let s=Store::open(&dir).unwrap();let c=&s.characters[&1];assert_eq!(c.progression.xp,0);
             assert_eq!(c.quests.warder.0[&p[2].id].completed,102);assert_eq!(c.quests.updates().unwrap().len(),2);
         }
         std::fs::remove_file(dir.join("characters.journal")).unwrap();std::fs::remove_dir(dir).unwrap();
@@ -3338,7 +3680,9 @@ mod tests {
         {
             let s=Store::open(&dir).unwrap();let c=&s.characters[&1];
             assert_eq!(c.progression.xp,150);assert_eq!(c.quests.arwic.completed,104);
-            assert!(c.quests.arwic.learned);
+            assert!(!c.quests.arwic.learned);
+            assert_eq!(c.quests.windmill.miller_started,104);
+            assert!(c.quests.windmill.open_ended);
             for definition in [GLYPH,GUIDE] {assert_eq!(c.inventory.items().filter(|i|i.definition==definition).count(),1);}
             assert!(!c.inventory.items().any(|i|i.definition==SWORD));
         }

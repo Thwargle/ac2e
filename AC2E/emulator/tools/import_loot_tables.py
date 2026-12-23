@@ -13,7 +13,7 @@ from content_profile import ContentProfile
 from import_audited_population import localized_name
 from import_versioned_population import runtime_role, semantic_key
 
-def item_signature(portal,did):
+def item_signature(portal,did,*,include_implement=False):
     """Bounded native qualities prefix: equipment/category/race identity."""
     r=Reader(portal.read(0x81000000|(did&0xffffff)));mask=r.word();r.word();desc=r.word()
     if not mask&1:raise ValueError('missing descriptor')
@@ -30,9 +30,10 @@ def item_signature(portal,did):
         count=r.word()&0xffffff
         if count>512:raise ValueError('quality count')
         for _ in range(count):key=r.word();ints[key]=r.word()
-    return tuple(ints.get(k) for k in (0x113,0x114,0x115,0x11a,0x2d1))
+    keys = (0x113,0x114,0x115,0x11a,0x2d1)
+    return tuple(ints.get(k) for k in (keys+(0xfa0,) if include_implement else keys))
 
-def templates(directory):
+def templates(directory, *, unnamed_monsters=None):
     profile=ContentProfile(directory);local=Archive(directory/'local_English.dat');raw={};rows={}
     for did,*_ in profile.portal.entries():
         if did>>24!=0x47:continue
@@ -59,12 +60,14 @@ def templates(directory):
             except (KeyError,ValueError,AssertionError):continue
         name=localized_name(local,dict(key=name[0],table=name[1]))
         visual=profile.visual(did)
-        if name=='-' or not visual:continue
+        if not visual or (name=='-' and unnamed_monsters is None):continue
         role=('vendor' if props.get(0x410002de) or props.get(0x410002ec) else
               'monster' if props.get(0x4100016e,0)>0 and props.get(0x41000184,0)>0 and props.get(0x4100018a,0)!=0 else 'scripted')
         try:signature=item_signature(profile.portal,did)
         except (KeyError,ValueError,AssertionError):signature=None
-        rows[did]=dict(name=name,visual=visual,base=cur,props=props,ai=props.get(0x41000189),role=role,signature=signature)
+        row=dict(name=name,visual=visual,base=cur,props=props,ai=props.get(0x41000189),role=role,signature=signature)
+        if name!='-':rows[did]=row
+        elif role=='monster':unnamed_monsters[did]=row
     return profile,local,rows
 
 def loot_area(cell, reference, installed, checks):

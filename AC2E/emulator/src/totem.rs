@@ -23,6 +23,9 @@ pub fn charge(item: &Item) -> Option<Infusion> {
         || item.quantity != 1 || item.stack_limit != 1 || r.crafted || r.level != 1 || r.tint != 0 || r.wear != 0 {
         return None;
     }
+    if r.magic != Default::default() {
+        return (r.magic.valid(item,r) && r.cache==0).then_some(Infusion::Armor);
+    }
     match (r.damage, r.armor) {
         (BONUS, 0) => Some(Infusion::Weapon),
         (0, BONUS) => Some(Infusion::Armor),
@@ -31,9 +34,12 @@ pub fn charge(item: &Item) -> Option<Infusion> {
 }
 
 pub fn base(item: &Item) -> Option<(Infusion, u16)> {
+    if crate::armor_magic::is_loot(item) {
+        return Some((Infusion::Armor,item.roll?.armor));
+    }
     let roll = item.roll.filter(|r| r.crafted)?;
     if !crate::professions::valid_finish(item) { return None; }
-    let def = crate::professions::catalog().items.iter()
+    let def = crate::professions::definitions()
         .find(|d| d.id == item.definition && d.visual == item.visual)?;
     let (kind, base) = if roll.damage > 0 && def.damage > 0 {
         (Infusion::Weapon, def.damage)

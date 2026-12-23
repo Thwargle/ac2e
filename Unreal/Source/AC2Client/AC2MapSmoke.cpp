@@ -28,6 +28,9 @@ void AAC2GameMode::MapSmokeTick(float Delta)
     auto *HUD = PC ? Cast<AAC2HUD>(PC->GetHUD()) : nullptr;
     if (!CharacterUIStarted || !HUD || !HUD->GameUI || !HUD->CharacterUI || bWaiting || MapTime < MapNext)
         return;
+    // Placement can finish several frames before the portal releases input.
+    // Preserve the overall timeout and the grounded/distance checks below.
+    if (bRevealing || WaitingForExitAnimation) return;
     if (MapStage == 9 && (PendingCell || !bIndoors))
         return;
     auto Capture = [](const TCHAR *Name) {
@@ -70,7 +73,7 @@ void AAC2GameMode::MapSmokeTick(float Delta)
         break;
     case 8:
         OK = HUD->GameUI->MapSmokeStep(7, Error);
-        LoadCell(0x59600110);
+        LoadCell(SmokeDungeonCell);
         break;
     case 9:
         OK = bIndoors && HUD->GameUI->MapSmokeStep(8, Error);
@@ -90,7 +93,13 @@ void AAC2GameMode::MapSmokeTick(float Delta)
             OK = !Pawn->IsHeld() && Pawn->GetCharacterMovement()->IsMovingOnGround() &&
                  FVector::DistSquared2D(Pawn->GetActorLocation(), FVector(1384500, 1657000, 0)) < FMath::Square(2000.);
         else OK = false;
-        if (!OK) Error = TEXT("Map double-click failed to land near the original clicked point");
+        if (!OK)
+        {
+            const auto* Player = Cast<AAC2Explorer>(PC->GetPawn());
+            Error = FString::Printf(TEXT("Map travel failed: location=%s held=%d grounded=%d"),
+                Player ? *Player->GetActorLocation().ToString() : TEXT("no player"),
+                Player && Player->IsHeld(), Player && Player->GetCharacterMovement()->IsMovingOnGround());
+        }
         Capture(TEXT("AC2Map-travel.png"));
         break;
     case 14:

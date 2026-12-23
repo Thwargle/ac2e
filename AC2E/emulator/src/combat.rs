@@ -82,6 +82,25 @@ pub fn player_defense(level: u16, book: &Book, school: School) -> u32 {
         + rank(book, paragon) * 6.0) as u32
 }
 
+/// The four observed Crones use Mn_Ma_Normal (730) for a normal magic hit
+/// in 1484948355. Legions has Mn_Gen_MagicAttack (1e7) on these templates.
+/// Use only verified AC2E templates, never infer a school from creature names.
+pub(crate) fn creature_basic_attack(entity:u32)->(School,u32) {
+    match entity {
+        0x47000817|0x47000819|0x4700081b|0x4700081c=>
+            (School::Magic, if crate::data_profile::unconverted_7230(){0x730}else{0x1e7}),
+        _=>(School::Melee,6),
+    }
+}
+
+/// The item bonus is derived from the equipped instance every time so
+/// removal, replacement and login all use the same value.
+pub(crate) fn defense_against(level:u16,book:&Book,inventory:&crate::inventory::Inventory,
+    buffs:Ratings,school:School)->u32 {
+    let worn=if school==School::Magic {crate::order_cache::magic_defense(inventory)}else{0};
+    adjusted(player_defense(level,book,school),buffs.defense(school).saturating_add(worn))
+}
+
 /// Magic, melee, missile. A spell that lists every school repeats one bonus per school.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ratings {
@@ -199,7 +218,7 @@ mod tests {
         let state = crate::progression::Progression::default()
             .apply(&crate::progression::Command::AwardXp(1000))
             .unwrap();
-        for race in [1, 2, 4] {
+        for race in [1, 2, 4, 8, 16] {
             let book = Book::default()
                 .apply(crate::skills::Command::Train(4), &state, race)
                 .unwrap();

@@ -29,6 +29,21 @@ def until(peer, start, event, predicate=lambda e: True, timeout=15):
     raise AssertionError(f'{event} missing; recent events={peer.events[-12:]}')
 
 
+def status_grant(peer, mark, did, category):
+    """A restart must restore the grant in LOAD. A new award must be a delta."""
+    state = until(peer, mark, 'status_effects', lambda event: any(
+        row['did'] == did for row in event.get('effects', [])))
+    grant, = (row for row in state['effects'] if row['did'] == did)
+    assert grant['eid'] > 0 and bool(state.get('replace')) == (mark == 0), state
+    assert grant.get('name') and grant.get('icon'), grant
+    if mark == 0:
+        assert grant.get('order') == category, grant
+        assert sum(row['did'] == did for event in peer.events
+                   if event.get('event') == 'status_effects'
+                   for row in event.get('effects', [])) == 1, 'Duplicate grant on login'
+    return grant
+
+
 def main():
     data = ROOT / 'Saved/AC2NetworkTests' / ('gameplay-' + uuid.uuid4().hex)
     data.mkdir(parents=True)
@@ -227,7 +242,7 @@ def main():
         time.sleep(.3);unequip(staff);equip(bow,0x41000010)
         start=len(a.events);obs=len(b.events)
         a.send('skill',skill=0xcf,target=ids[2]);until(a,start,'story', lambda e: e.get('request') is not None)
-        until(b,obs,'behavior',lambda e:e['id']==a.id and e['behavior']==0x410000e2)
+        until(b,obs,'behavior',lambda e:e['id']==a.id and e['behavior']==0x4100007a)
         # A basic missile skill must continue attacking its target without a
         # second attack command, including the killing blow.
         until(a,start,'quality',lambda e:e.get('id')==ids[2] and e['key']==0x102 and e['value']==0)
@@ -258,6 +273,10 @@ def main():
         a.send('recall')
         until(a,start,'position',lambda e:e['id']==a.id and e['cell']==pose['cell'],timeout=30)
         until(b,obs,'object',lambda e:e['id']==a.id,timeout=30)
+        recall=until(a,start,'skills',lambda e:any(s['id']==0x343 and s.get('reset_started',-1)>=0 for s in e['items']))
+        stamp=next(s['reset_started'] for s in recall['items'] if s['id']==0x343)
+        assert until(a,start,'quality',lambda e:e['table']==8 and e['key']==0x12f)['value']==stamp
+        assert until(a,start,'quality',lambda e:e['table']==3 and e['key']==0xbb8)['value']==30
         result['lifestone_recall_and_interest']=True
         # The observer deliberately lets a respawned creature kill it. Death
         # blocks combat, and resurrection restores a fresh native instance.
@@ -269,7 +288,12 @@ def main():
         approach=list(respawn['placement']['position']);approach[1]-=1
         b.send('move',cell=respawn['placement']['cell'],position=approach,heading=0,motion=[0,0,0])
         start=len(b.events);obs=len(a.events)
-        b.send('skill',skill=0xb0,target=respawn_id);until(b,start,'story', lambda e: e.get('request') is not None)
+        b.send('skill',skill=0xb0,target=respawn_id)
+        until(b,start,'story',lambda e:e.get('request') is not None and e['skill']==0xb0)
+        # Stop the repeat at launch. Peace before the melee hook would
+        # cancel the initiating hit, leaving this passive Idol unprovoked.
+        b.send('stop_target',id=respawn_id)
+        until(b,start,'story',lambda e:e['id']==respawn_id and e['attacker']==b.id and e['skill']==0xb0)
         b.send('combat',enabled=False)
         # Native armor and misses can outlast the old unarmored 65-second budget.
         until(b,start,'death',lambda e:e['dead']==1,timeout=120)

@@ -27,7 +27,7 @@ are authored development policies; they do not establish original AC2 parity.
   loopback-only developer account allowlist.
 - Original-binary-checked ISAAC checksums, bounded reliable delivery, reassembly,
   duplicate suppression, exact-byte retries and shared ordered queues.
-- Human, Lugian and Tumerok creation choices retained in a checksummed journal,
+- Creation choices for all five races retained in a checksummed journal,
   with racial bodies and creation clothing aspects. Ownership checks, deletion
   tombstones and offline restoration are separate from full character parity.
 - Experimental DAT-backed world entry, saved placement, increasing instance
@@ -54,11 +54,10 @@ are authored development policies; they do not establish original AC2 parity.
   now toggles supported hand equipment, persists bag/equipment state, and creates
   attached hand objects for the owner and nearby players. Armor composition,
   equipment bonuses, general item use and native acceptance remain unfinished.
-  World entry now supplies a once-only racial starter loadout: three bag weapons
-  and worn starter clothing, with per-race equipment slots. Human and Lugian
-  creation captures establish their loadouts; the Tumerok profile uses restored
-  starter definitions and matching DATs. Existing possessions and occupied slots
-  are retained. The old single-sword journal grants remain readable.
+  World entry supplies a once-only racial starter kit. Human and Lugian
+  creation captures establish their loadouts. The Tumerok, Empyrean and
+  Drudge kits use restored definitions and matching DATs. Existing possessions
+  and occupied slots are retained. The old single-sword grants remain readable.
   Basic racial attacks restore to an empty hotbar; full per-weapon combat
   mechanics and native acceptance remain incomplete.
 - Native object examination for visible players, owned inventory, visible hand
@@ -302,11 +301,12 @@ original hit formula are still development values.
 
 The opt-in HUD path also restores a persistent skill book and handles captured
 native training/untraining requests with imported level/species/credit/dependency
-rules for the supported human profile. The catalog contains 1,952 definitions;
-192 unresolved definitions are recorded separately. Raise requests now use 30
+rules for all five races. Legions has 2,112 definitions and 7230 has 2,143.
+Each profile withholds one unresolved definition. Raise requests use 30
 imported cumulative XP tables and atomically persist investment with the available
-XP debit. Beyond the development basic attack and self-heal, most active skill
-effects, adjusted-level bonuses and native advancement acceptance remain unfinished.
+XP debit. See the [skill audit](content/README.md#native-skill-effects) for
+the active effects that AC2E can execute. Some specialized handlers,
+adjusted-level bonuses and native advancement checks remain unfinished.
 
 Game-data mode (`serve --game-data PATH`) now loads the bundled stationary world
 pack automatically. Use `--content content/world.tsv` for an editable external
@@ -369,14 +369,59 @@ and backing gameplay systems remain unfinished.
 
 ## Racial starter equipment
 
-New characters receive all three racial weapons in their bag; no weapon is
-forced into the hand. Starter clothing uses its actual equipment slots:
+All characters start with their weapons in the backpack.
 
-- Human: bow, sword, staff; shirt, pants and boots.
-- Lugian: short sword, chuck, scepter; sash, kilt and sandals.
-- Tumerok: hook sword, javelin, drum; jerkin and leggings.
+| Race | Backpack | Equipped |
+| --- | --- | --- |
+| Human | Bow, sword, staff | Shirt, pants, boots |
+| Lugian | Short sword, chuck, scepter | Sash, kilt, sandals |
+| Tumerok | Hook sword, javelin, drum | Jerkin, leggings |
+| Empyrean | Opaque Orb, Decrepit Short Sword, Simple Celestrum | Tunic, leggings, worn boots |
+| Drudge | Digging Tool, Busted Board with Nail, Rotting Rags | None |
 
-The immutable `t4` grant also upgrades older characters once. It skips starter
+Empyreans start with Thrust, Prism and Strike. Drudges start with Whack.
+New Empyreans start on the platform in `03D80212` when the server loads
+the current starter pack with UI, portals and encounters enabled.
+
+Follow **Return From The Sundered Lands** in your journal to reach the Vault of the Sundering.
+
+1. Speak to Servitor Aleax, Bester and Calatin in order.
+2. Defeat a Weakened Olthoi Grub. Loot its heart and take the security
+   portal to the Hall of Many Partings.
+3. Drag the heart onto Servitor Devlin. Leave two free backpack slots so
+   the three potions fit after the exchange.
+4. Defeat a Newborn Olthoi Worker in the Storage Hall. Loot its Crystalline
+   Eye and give it to Devlin for the Sundering Glyph.
+5. Use the glyph on the Vault of the Sundering portal. Speak to Servitor
+   Exodus inside, then activate the Shard of the Sundering and remain nearby.
+
+The shard plays **The Sundered Lands** from your installed DATs. Press
+Escape to skip the scene. You arrive in the Arwic Outlands with three
+hours to find the Arwic Explorer at 45.7 N, 7.8 W. Speaking to the
+Explorer starts Arwic Obelisk Search. AC2E awards 40 XP for the heart
+and 65 XP at Exodus. Those amounts are reconstructed.
+
+To skip training, follow the west passage, read the Exit Warning Stone,
+use the Warning Skull and enter the Quick Exit. This also leads to Arwic
+and keeps your gear and potions. It removes the active quest item and
+skips the cinematic and Explorer introduction. AC2E uses the recorded
+Human landing for both Empyrean exits. See the
+[DAT and capture review](../../Docs/DAT_COMPATIBILITY_REVIEW.md#empyrean-servitors-and-vault-of-the-sundering).
+
+Existing saved positions take priority. Older or custom packs missing the
+required interactions keep the previous Human Shelter start.
+
+Drudge creation is open on fresh accounts. With the gameplay UI enabled,
+new Drudges start outdoors at level 1 at one of three DAT locations.
+**Champion's Blessing** plays from the player's installed DATs. Escape
+skips it. After an interrupted session, the scene can play again until
+the server receives completion. There is no Shelter quest or training XP.
+Speak to an Explorer to start an outdoor quest. See the
+[Drudge starting points and verification instructions](../../Docs/DAT_COMPATIBILITY_REVIEW.md#drudge-outdoor-start-and-champions-blessing)
+for the Icefire and Legions locations.
+
+The immutable `t4` grant covers the original three races. The `t5` grant
+covers Empyreans and Drudges. Each runs only once. It skips starter
 items already owned, keeps the old training sword and other possessions, and
 leaves a new clothing piece in the bag if its equipment slot is occupied. A full
 bag defers the entire grant instead of saving only part of it. Reconnecting does
@@ -385,8 +430,62 @@ The extra potion/mushroom/Tallow pack remains separate custom training content.
 
 `inventory-starter --account NAME --character-id N --data PATH --game-data PATH`
 uses the same grant while the server is stopped. Back up the store before an
-upgrade; older binaries do not understand the new `t4` record. The source/asset
+upgrade. Older binaries cannot replay the new `t5` record. The source/asset
 and capture limits are recorded in [world evidence](docs/world-evidence.md).
+
+## Explorer quests and Ringways
+
+After the Menhir scene, follow the three-hour journal entry to the
+Explorer for your starting region. If the timer has expired, or you
+skipped training, speak to the Explorer directly.
+
+| Region | Explorer | Ringway stops in order |
+| --- | --- | --- |
+| Arwic | 45.7 N, 7.8 W | North, East, South, Arwic Town |
+| Esper, Legions | 45.5 N, 14.6 W | Northwest, Southwest, Millstone, Northeast |
+| Esper, 7230 | 37.9 N, 19.8 W | Northeast, Northwest, Southwest, Millstone |
+| Lost Wish | 44.0 N, 11.3 E | Northwest, Northeast, Southeast, Kehan |
+
+Use the Ruby, Sapphire and Emerald Obelisks at the first three stops.
+Take the fourth portal back and talk to the same Explorer. The search
+shows intended level 4 and is available at level 1. Finish within 24
+hours for up to 80 XP and three hours of Obelisk Ward. You can repeat a
+search 20 hours after finishing it. When the Explorer introduces the
+Arwic Mines Overseer, find him at 44.0 N, 6.4 W.
+
+### Arwic Mines and Crafting
+
+Loot a Crude Flat Hammer from a Drudge Outcast inside the New Arwic Mines.
+Talk to the Overseer with the hammer in your pack to receive 20 Iron and
+the quest recipe. Craft the short sword, then drag the sword onto the
+Overseer. Keep one spare pack slot for the two rewards. The Overseer
+takes the sword, withdraws the recipe, gives you The Shaper's Guide and an
+Arwic Outlands Glyph, and introduces you to the Miller of Kehan. Speak to
+the Miller at 42.6 N, 11.2 E for 30 XP.
+
+On Legions the Miller hands you a map. On Icefire make the Starter Stone
+Surveyor's Map of Osteth in Craft. Drag the map onto the Miller for a
+portal toward the quarry. Use it near 40.4 N, 11.9 E and gather Stone with
+a Rock Hammer. Give the Miller one Stone, take the Massive Gear to the
+windmill at 46.9 N, 11.5 E and return to her within 24 hours. Meet the
+Esper Warder in Millstone at 37.5 N, 19.9 W within 48 hours for the
+[Camp quest](content/README.md#esper-warder-and-drudge-outcast-camp).
+
+The searches pay 80 XP through character level 14 and the Mines lesson
+pays 150 through level 15. Kehan pays 200 through level 16. The gear resets
+after 20 seconds and you can still collect your reward. Above the listed
+levels AC2E estimates the XP reduction
+from recorded turn-ins. Quest points, items and blessings still apply
+when the experience rounds down to zero.
+
+The Camp hand-in grants Sound Heart and leads to Cragstone, the Corporal,
+the Scout and the Captain. Level 40 players can also start
+[Pumping Iron](content/README.md#pumping-iron) at the Olvidan farm.
+
+For an existing installation, regenerate the prepared world to pick up
+the grounded obelisks and Ferrous Pyreal. Back up the store before upgrading.
+Older binaries cannot replay the `sx6` arrival, `q10` search, `m3` Mines, `w2` windmill, `e2` camp, `wr2` introduction and `pi1` pump records. See the
+[DAT and packet checks](../../Docs/DAT_COMPATIBILITY_REVIEW.md#explorers-and-obelisk-searches).
 
 ## Training merchants, crafting and groups
 
@@ -420,13 +519,13 @@ Use `@group create NAME`, `@group invite PLAYER`, `@group accept PLAYER`,
 `@group decline PLAYER`, `@group dismiss PLAYER`, `@group leave`, and
 `@group disband`. Native requests, invitation dialogs and member snapshots are
 also wired. Groups have at most eight members and invitations expire in 30 seconds.
-Only individual XP/personal rewards are supported. The leader leaving or logging
+Nearby members can share [Warder objectives and reward claims](content/README.md#warder-missions-and-the-esper-vault).
+The leader leaving or logging
 out disbands the session group. Member vitals/location use changed-field native
 updates while online; full roster snapshots are retained for initial state and
 name/level changes. Updates are admitted for every recipient before the sent-state
 cache advances, so a busy connection can retry without silently missing a change;
-`@g MESSAGE` sends group chat. Original native group-chat routing, shared rewards
-and persistent groups are not implemented. Fresh two-client UI acceptance is pending.
+`@g MESSAGE` sends group chat. Original native group-chat routing and persistent groups remain incomplete. Fresh two-client UI acceptance is pending.
 
 Sword auto-attack now sends an attacker-owned combat story and orders its stance
 change before the swing. The story adds no damage hooks; original combat timing

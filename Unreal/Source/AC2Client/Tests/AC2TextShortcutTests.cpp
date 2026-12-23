@@ -10,13 +10,16 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/ScopeExit.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAC2TextShortcutsTest,"AC2.Data.TextShortcuts",
     EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FAC2TextShortcutsTest::RunTest(const FString&)
 {
-    const FString Message=TEXT("/tell Ari, Ready for Dereth? é Ω \"yes\"; [%]");
+    const FString TellBody=TEXT("Ready for Dereth? é Ω \"yes\"; [%]");
+    const FString Message=TEXT("/tell Ari, ")+TellBody;
     const auto Binding=FAC2Shortcut::ForText(Message);
     TestFalse(TEXT("Text is a distinct occupied binding"),Binding.IsEmpty());
     TestTrue(TEXT("Unicode and punctuation survive delimiter-safe storage"),FAC2Shortcut::Decode(Binding.Encode())==Binding);
@@ -148,7 +151,13 @@ bool FAC2TextShortcutsTest::RunTest(const FString&)
         TestEqual(TEXT("Invalid replacement preserves existing binding"),UI->Shortcuts[48].Text,FString(TEXT("/say Hello, Dereth!")));
         TestTrue(TEXT("Invalid creation is not sent as public chat"),Read().IsEmpty());
         UI->SelectShortcutSet(9);UI->ActivateShortcut(9);
-        TestTrue(TEXT("Page ten activates the stored text"),Read().Contains(TEXT("Ari")));
+        TSharedPtr<FJsonObject> Tell;
+        if (TestTrue(TEXT("Page ten sends a single chat command"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Tell)) && Tell)
+        {
+            TestEqual(TEXT("Shortcut sends a private tell"),Tell->GetStringField(TEXT("channel")),FString(TEXT("tell")));
+            TestEqual(TEXT("Saved shortcut retains its recipient"),Tell->GetStringField(TEXT("recipient")),FString(TEXT("Ari")));
+            TestEqual(TEXT("Saved shortcut preserves the literal message"),Tell->GetStringField(TEXT("text")),TellBody);
+        }
         UI->ActivateShortcut(10);TestTrue(TEXT("Padding past binding 100 cannot activate"),Read().IsEmpty());
         UI->SelectShortcutSet(4);Tick();
         const auto Start=Center(TEXT("ShortcutSlot8"));const FVector2D Outside(800,180);Down(Start);

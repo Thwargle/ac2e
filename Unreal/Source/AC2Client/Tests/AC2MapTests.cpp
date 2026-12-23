@@ -66,7 +66,16 @@ bool FAC2MapResourcesTest::RunTest(const FString &)
         AddError(Error);
         return false;
     }
-    TestEqual(TEXT("region's authored map image"), Data.Image, 0x41100004u);
+    FAC2NativeUI UI;
+    if (!UI.Open(Directory, Error))
+    {
+        AddError(Error);
+        return false;
+    }
+    const auto* Navigation = UI.Layouts[0x22000001].Find(TEXT("NavigationField"));
+    if (!TestNotNull(TEXT("native navigation window"), Navigation)) return false;
+    const bool StandaloneMap = Navigation->Parent == 0; // Icefire predates the Legions side panel.
+    TestEqual(TEXT("region's authored map image"), Data.Image, StandaloneMap ? 0x41100000u : 0x41100004u);
     TestEqual(TEXT("all detail tiles"), Data.Tiles.Num(), 95);
     TestTrue(TEXT("native note catalog"), Data.Notes.Num() > 0);
     FAC2AssetLibrary Assets;
@@ -75,8 +84,16 @@ bool FAC2MapResourcesTest::RunTest(const FString &)
         AddError(Error);
         return false;
     }
-    TSet<uint32> Images = {Data.Image, 0x41100000, 0x41006f0e, 0x41006f0f,
-                           0x41006f10, 0x41007bf3, 0x4100a913};
+    TSet<uint32> Images = {Data.Image};
+    const TSet<uint32> ExpectedOverviews = StandaloneMap
+        ? TSet<uint32>{0x4100452f,0x41004530,0x41004531,0x41004532,0x41004533}
+        : TSet<uint32>{0x41006f0e,0x41006f0f,0x41006f10,0x41007bf3,0x4100a913};
+    TSet<uint32> Overviews;
+    for (const auto& Art : UI.Layouts[0x22000005].Art)
+        if (Art.Element == FAC2UILayout::Token(TEXT("OverviewMapClientArea")) && Art.Kind == 3)
+            Overviews.Add(Art.Image);
+    TestTrue(TEXT("native overview states reference all five continent maps"), Overviews.Includes(ExpectedOverviews));
+    Images.Append(Overviews);
     for (const auto &Row : Data.Tiles)
         Images.Add(Row.Image);
     int32 Labeled = 0;
@@ -93,23 +110,20 @@ bool FAC2MapResourcesTest::RunTest(const FString &)
     for (uint32 Id : Images)
         TestNotNull(*FString::Printf(TEXT("DAT map texture %08X"), Id), Assets.Texture(Id));
     TestTrue(TEXT("map note localized labels"), Labeled > 10);
-    TestEqual(TEXT("Native gateway destination label"),Data.PortalLabel(FVector2D(945,1475)),FString(TEXT("Gateway: Cragstone")));
+    // Icefire labels the Arwic gateway group. Legions has a distinct Cragstone marker.
+    TestEqual(TEXT("Native gateway destination label"),
+              Data.PortalLabel(StandaloneMap ? FVector2D(949,1474) : FVector2D(945,1475)),
+              FString(StandaloneMap ? TEXT("Gateways: Kehan, Millstone, Cragstone") : TEXT("Gateway: Cragstone")));
     TestTrue(TEXT("No invented label far from a native gateway"),Data.PortalLabel(FVector2D(1,1)).IsEmpty());
     TestNull(TEXT("out of world cells have no tile"), Data.At(FIntPoint(-1, 0)));
     const auto *Tile = Data.At(FIntPoint(692, 828));
     TestNotNull(TEXT("starter landscape detail map"), Tile);
-    FAC2NativeUI UI;
-    if (!UI.Open(Directory, Error))
-    {
-        AddError(Error);
-        return false;
-    }
     for (FIntPoint Size : {FIntPoint(1024, 768), FIntPoint(1280, 720), FIntPoint(1600, 900)})
     {
         UI.Begin(Size);
         UI.Template(0x22000005, TEXT("RadarField"), FAC2MapUI::RadarPlacement(UI.Layouts[0x22000005], Size),
                     FIntRect(0, 0, Size.X, Size.Y));
-        UI.Root(0x22000001, TEXT("LeftSidePanel"));
+        TestTrue(TEXT("open native map window"), UI.Root(0x22000001, UI.PanelRoot(TEXT("NavigationField"))));
         TestEqual(TEXT("native radar size"), UI.Bounds(TEXT("RadarField")).Size(), FIntPoint(143, 177));
         TestEqual(TEXT("radar anchored to right edge"), UI.Bounds(TEXT("RadarField")).Max.X, Size.X - 6);
         TestEqual(TEXT("map remains pixel accurate on viewport resize"),

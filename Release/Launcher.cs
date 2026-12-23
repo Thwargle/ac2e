@@ -16,6 +16,7 @@ internal sealed class Launcher : Form
     private readonly string home = AppDomain.CurrentDomain.BaseDirectory;
     private readonly string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Thwargle", "AC2Unreal", "Updates");
     private readonly TextBox dat = new TextBox { Dock = DockStyle.Fill, ReadOnly = true };
+    private readonly CheckBox vr = new CheckBox { Text = "Play in VR (OpenXR)", AutoSize = true };
     private readonly CheckBox automatic = new CheckBox { Text = "Automatically download and install updates", AutoSize = true };
     private readonly Label status = new Label { Dock = DockStyle.Fill, AutoEllipsis = true };
     private readonly Button check = new Button { Text = "Check for updates", AutoSize = true };
@@ -28,11 +29,11 @@ internal sealed class Launcher : Form
 
     internal Launcher()
     {
-        Text = "AC2:Unreal"; ClientSize = new Size(540, 255);
+        Text = "AC2:Unreal"; ClientSize = new Size(540, 285);
         AutoScaleMode = AutoScaleMode.Dpi; StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false;
         Font = new Font("Segoe UI", 10);
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 6 };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 2, RowCount = 7 };
         grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var heading = new Label { Text = "AC2:Unreal   " + Installed, Font = new Font(Font.FontFamily, 16), AutoSize = true };
         grid.Controls.Add(heading, 0, 0); grid.SetColumnSpan(heading, 2);
@@ -41,10 +42,11 @@ internal sealed class Launcher : Form
         var browse = new Button { Text = "Browseâ€¦", AutoSize = true };
         browse.Click += delegate { ChooseData(); };
         grid.Controls.Add(browse, 1, 2); grid.Controls.Add(automatic, 0, 3); grid.SetColumnSpan(automatic, 2);
-        grid.Controls.Add(status, 0, 4); grid.SetColumnSpan(status, 2);
+        grid.Controls.Add(vr, 0, 4); grid.SetColumnSpan(vr, 2);
+        grid.Controls.Add(status, 0, 5); grid.SetColumnSpan(status, 2);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
         actions.Controls.Add(play); actions.Controls.Add(check); actions.Controls.Add(cancel);
-        grid.Controls.Add(actions, 0, 5); grid.SetColumnSpan(actions, 2); Controls.Add(grid);
+        grid.Controls.Add(actions, 0, 6); grid.SetColumnSpan(actions, 2); Controls.Add(grid);
         dat.Text = Convert.ToString(Registry.GetValue(Preferences, "DatFolder", ""));
         automatic.Checked = Convert.ToInt32(Registry.GetValue(Preferences, "AutomaticUpdates", 0)) == 1;
         automatic.CheckedChanged += delegate {
@@ -92,7 +94,7 @@ internal sealed class Launcher : Form
         if (dir.EndsWith(":")) dir += @"\.";
         try
         {
-            var info = new ProcessStartInfo(Path.Combine(home, "AC2Unreal", "Binaries", "Win64", "AC2Unreal-Win64-Shipping.exe"), "-SaveToUserDir -AC2DatDir=\"" + dir + "\"") { WorkingDirectory = home, UseShellExecute = false };
+            var info = new ProcessStartInfo(Path.Combine(home, "AC2Unreal", "Binaries", "Win64", "AC2Unreal-Win64-Shipping.exe"), (vr.Checked ? "-vr " : "-nohmd ") + "-SaveToUserDir -AC2DatDir=\"" + dir + "\"") { WorkingDirectory = home, UseShellExecute = false };
             // Launch the game binary directly so the tracked process owns the full play session.
             game = new Process { StartInfo = info, EnableRaisingEvents = true };
             game.Exited += delegate { if (IsHandleCreated) BeginInvoke((Action)delegate { if (game != null) game.Dispose(); game = null; Show(); Activate(); status.Text = "Ready to play."; }); };

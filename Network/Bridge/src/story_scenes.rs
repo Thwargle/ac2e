@@ -65,6 +65,136 @@ impl StoryScenes {
     }
 }
 
+// Icefire renumbered the artwork and localization tables. Bind by scene,
+// frame and caption identity. Only the presentation copy is changed. The
+// original native list above is retained for PlayScenesDone.
+struct Expansion {
+    id: u32,
+    name: u32,
+    count: usize,
+    voices: [u32; 2],
+}
+
+const ESPER: u32 = 0x4000000b;
+const EXPANSIONS: [Expansion; 3] = [
+    Expansion { id: ESPER, name: 0xd41385e2, count: 15, voices: [0x2c000168, 0x2c00018b] },
+    Expansion { id: 0x40000067, name: 0xdebef74e, count: 33, voices: [0x2c00044c, 0x2c000191] },
+    Expansion { id: 0x40000068, name: 0xf016863c, count: 25, voices: [0x2c00044d, 0x2c000192] },
+];
+
+fn expansion_frames<'a>(event: &'a mut Value, spec: &'static Expansion) -> impl Iterator<Item = &'a mut Value> {
+    event["scenes"].as_array_mut().into_iter().flatten()
+        .filter(move |s| s["id"] == spec.id && s["name"]["key"] == spec.name)
+        .filter_map(|s| s["frames"].as_array_mut())
+        .filter(move |frames| frames.len() == spec.count)
+        .flatten()
+}
+
+pub(crate) fn local_artwork(event: &mut Value, data: &ac2_dat::DatDataset) {
+    for spec in &EXPANSIONS {
+        let mut frames = expansion_frames(event, spec).peekable();
+        if frames.peek().is_none() { continue; }
+        let Ok(Some(master)) = data.read_packed(ac2_dat::DatFileKind::Portal, if spec.id == ESPER {0x70001a86} else {0x70001a87}) else { return };
+        let words: Vec<_> = master.chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let Some(start) = words.windows(3).position(|w| w == [0xffff00a3, spec.id, spec.name]) else { continue };
+        let Some(scene) = words.get(start+1..start+10+spec.count*12) else { continue };
+        if scene[8] as usize != spec.count || !(if spec.id == ESPER {scene[2] == 0x25000a57} else {matches!(scene[2], 0x250014be | 0x250018a3)}) { continue; }
+        for frame in frames {
+            let Some(n) = frame["number"].as_u64().filter(|&n| n > 0 && n <= spec.count as u64) else { continue };
+            let offset = 9 + (n as usize - 1) * 12;
+            let local = &scene[offset..offset+12];
+            // Esper begins with a voice and picture but no text. Two later
+            // captions hold the previous picture. Preserve those track masks.
+            let caption = local[11] & 16 != 0;
+            if local[0] == scene[0] && local[1] as u64 == n && local[4] >> 24 == 0x41
+                && frame["tracks"] == local[11] && frame["video"] != 0
+                && (!caption || (frame["text"]["key"] == local[7] && local[8] == scene[2]))
+            {
+                frame["video"] = local[4].into();
+                if spec.voices.contains(&local[6]) && spec.voices.iter().any(|&id| frame["voice"] == id) {
+                    frame["voice"] = local[6].into();
+                }
+                if caption { frame["text"]["table"] = local[8].into(); }
+            }
+        }
+    }
+}
+
+// Some English installs lack the private strings referenced by the main
+// table. Keep native text where present, with short summaries for missing lines.
+pub(crate) fn missing_subtitles(event: &mut Value) {
+    for spec in &EXPANSIONS {
+        for frame in expansion_frames(event, spec) {
+            fallback_caption(&mut frame["text"]);
+        }
+    }
+}
+
+fn fallback_caption(text: &mut Value) {
+    if text["literal"].is_string() || text["resolved"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        return;
+    }
+    let Some(key) = text["key"].as_u64() else { return };
+    let caption = match key {
+        0xc96e8b33 => "After the Sundering, the Gurog and the Lugians kept an uneasy peace for decades.",
+        0xc9688b33 => "At last the truce broke.",
+        0xc96a8b33 => "The Lugians made their stand on the slopes of Linvak Tukal.",
+        0xc9658b33 => "They had beaten such odds before. This time the Gurog were stronger.",
+        0x40bcc81e => "Dark power sustained the Gurog. On the fifth day, they won.",
+        0x40bcca1e => "Blood ran down the mountain.",
+        0x40bccc1e => "The Lugian chanters remember that defeat in song.",
+        0x40bcce1e => "Why did Linvak fall so swiftly? What gave the Gurog their strength?",
+        0x40bcc01e => "Who stood cloaked above the field, laughing at the slaughter?",
+        0xed6888ed | 0xe5fa82b6 => "",
+        0xed6b88ed => "A champion has come to ask for a blessing.",
+        0x64ba69c0 => "You have my blessing.",
+        0x64ba6fc0 => "The stars predict great deeds for you.",
+        0xed6a88ed => "Do you think all Drudges are alike?",
+        0x64bb69c0 => "Each of us has a talent.",
+        0x64bb6fc0 => "Some prefer their teeth.",
+        0x64bb6dc0 => "Some sneak up with a blade.",
+        0x64bb63c0 => "Some prefer fire.",
+        0x64bb61c0 => "Each believes their own way is best.",
+        0xed6d88ed => "Would a Biter take a bite out of a Slinker?",
+        0x64bc69c0 => "Would a Slinker turn a blade on a Burner?",
+        0x64bc6fc0 => "Would a Burner set the whole lot ablaze?",
+        0xed6c88ed => "Certainly!",
+        0x64bd69c0 => "Drudges please themselves.",
+        0x64bd6fc0 => "Even our own rules rarely last.",
+        0x64bd6dc0 => "We answer to nobody.",
+        0x64bd63c0 => "Neither do you.",
+        0xed6f88ed => "Let the world see what a Drudge can do.",
+        0x64be69c0 => "A plank and a nail will do nicely.",
+        0xed6e88ed => "Find something to whack!",
+        0x64bf69c0 => "So say the stars.",
+        0xe5fa82ba => "Darkness gathers over Dereth.",
+        0xe5fa82be => "Few remain to defend the Light.",
+        0x614ca5f9 => "I remember a different world.",
+        0xe5fa82a2 => "A thousand years ago the Empyreans ruled here.",
+        0xe5fa82a6 => "Yalain held dominion over the seas.",
+        0x614ca5e1 => "We defeated the Hopeslayer.",
+        0x794ca5e1 => "After the Undead fell, we believed ourselves invincible.",
+        0xe5fa82aa => "Our emperor ordered us to open a forbidden portal.",
+        0x614ca5ed => "The Olthoi poured through.",
+        0xe5fa82ae => "Even our greatest spells failed us.",
+        0x614ca5e9 => "We lost our heroes, our homes and the Light.",
+        0xe5fa8292 => "Asheron saved a few survivors.",
+        0xe5fa8296 => "His magic divided the world.",
+        0x614ca5d1 => "We fled to the Sundered Lands, leaving the war behind.",
+        0x794ca5d1 => "We were wrong.",
+        0xe94ca5f3 => "We have awakened again.",
+        0x6645c9bd => "Who summoned us to Auberean?",
+        0x6675c9bd => "What awaits us among the ruins?",
+        0xe14ca5f3 => "Asheron might have answered.",
+        0x6e45c9bd => "Asheron might have answered, but he has vanished.",
+        0x6e75c9bd => "Today we call ourselves the Free Yalaini.",
+        0x6e65c9bd => "We choose our own future.",
+        _ => return,
+    };
+    text["resolved"] = caption.into();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -136,10 +136,13 @@ bool FAC2InteractionAudioTest::RunTest(const FString&)
                     Portal.Read(0x28000003, Bytes, Error) && Sounds.Decode(Bytes) && !Sounds.Loops.IsEmpty()))
                 {
                     double Time = 1;
-                    auto AudibleDuringInterval = [&]()
+                    auto AudibleDuringInterval = [&](bool WaitForSignal)
                     {
+                        // The DAT decoder runs on a worker. Always sample the full silence
+                        // interval, but allow a slow cold read to finish on positive checks.
+                        const double Deadline = FPlatformTime::Seconds() + 3.0;
                         bool Heard = false;
-                        for (int32 I = 0; I < 30; ++I)
+                        for (int32 I = 0; I < 30 || (WaitForSignal && !Heard && FPlatformTime::Seconds() < Deadline); ++I)
                         {
                             FPlatformProcess::Sleep(.005f);
                             Audio.Tick(Time);
@@ -152,16 +155,21 @@ bool FAC2InteractionAudioTest::RunTest(const FString&)
                         return Heard;
                     };
                     const uint32 Loop = Audio.PlayWorldLoop(Sounds.Loops[0]);
-                    TestTrue(TEXT("Portal loop reaches world output"), Loop && AudibleDuringInterval());
+                    TestTrue(TEXT("Portal loop reaches world output"), Loop && AudibleDuringInterval(true));
                     Audio.SetStoryPlaying(true);
                     TestEqual(TEXT("World one-shots during a cutscene are discarded"), Audio.Play(0x2a0000ee), 0u);
-                    TestFalse(TEXT("Silent story frames contain no portal PCM"), AudibleDuringInterval());
+                    TestFalse(TEXT("Silent story frames contain no portal PCM"), AudibleDuringInterval(false));
                     TestTrue(TEXT("Read the native presentation layout"), Portal.Read(0x410064fa, Bytes, Error) && Bytes.Num() >= 24);
                     const bool Stock = Bytes.Num() >= 24 && AC2::U32(Bytes.GetData()+16) == 500;
-                    const uint32 Voice = Audio.ChangeStoryTrack(0, Stock ? 0x2c000311 : 0x2c000190, false);
-                    TestTrue(TEXT("The story track has audible PCM"), Voice && AudibleDuringInterval());
+                    const bool Empyrean = FParse::Param(FCommandLine::Get(), TEXT("AC2EmpyreanStory"));
+                    const bool Drudge = FParse::Param(FCommandLine::Get(), TEXT("AC2DrudgeStory"));
+                    const uint32 VoiceId = Drudge ? (Stock ? 0x2c00044d : 0x2c000192) :
+                        Empyrean ? (Stock ? 0x2c00044c : 0x2c000191) : (Stock ? 0x2c000311 : 0x2c000190);
+                    const uint32 Voice = Audio.ChangeStoryTrack(0, VoiceId, false);
+                    TestTrue(TEXT("The story voice started"), Voice != 0);
+                    TestTrue(TEXT("The story track has audible PCM"), AudibleDuringInterval(true));
                     Audio.SetStoryPlaying(false);
-                    TestTrue(TEXT("The same portal loop resumes"), !Audio.Finished(Loop) && AudibleDuringInterval());
+                    TestTrue(TEXT("The same portal loop resumes"), !Audio.Finished(Loop) && AudibleDuringInterval(true));
                     Audio.Stop(Loop);
                 }
             }

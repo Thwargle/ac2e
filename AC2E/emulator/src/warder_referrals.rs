@@ -1,8 +1,10 @@
-//! Immutable `wr1` conversation policy. These are introductions, not substitutes
-//! for the excavation, notebook or potion-raid quests in the same NPC catalogue.
+//! Versioned introductions. Preserve wr1 terms for previously accepted tasks.
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::OnceLock};
 
+pub const CRAGSTONE: u32 = 0x400000cf;
+pub const CORPORAL: u32 = 0x400000d1;
+pub const SCOUT: u32 = 0x400000cc;
 pub const ESPER: u32 = 0x470015c2;
 #[derive(Deserialize)]
 pub struct Profile {
@@ -51,16 +53,26 @@ pub fn speaker(entity:u32)-> &'static str {
     "Warder"
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct State { pub started:u64, pub completed:u64 }
+pub struct State { pub started:u64, pub completed:u64, legacy:bool }
 impl State {
-    pub fn expired(&self,q:&Profile,time:u64)->bool {self.completed==0 && q.limit>0 && time>=self.started.saturating_add(q.limit)}
+    pub fn limit(&self, q:&Profile) -> u64 {
+        if self.legacy && matches!(q.id, CRAGSTONE | CORPORAL) { 0 } else { q.limit }
+    }
+    fn xp(&self, q:&Profile) -> u64 {
+        if self.legacy && q.id == SCOUT { 30 } else { q.xp }
+    }
+    pub fn expired(&self,q:&Profile,time:u64)->bool {
+        self.completed==0 && self.limit(q)>0 && time>=self.started.saturating_add(self.limit(q))
+    }
     fn restartable(&self,q:&Profile,time:u64)->bool {
         self.expired(q,time) || self.completed>0 && time>=self.completed.saturating_add(q.repeat)
     }
     pub fn guidance(&self,q:&Profile,time:u64)->String {
         if self.completed>0 {
             let repeat = if q.repeat % 86400 == 0 { format!("{} days", q.repeat / 86400) } else { format!("{} hours", q.repeat / 3600) };
-            format!("{} complete. Reward: {} experience. You may repeat this introduction after {}.",q.title,q.xp,repeat)
+            let xp = self.xp(q);
+            let reward = if xp > 0 { format!(" You earned {xp} experience.") } else { String::new() };
+            format!("{} complete.{reward} You may repeat this introduction after {}.",q.title,repeat)
         }
         else if self.expired(q,time) {format!("{} expired. Return to {} to accept it again.",q.title,q.giver_name)}
         else {q.direction.clone()}
@@ -71,6 +83,9 @@ pub struct Book(pub BTreeMap<u32,State>);
 pub struct Conversation {pub book:Book,pub rewards:Vec<crate::progression::Command>,pub text:String}
 impl Book {
     pub fn converse(&self,entity:u32,level:u16,camp_complete:bool,time:u64)->io::Result<Conversation> {
+        self.converse_version(entity, level, camp_complete, time, false)
+    }
+    pub(crate) fn converse_version(&self,entity:u32,level:u16,camp_complete:bool,time:u64,legacy:bool)->io::Result<Conversation> {
         let bad=|s|io::Error::other(s);
         if time==0 || level==0 || !supported(entity) {return Err(bad("Invalid Warder conversation."));}
         for (id,s) in &self.0 {
@@ -84,7 +99,7 @@ impl Book {
                 if s.completed==0 && !s.expired(q,time) {
                     s.completed=time;
                     if let Some(welcome) = &q.welcome { text.push(welcome.clone()); }
-                    rewards.extend(crate::quest_points::completion_rewards(q.id, q.xp));
+                    rewards.extend(crate::quest_points::completion_rewards(q.id, s.xp(q)));
                 }
                 text.push(s.guidance(q,time));
             } else if let Some(greeting) = &q.greeting {
@@ -94,8 +109,8 @@ impl Book {
         for q in profiles().iter().filter(|q|q.giver==entity) {
             if level<q.level {text.push(format!("Reach level {} to begin {}.",q.level,q.title));continue;}
             if entity==ESPER && !camp_complete {text.push("Finish Drudge Outcast Camp before accepting the Cragstone introduction.".into());continue;}
-            let s=next.0.entry(q.id).or_insert(State{started:time,completed:0});
-            if s.restartable(q,time){*s=State{started:time,completed:0};}
+            let s=next.0.entry(q.id).or_insert(State{started:time,completed:0,legacy});
+            if s.restartable(q,time){*s=State{started:time,completed:0,legacy};}
             text.push(s.guidance(q,time));
         }
         // Native NPC speech admits one printable paragraph. Journal details
@@ -126,13 +141,27 @@ mod tests {
         assert!(b.converse(ESPER,3,true,99).is_err());
     }
     #[test]
+    fn captured_deadlines_preserve_previously_accepted_terms() {
+        for q in &profiles()[..3] {
+            let current = Book::default().converse(q.giver, 7, true, 100).unwrap().book;
+            assert_eq!(current.0[&q.id].limit(q), 172800);
+            assert!(!current.0[&q.id].expired(q,172899));
+            assert!(current.0[&q.id].expired(q,172900));
+            let renewed = current.converse(q.giver, 7, true, 172900).unwrap().book;
+            assert_eq!(renewed.0[&q.id].started,172900);
+            let old = Book::default().converse_version(q.giver, 7, true, 100, true).unwrap().book;
+            assert_eq!(old.0[&q.id].expired(q,172900),q.id==SCOUT);
+            assert_eq!(old.0[&q.id].xp(q),if q.id==SCOUT {30} else {0});
+        }
+    }
+    #[test]
     fn independent_acceptance_expiry_and_repeat_do_not_pay_twice() {
         let q=&profiles()[2];
         let b=Book::default().converse(q.giver,1,false,100).unwrap().book;
         let r=b.converse(q.recipient,1,false,100+q.limit).unwrap();
         assert!(r.rewards.is_empty());assert_eq!(r.book,b);assert!(r.text.contains("expired"));
         let b=b.converse(q.giver,1,false,100+q.limit).unwrap().book;
-        let r=b.converse(q.recipient,1,false,101+q.limit).unwrap();assert_eq!(r.rewards,crate::quest_points::completion_rewards(q.id,30));
+        let r=b.converse(q.recipient,1,false,101+q.limit).unwrap();assert_eq!(r.rewards,crate::quest_points::completion_rewards(q.id,q.xp));
         let before=r.book.converse(q.giver,1,false,100+q.limit+q.repeat).unwrap();assert_eq!(before.book,r.book);
         let repeat=r.book.converse(q.giver,1,false,101+q.limit+q.repeat).unwrap();
         assert_eq!(repeat.book.0[&q.id].completed,0);assert!(repeat.rewards.is_empty());

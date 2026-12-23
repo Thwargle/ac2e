@@ -3,6 +3,7 @@
 #include "AC2GameMode.h"
 #include "AC2Network.h"
 #include "AC2Portrait.h"
+#include "AC2WorldGrid.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/LightComponent.h"
 #include "Engine/DirectionalLight.h"
@@ -34,14 +35,26 @@ bool FAC2StoryMissileRenderTest::RunTest(const FString&)
     World->SetGameInstance(NewObject<UGameInstance>(GEngine));
     World->GetWorldSettings()->DefaultGameMode=AAC2GameMode::StaticClass();World->SetGameMode(FURL());
     World->InitializeActorsForPlay(FURL());
-    auto* Light=World->SpawnActor<ADirectionalLight>();Light->SetActorRotation(FRotator(-40,70,0));
+    auto* Light=World->SpawnActor<ADirectionalLight>(FVector::ZeroVector,FRotator(-40,70,0));
     Light->GetLightComponent()->SetIntensity(3.f);
     auto* Mode=World->GetAuthGameMode<AAC2GameMode>();Mode->DatDirectory=AC2::ResolveDatDirectory(TEXT(""));
     auto* PC=World->SpawnActor<APlayerController>();auto* Player=World->SpawnActor<AAC2Explorer>();PC->Possess(Player);
+    // A culled shooter has no animation ticks. Stream the actual cell so the
+    // test measures an authored release, not a synthetic wall-clock deadline.
+    const uint32 Cell=0x77b80001;
+    const FVector Origin=AC2::BlockOrigin(Cell>>16)+FVector(8000,8000,200000);
+    Player->SetActorLocation(Origin);
+    FString Error;
+    Mode->Stream=MakeUnique<FAC2WorldStream>();Mode->Stream->Radius=0;
+    TestTrue(TEXT("Open shooter landblock"),Mode->Stream->Open(World,Mode->DatDirectory,Error));
+    const double Deadline=FPlatformTime::Seconds()+20;
+    while(!Mode->CellVisible(Cell) && FPlatformTime::Seconds()<Deadline)
+    {Mode->Stream->Tick(Origin);FPlatformProcess::Sleep(.001f);}
+    TestTrue(TEXT("Shooter receives visible animation ticks"),Mode->CellVisible(Cell));
     struct FState {TUniquePtr<FAC2Network> Net;AAC2Portrait* View=nullptr;double FirstX=0;};
     auto State=MakeShared<FState>();State->Net=MakeUnique<FAC2Network>(Mode);auto& Net=*State->Net;
     auto Add=[&](const TCHAR* Id,const FVector& Location,uint32 Visual){
-        auto O=MakeUnique<FAC2Network::FObject>();O->Placed=true;O->Instance=1;O->Cell=0x77b80001;O->Goal=Location;
+        auto O=MakeUnique<FAC2Network::FObject>();O->Placed=true;O->Instance=1;O->Cell=Cell;O->Goal=Origin+Location;
         auto J=MakeShared<FJsonObject>();J->SetNumberField(TEXT("did"),Visual);Net.ApplyVisual(*O,J,false);
         Net.Objects.Add(Id,MoveTemp(O));
     };
@@ -53,22 +66,24 @@ bool FAC2StoryMissileRenderTest::RunTest(const FString&)
     TestTrue(TEXT("Native throw starts"),Shooter->PlayBehavior(0x410000e2,0x41000010));
     const auto Hooks=Shooter->StoryHookDelays(0x410000e2);
     TestTrue(TEXT("Native throw exposes a release hook within its animation"),Hooks.Num()>0&&Hooks[0]>.1f&&Hooks[0]<Shooter->BehaviorDuration(0x410000e2));
-    auto Story=MakeShared<FJsonObject>();Story->SetStringField(TEXT("event"),TEXT("story_missiles"));
+    auto Story=MakeShared<FJsonObject>();Story->SetStringField(TEXT("event"),TEXT("story_hooks"));
     Story->SetStringField(TEXT("id"),TEXT("shooter"));Story->SetStringField(TEXT("attacker"),TEXT("shooter"));
     Story->SetNumberField(TEXT("instance"),1);Story->SetNumberField(TEXT("skill"),0x316);Story->SetNumberField(TEXT("behavior"),0x410000e2);
     auto Hook=MakeShared<FJsonObject>();Hook->SetNumberField(TEXT("kind"),3);Hook->SetNumberField(TEXT("attack_hook"),0);
     Hook->SetNumberField(TEXT("anim_hook"),1);Hook->SetStringField(TEXT("target"),TEXT("target"));
     Story->SetArrayField(TEXT("hooks"),{MakeShared<FJsonValueObject>(Hook)});Net.Handle(Story);
-    TestTrue(TEXT("Native story queues its release"),Net.StoryMissiles.Num()==1);
+    TestTrue(TEXT("Native story queues its release"),Net.StoryHooks.Num()==1);
     if(Hooks.Num()){
-        Net.Tick(Hooks[0]-.01f);TestEqual(TEXT("No missile before native release"),Net.NextLocalMissile,uint64(0));
+        float Remaining=Hooks[0]-.01f;
+        while(Remaining>0){const float Step=FMath::Min(.05f,Remaining);Net.Tick(Step);Remaining-=Step;}
+        TestEqual(TEXT("No missile before native release"),Net.NextLocalMissile,uint64(0));
         Net.Tick(.02f);
     }
     State->View=World->SpawnActor<AAC2Portrait>();auto* View=State->View;
     View->Image=NewObject<UTextureRenderTarget2D>(View);View->Image->InitCustomFormat(960,320,PF_FloatRGBA,true);
     View->Capture->TextureTarget=View->Image;View->Capture->bCaptureEveryFrame=false;View->Capture->bCaptureOnMovement=false;
     View->Capture->ProjectionType=ECameraProjectionMode::Orthographic;View->Capture->OrthoWidth=2400;
-    const FVector Focus(1000,0,100),Camera(1000,-3000,100);
+    const FVector Focus=Origin+FVector(1000,0,100),Camera=Origin+FVector(1000,-3000,100);
     View->Capture->SetWorldLocationAndRotation(Camera,(Focus-Camera).Rotation());
     if(auto O=Net.Objects.Find(TEXT("story:1"));TestTrue(TEXT("Release creates a separate world projectile"),O&&(*O)->Actor.IsValid()))
         View->Capture->ShowOnlyActors.Add((*O)->Actor.Get());
@@ -100,7 +115,8 @@ bool FAC2StoryMissileRenderTest::RunTest(const FString&)
             TestTrue(TEXT("Save projectile flight frame"),FFileHelper::SaveArrayToFile(PNG,*(Output/FString::Printf(TEXT("frame-%d.png"),Frame))));return true;
         }));
     }
-    ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([State,World](){
+    ADD_LATENT_AUTOMATION_COMMAND(FFunctionLatentCommand([State,World,Mode](){
+        Mode->Stream.Reset();
         State->Net.Reset();World->DestroyWorld(false);GEngine->DestroyWorldContext(World);return true;
     }));return true;
 }

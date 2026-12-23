@@ -60,6 +60,7 @@ int32 SAC2GameUI::PackStart() const {return ModeHasNetwork?Mode->Network->PackSt
 int32 SAC2GameUI::PackCount() const {return ModeHasNetwork?Mode->Network->PackSizes[Pack]:(Pack==0?42:12);}
 void SAC2GameUI::Construct(const FArguments &Args)
 {
+    VRPresentation=Args._VR;
     Mode = Args._Mode;
     Frontend=Args._Frontend; OnClose=Args._OnClose; ShowOptions=Frontend;
     Assets = MakeUnique<FAC2AssetLibrary>();
@@ -73,10 +74,10 @@ void SAC2GameUI::Construct(const FArguments &Args)
     for(const TCHAR* Name:{TEXT("ExternalContainerField"),TEXT("LeftSidePanel"),TEXT("RightSidePanel"),TEXT("InventoryField"),TEXT("SkillField"),TEXT("QuestField"),TEXT("SocialField"),TEXT("ExaminationField"),TEXT("OptionField"),TEXT("ChatWindow1"),TEXT("StatusbarField"),TEXT("ToolbarField"),TEXT("ShortcutField"),TEXT("Shop")})
     {
         FVector2D Offset;
-        if(GConfig->GetVector2D(TEXT("AC2.Windows"),Name,Offset,GGameUserSettingsIni) && !Offset.ContainsNaN())
+        if(GConfig->GetVector2D(WindowPositions(),Name,Offset,GGameUserSettingsIni) && !Offset.ContainsNaN())
             Native.RootOffsets.Add(Token(Name),FIntPoint(FMath::RoundToInt(Offset.X),FMath::RoundToInt(Offset.Y)));
         FVector2D Dimensions;
-        if(GConfig->GetVector2D(TEXT("AC2.WindowSizes"),Name,Dimensions,GGameUserSettingsIni) && !Dimensions.ContainsNaN() && Dimensions.X>0 && Dimensions.Y>0)
+        if(GConfig->GetVector2D(WindowSizes(),Name,Dimensions,GGameUserSettingsIni) && !Dimensions.ContainsNaN() && Dimensions.X>0 && Dimensions.Y>0)
             Native.RootSizes.Add(Token(Name),FIntPoint(FMath::RoundToInt(Dimensions.X),FMath::RoundToInt(Dimensions.Y)));
     }
     for(const TCHAR* Field:{TEXT("InventoryField"),TEXT("SkillField"),TEXT("QuestField"),TEXT("SocialField"),TEXT("ExaminationField"),TEXT("OptionField")})
@@ -98,8 +99,8 @@ void SAC2GameUI::Construct(const FArguments &Args)
                 Values.Add(FParse::HexNumber(*Key),FIntPoint(FMath::RoundToInt(Value.X),FMath::RoundToInt(Value.Y)));
         }
     };
-    LoadWindowGeometry(TEXT("AC2.Windows"),Native.RootOffsets,false);
-    LoadWindowGeometry(TEXT("AC2.WindowSizes"),Native.RootSizes,true);
+    LoadWindowGeometry(WindowPositions(),Native.RootOffsets,false);
+    LoadWindowGeometry(WindowSizes(),Native.RootSizes,true);
     // The Social root carries stretch anchors from the docked HUD. Start a detached
     // window at the DAT frame size while retaining the player's saved dimensions.
     Native.RootSizes.FindOrAdd(Token(TEXT("SocialField")),FIntPoint(256,414));
@@ -107,6 +108,7 @@ void SAC2GameUI::Construct(const FArguments &Args)
     FVector2D SavedFps;
     if(GConfig->GetVector2D(TEXT("AC2.HUD"),TEXT("FPSPosition"),SavedFps,GGameUserSettingsIni) && !SavedFps.ContainsNaN())
         FpsPosition=SavedFps;
+    MapUI.PlacementSection=WindowPositions();
     if (!MapUI.Open(Mode->DatDirectory, Error))
         UE_LOG(LogTemp, Error, TEXT("Native maps: %s"), *Error);
     MapUI.OnCoordinatesChanged=[this](bool Show){SetRadarCoordinates(Show);};
@@ -411,6 +413,7 @@ void SAC2GameUI::Rebuild()
         Show(*(FString(Name) + TEXT("_Durability")), false);
     Show(TEXT("InventoryField"), ShowInventory);
     Show(TEXT("SkillField"),ShowSkills);Show(TEXT("QuestField"),ShowQuests);PrepareSocial();
+    PrepareJournal();
     // Native panel_page tabs propagate open/closed to their DAT border pieces.
     const uint32 QuestTabs[]={0x715bdff7,0x70859237,0x92e39d2f};
     const TCHAR* SkillTabs[]={TEXT("MeleeButton"),TEXT("MissileButton"),TEXT("MagicButton"),TEXT("NoncombatButton"),TEXT("CraftTab")};
@@ -667,7 +670,12 @@ void SAC2GameUI::Rebuild()
         else if(Inspecting)
         {
             if(Net->ExaminationId==InspectedObject && Net->ExaminationError.IsEmpty())
+            {
                 Examination=Net->ExaminationRows;
+                const auto Now=Net->ServerTime();
+                if(Now.IsSet())for(auto& Row:Examination)
+                    if(Row.CountdownEnd>=0)Row.Text=Native.Countdown(Row.CountdownEnd-Now.GetValue());
+            }
             if(Examination.IsEmpty())
             {
                 Lines.Add(Net->ObjectName(InspectedObject));
@@ -956,8 +964,8 @@ void SAC2GameUI::EndWindowResize()
     if(!ResizeWindow)return;
     if(ResizeWindow==Token(TEXT("ShortcutField")))SaveShortcuts();
     if(ResizeWindow!=Token(TEXT("ShortcutField"))){
-        GConfig->SetVector2D(TEXT("AC2.WindowSizes"),*FString::Printf(TEXT("%08X"),ResizeWindow),FVector2D(Native.RootSizes.FindRef(ResizeWindow)),GGameUserSettingsIni);
-        GConfig->SetVector2D(TEXT("AC2.Windows"),*FString::Printf(TEXT("%08X"),ResizeWindow),FVector2D(Native.RootOffsets.FindRef(ResizeWindow)),GGameUserSettingsIni);
+        GConfig->SetVector2D(WindowSizes(),*FString::Printf(TEXT("%08X"),ResizeWindow),FVector2D(Native.RootSizes.FindRef(ResizeWindow)),GGameUserSettingsIni);
+        GConfig->SetVector2D(WindowPositions(),*FString::Printf(TEXT("%08X"),ResizeWindow),FVector2D(Native.RootOffsets.FindRef(ResizeWindow)),GGameUserSettingsIni);
         GConfig->Flush(false,GGameUserSettingsIni);
     }
     ResizeWindow=0;ResizeEdges=0;
@@ -1007,7 +1015,7 @@ void SAC2GameUI::UpdateWindowDrag()
 void SAC2GameUI::EndWindowDrag()
 {
     if(!DragWindow)return;
-    GConfig->SetVector2D(TEXT("AC2.Windows"),*FString::Printf(TEXT("%08X"),DragWindow),FVector2D(Native.RootOffsets.FindRef(DragWindow)),GGameUserSettingsIni);
+    GConfig->SetVector2D(WindowPositions(),*FString::Printf(TEXT("%08X"),DragWindow),FVector2D(Native.RootOffsets.FindRef(DragWindow)),GGameUserSettingsIni);
     GConfig->Flush(false,GGameUserSettingsIni);DragWindow=0;
 }
 void SAC2GameUI::DragPack(float Y)
@@ -1403,10 +1411,13 @@ FReply SAC2GameUI::OnMouseButtonUp(const FGeometry &G, const FPointerEvent &E)
                     // position, not the selected object or a throttled hover.
                     FString Recipient = WorldNameAt(Mouse);
                     auto* PC=Controller(Mode);FVector Origin,Direction;
-                    const bool RayValid=PC && PC->DeprojectScreenPositionToWorld(Mouse.X,Mouse.Y,Origin,Direction);
+                    const bool RayValid=VRPresentation ? VRReleaseRay.IsSet() :
+                        PC && PC->DeprojectScreenPositionToWorld(Mouse.X,Mouse.Y,Origin,Direction);
+                    if(VRReleaseRay){Origin=VRReleaseRay->Key;Direction=VRReleaseRay->Value;}
                     if(Recipient.IsEmpty() && RayValid)Recipient=Mode->Network->WorldTargetAtRay(Origin,Direction);
                     if(!Recipient.IsEmpty())Mode->Network->GiveItem(Index,Recipient);
-                    else if(RayValid)Mode->Network->DropItem(Index);
+                    else if(RayValid && !VRPresentation)Mode->Network->DropItem(Index);
+                    else if(VRPresentation)Mode->Notice=TEXT("No recipient in reach. Item kept.");
                 }
             }
             DragItem.Reset();PressedAction=NAME_None;Native.Pressed=0;

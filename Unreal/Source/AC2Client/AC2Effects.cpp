@@ -621,7 +621,8 @@ void FAC2Effects::Update(const FVector &Camera, const FVector &Right, const FVec
         Step(Quantum, Wind);
         Remaining -= Quantum;
     }
-    if (!Sheltered && Rain>.4f)
+    // LScapeRender::UpdateRain scales the segment count across the full [0,1] range.
+    if (!Sheltered && Rain > 0.f)
     {
         Emit += FMath::Clamp(Rain, 0.f, 1.f) * 500 * Dt;
         int32 N = FMath::Min(int32(Emit), 32);
@@ -630,7 +631,7 @@ void FAC2Effects::Update(const FVector &Camera, const FVector &Right, const FVec
         {
             FParticle P;
             P.P = Camera + FVector(Random.FRandRange(-1200, 1200), Random.FRandRange(-1200, 1200),
-                                   Random.FRandRange(500, 1300));
+                                   Random.FRandRange(500, RainCeilingCm));
             P.V = Wind * 100 + FVector(0, 0, -1500);
             P.Rain = true;
             P.Width = 1.2f;

@@ -80,10 +80,14 @@ fn regional_wilderness_is_grounded_separated_and_uses_real_combat_and_loot() {
     let mut dat=Dat::open(Path::new(&data).join("portal.dat")).unwrap();
     let mut metadata=BTreeMap::new();
     let mut loot=Loot::default();loot.catalog=Catalog::load(&mut dat,&mut metadata).unwrap();
-    loot.seed_for_test(947).unwrap();
     for entity in entities {
+        // Each species has a stable stream independent of changes to earlier
+        // tables. Henchmen have 23 empty observations in 26. With 24 draws
+        // even a correct table can easily produce only misses.
+        loot.seed_for_test(947 + u64::from(entity)).unwrap();
         let mut count=0;let mut variants=BTreeSet::new();
-        for n in 0..24 {
+        for n in 0..256 {
+            if n >= 24 && count > 0 && variants.len() > 1 {break;}
             loot.add(21,7,n,entity,ai[&entity]);
             let reward=loot.get(21,7,n).unwrap();
             count+=reward.items.len();

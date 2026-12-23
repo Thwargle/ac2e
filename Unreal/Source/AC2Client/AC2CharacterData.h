@@ -61,6 +61,7 @@ class FAC2CharacterCatalog
     void LoadNetworkItem(const FString& Directory, uint32 Id);
     bool DecodeMatrix(TConstArrayView<uint8> Bytes);
     const FAC2AvatarChoice *Avatar(uint32 Race, uint32 Sex) const;
+    TMap<uint32, uint32> SliderControllers;
     TArray<FAC2AvatarChoice> Avatars;
     TMap<uint32, TArray<uint32>> Starters;
     TMap<uint32, FAC2ItemDefinition> Items;

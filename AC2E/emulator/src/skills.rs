@@ -9,12 +9,20 @@ pub const CANCEL_UNTRAIN: u32 = 0x82140001;
 pub const RAISE: u32 = 0x8214000c;
 pub const USE: u32 = 0x8204000b;
 pub const LIFESTONE_RECALL: u32 = 0x343;
+pub const SHARED_RESET_SECONDS: f32 = 30.;
+
+// 8214000d SkillInfo updates paired with the same TIME[12f] timestamp in
+// retail captures. This list affects recovery only, never travel eligibility.
+pub fn starts_shared_reset(skill: u32) -> bool {
+    matches!(skill, LIFESTONE_RECALL | 0x366..=0x368 | 0x39d..=0x39f | 0x3e7 | 0x415)
+}
 pub const TRAINING_ATTACK: u32 = 0xb0;
-/// Races with a supported body and skill tree (Human 1, Lugian 2, Tumerok 4).
+/// Races with a supported body and skill tree.
 fn playable(race: u32) -> bool {
     matches!(
         race,
         crate::appearance::HUMAN | crate::appearance::LUGIAN | crate::appearance::TUMEROK
+            | crate::appearance::DRUDGE | crate::appearance::EMPYREAN
     )
 }
 fn eligible_race(id: u32, definition_race: u32, race: u32) -> bool {
@@ -183,7 +191,7 @@ impl Catalog {
                 || id > 65535
                 || definition.record >> 24 != 0x70
                 || hex(8)? >> 24 != 0x6f
-                || definition.race > 7
+                || (definition.race > 7 && !playable(definition.race))
                 || definition.level == 0
                 || definition.level > 150
                 || definition.credits > 1000
@@ -235,12 +243,11 @@ impl Book {
         }
         self.with_development_skill(TRAINING_ATTACK, 1, state, race)
     }
-    /// The race's three basic attacks (level 1, no credits, never untrained),
-    /// as the 2012 server granted at creation. Idempotent.
+    /// Grant each of this race's level-one, zero-credit basic attacks once.
     pub fn with_starter_skills(&self, state: &Progression, race: u32, sex: u32) -> Result<Self, SkillError> {
         let body = crate::appearance::body(race, sex).ok_or(SkillError::UnsupportedProfile)?;
         let mut next = self.clone();
-        for skill in body.starters {
+        for &skill in body.starters {
             if !next.entries.contains_key(&skill) {
                 next = next.with_development_skill(skill, race, state, race)?;
             }
@@ -342,8 +349,14 @@ impl Book {
         if !started.is_finite() || started < 0.0 { return; }
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.reset_started = Some(started.to_bits());
-            self.shared_reset = entry.reset_started;
+            if starts_shared_reset(id) { self.shared_reset = entry.reset_started; }
         }
+    }
+    pub fn shared_remaining(&self, id: u32, now: f64) -> f64 {
+        // ActiveSkill 022c00da tests field 70 bit 40000. Only these six
+        // automatic attacks have the bit in either release.
+        if matches!(id, 0x5c2..=0x5c7) { return 0.; }
+        self.shared_reset().map_or(0., |t| (t + f64::from(SHARED_RESET_SECONDS) - now).max(0.))
     }
     pub fn shared_reset(&self) -> Option<f64> { self.shared_reset.map(f64::from_bits) }
     pub fn untraining_id(&self)->u32 {self.untraining.map_or(0,|(id,_)|id)}

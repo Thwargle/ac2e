@@ -6,7 +6,8 @@ struct FAC2LandscapeDefs
     float CellSize = 0;
     uint32 CellsPerBlock = 0;
     uint32 Subdivisions = 0;
-    uint32 TerrainMask = 0;
+    uint32 TerrainMask = 0, RoadOffset = 0, RoadMask = 0;
+    float RoadWidth = 0;
     TArray<float> Heights;
     bool Decode(TConstArrayView<uint8> Bytes, FString &Error);
     float BlockSize() const
@@ -24,6 +25,11 @@ struct FAC2LandBlock
     TArray<uint32> CellInfo;
     bool Decode(uint32 ExpectedId, TConstArrayView<uint8> Bytes, FString &Error);
 };
+
+// Local coordinates in metres. The road footprint can cross an unmarked
+// corner's quadrant, so coverage is independent of the nearest material.
+bool AC2OnRoad(const FAC2LandscapeDefs& Defs, const FAC2LandBlock& Land, double X, double Y);
+uint32 AC2PhysicsTerrain(uint32 Material, TConstArrayView<uint8> Bytes);
 
 struct FAC2TerrainMesh
 {

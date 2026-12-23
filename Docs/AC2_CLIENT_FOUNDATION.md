@@ -480,10 +480,12 @@ delayed to 120 m. The five-block audit checks every generated frill material use
 the masked pass. Existing particle and scenery transparency remains separate.
 The launcher creates the twelfth shader template and records template version 3.
 
-Drudge (1F000036), Shreth (1F00061B), Reedshark (1F0004A9), Beetle (1F000031) and
+Drudge (1F000036), Shreth (1F0001F0), Reedshark (1F000030), Beetle (1F000031) and
 Banderling (1F000075) are available through named `AC2Spawn` console commands.
-The former R shortcut and F2 test panel have since been removed. Their IDs come from the native NPC templates' PhysObj property
-chains, recorded in AC2CreatureCatalog.h. Outdoor travel attempts all five and
+The former R shortcut and F2 test panel have since been removed. The Legions
+Shreth and Reedshark variants 1F00061B and 1F0004A9 point to unrelated static
+objects on Icefire. AC2CreatureCatalog.h uses their shared parent visuals for
+these previews. Outdoor travel in the test scene attempts all five and
 interior travel attempts the first three. Body bounds determine capsule dimensions
 and foot offset, then the existing safe-floor search validates placement.
 These creatures use native skeletons, skinning and idle clips. Their movement is

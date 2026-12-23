@@ -1,0 +1,13 @@
+pyrealium-creature-combat-v3
+# Native inherited Veld Carenzi fields. Absent weapon time stays 0 (runtime default).
+# entity health damage interval_ms armor xp level variance attack defense perception homesick damage_type max_vigor
+4700448b	540	101	0	10	178	21	0.175	340	261	0.0	60.0	1	540
+# Moarsman Deacon and Sentient Master Swarm, stock 7230.
+470045ff	1300	211	0	22	2250	35	0.24	649	454	26.0	0	1	1300
+47004614	1100	174	0	15	820	29	0.175	564	395	30.0	50.0	1	1100
+# Burun Scout and the hostile Shi Kahuawa, stock 7230.
+470045fd	1400	201	0	21	2150	32	0.2	599	419	30.0	50.0	3	1400
+470046a9	1500	200	0	25	0	30	0.2	605	424	30.0	0	0	1500
+470046e2	1600	218	0	25	3250	34	0.2	666	466	40.0	0	4	1600
+# Slithis Life Sapper
+470046e9	11000	295	0	125	40500	39	0.175	733	564	40.0	60.0	2	11000

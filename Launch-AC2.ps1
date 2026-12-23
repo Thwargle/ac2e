@@ -9,6 +9,9 @@ param(
     [string]$EngineRoot = 'C:/Program Files/Epic Games/UE_5.9',
     [switch]$SkipBuild,
     [switch]$Dx11,
+    [switch]$VR,
+    [switch]$VRPreview,
+    [switch]$VRSmoke,
     [switch]$Smoke,
     [switch]$UISmoke,
     [switch]$PortraitSmoke,
@@ -29,6 +32,9 @@ param(
     [switch]$NetworkSmoke
 )
 $ErrorActionPreference = 'Stop'
+if ($VRSmoke) { $ControllerSmoke = $true; $VRPreview = $true }
+if ($VR -and $VRPreview) { throw 'Choose -VR for OpenXR or -VRPreview for a monitor.' }
+if (($VR -or $VRPreview) -and $Mode -ne 'Play') { throw 'VR is available in Play mode.' }
 if($DirectLogin -and ($AccountUrl -or $Credential)){throw 'Direct login takes the password in the client. Omit AccountUrl and Credential.'}
 if ($PortraitSmoke) { $UISmoke = $true }
 if ($AvatarPickingSmoke) { $UISmoke = $true }
@@ -127,7 +133,9 @@ if($DirectLogin){$launchArgs+='-AC2DirectLogin'}
 if($Protocol){$launchArgs+="-AC2Protocol=$Protocol"}
 if ($Mode -eq 'Play') {
     $launchArgs += '-game'
-    if ($Smoke -or $UISmoke -or $MapSmoke -or $EnvironmentSmoke -or $ControllerSmoke -or $LoginSmoke -or $NetworkSmoke) {
+    if ($VR) { $launchArgs += '-vr' } else { $launchArgs += '-nohmd' }
+    if ($VRPreview) { $launchArgs += '-AC2VRPreview' }
+    if ($VR -or $VRPreview -or $Smoke -or $UISmoke -or $MapSmoke -or $EnvironmentSmoke -or $ControllerSmoke -or $LoginSmoke -or $NetworkSmoke) {
         $launchArgs += @('-windowed', '-ResX=1600', '-ResY=900')
     } else {
         $launchArgs += '-fullscreen'
@@ -170,6 +178,10 @@ if($NetworkSmoke -or $LoginSmoke){
 if($ControllerSmoke){
     if($Smoke -or $UISmoke -or $MapSmoke -or $NetworkSmoke -or $Online){throw '-ControllerSmoke requires a separate offline run.'}
     $smokeReport=Join-Path $PSScriptRoot 'Unreal/Saved/Diagnostics/AC2Controller-smoke.txt'
+    if ($VRSmoke) {
+        $smokeReport=Join-Path $PSScriptRoot 'Unreal/Saved/Diagnostics/AC2VR-smoke.txt'
+        $launchArgs+=@('-AC2VRSmoke',('-AC2SmokeReport="'+$smokeReport+'"'))
+    }
     if(Test-Path -LiteralPath $smokeReport){Remove-Item -LiteralPath $smokeReport}
     # The smoke clicks fixed HUD controls and tests default input. Isolate saved layouts and bindings.
     $controllerSettings = if ($env:AC2_SMOKE_USER_SETTINGS) { $env:AC2_SMOKE_USER_SETTINGS } else { Join-Path $env:TEMP ('AC2Controller-' + [guid]::NewGuid().ToString('N') + '.ini') }
@@ -200,7 +212,8 @@ if ($Smoke -or $UISmoke -or $NetworkSmoke -or $LoginSmoke -or $MapSmoke -or $Con
     if (!(Test-Path -LiteralPath $smokeReport) -or (Get-Content -LiteralPath $smokeReport -Raw).Trim() -ne 'PASS') {
         throw 'AC2 exited without completing the render smoke test. See Unreal/Saved/Logs.'
     }
-    if($ControllerSmoke){Write-Output 'AC2 frontend/controller smoke passed. Screenshots: Unreal/Saved/Screenshots/AC2Controller-*.'}
+    if($VRSmoke){Write-Output 'AC2 VR preview passed. See Unreal/Saved/Diagnostics/VR.'}
+    elseif($ControllerSmoke){Write-Output 'AC2 frontend/controller smoke passed. Screenshots: Unreal/Saved/Screenshots/AC2Controller-*.'}
     elseif ($EnvironmentSmoke) { Write-Output 'AC2 environment smoke passed: sign faces, Menhir material, native foliage, distant terrain and Arwic DAT building placement. Screenshots: Unreal/Saved/Screenshots/AC2Environment-*.' }
     elseif($LoginSmoke -and $env:AC2_SELECTION_SMOKE -eq '1'){Write-Output 'AC2 character selection smoke passed. See the fixture report for registration or selection/entry checks.'}
     elseif($NetworkSmoke -and $env:AC2_FOLIAGE_SMOKE -eq '1'){Write-Output 'AC2 connected foliage smoke passed: authored empty blocks, native grass batches, highres textures and server map travel.'}

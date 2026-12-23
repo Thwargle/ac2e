@@ -1,9 +1,11 @@
-"""Native UDP Flame Bolt casting against Legions DATs and disposable characters.
+"""Native UDP Flame Bolt casting against Legions or Icefire DATs and disposable characters.
 
 Verifies trained skill routing, weapon checks, remote story/FX, burn ticks,
 and protected targets. Fixture positions are test data, not retail.
 """
+import argparse
 import json
+import math
 import os
 import subprocess
 import time
@@ -13,6 +15,10 @@ from test_gameplay import until
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--later', action='store_true')
+    parser.add_argument('--client-data', default=str(DAT_DIRECTORY))
+    args = parser.parse_args()
     directory = ROOT / 'Saved/AC2NetworkTests' / ('active-skills-' + uuid.uuid4().hex)
     directory.mkdir(parents=True)
     content = prepare_test_content(directory)
@@ -32,7 +38,7 @@ def main():
     process = subprocess.Popen([str(SERVER), 'serve', '--bind', '127.0.0.1:19520',
         '--account', 'local', '--data', str(directory / 'world'), '--game-data', str(DAT_DIRECTORY),
         '--content', str(content), '--initialize-ui', 'true', '--lifestones', 'false', '--portals', 'false', '--seconds', '100'],
-        stdout=log, stderr=log, env=dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='1'),
+        stdout=log, stderr=log, env=dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='0' if args.later else '1'),
         creationflags=0x08000000)
     peers = []
     try:
@@ -40,7 +46,9 @@ def main():
         assert process.poll() is None, (directory / 'server.log').read_text()
         for name in ['Flame Tester', 'Flame Observer']:
             p = Peer(); peers.append(p)
-            p.send('connect', host='127.0.0.1', port=19520, account='local'); p.wait('characters')
+            p.send('connect', host='127.0.0.1', port=19520, account='local',
+                   version='7230' if args.later else '7148', dat_directory=args.client_data)
+            p.wait('characters')
             p.send('create', name=name, start_area=0, race=1, sex=4096, physical=[[1, 1], [2, 1]])
             p.id = p.wait('created')['character']['id']
             p.send('enter', id=p.id); p.wait('player')
@@ -79,8 +87,9 @@ def main():
             requested = until(hero, mark, 'skill_requested', lambda e: e['skill'] == 0x59)
             reset = until(hero, mark, 'skills', lambda e: any(s['id'] == 0x59 and s.get('reset_started', -1) >= 0 for s in e['items']))
             started = next(s['reset_started'] for s in reset['items'] if s['id'] == 0x59)
-            shared = until(hero, mark, 'quality', lambda e: e['table'] == 8 and e['key'] == 0x12f)
-            assert shared['value'] == started
+            assert started >= 0
+            assert not any(e['event']=='quality' and e['table']==8 and e['key']==0x12f
+                           for e in hero.events[mark:])
             story = until(hero, mark, 'story', lambda e: e['id'] == hero.id and e.get('request') == requested['request'])
             assert story['skill'] == 0x59 and story['animated']
             assert not any(e['event'] == 'skill_finished' and e['request'] == requested['request'] for e in hero.events[mark:])
@@ -90,14 +99,15 @@ def main():
             until(observer, remote, 'fx', lambda e: e['id'] == hero.id and e['fx'] == 0x410004a9)
             projectile = until(observer, remote, 'object', lambda e: e.get('entity') == 0x47000d04)
             missile = until(observer, remote, 'missile', lambda e: e['id'] == projectile['id'])
-            assert missile['target'] == ids[1] and any(abs(v) > .01 for v in missile['velocity']), missile
-            until(observer, remote, 'fx', lambda e: e['id'] == ids[1] and e['fx'] == 0x41000241)
+            assert missile['target'] == ids[1] and abs(math.hypot(*missile['velocity']) - 20.) < .01, missile
             try:
                 until(hero, mark, 'hit', lambda e: e['id'] == ids[1] and e['damage'] > 0, timeout=2)
                 break
             except AssertionError:
                 if attempt == 4:
                     raise
+        # A miss completes the attack without applying impact FX.
+        until(observer, remote, 'fx', lambda e: e['id'] == ids[1] and e['fx'] == 0x41000241)
         time.sleep(2.2)
         hits = [e for e in hero.events[mark:] if e.get('event') == 'hit' and e['id'] == ids[1]]
         assert len(hits) >= 3, hits  # one impact plus at least two burn ticks

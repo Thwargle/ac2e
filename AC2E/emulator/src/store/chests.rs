@@ -35,7 +35,8 @@ fn check_deposit(saved: &Character, item: &Item) -> io::Result<()> {
     if matches!(
         item.definition,
         crate::warder_notebook::NOTEBOOK | crate::esper_camp::BONE
-    ) || saved
+        | crate::pumping_iron::BROKEN | crate::pumping_iron::REPAIRED | crate::pumping_iron::FERROUS
+    ) || crate::warder_missions::protected(item.definition) || crate::sundering::quest_item(item.definition) || saved
         .professions
         .1
         .jobs

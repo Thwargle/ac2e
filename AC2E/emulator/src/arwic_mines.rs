@@ -129,9 +129,9 @@ impl State {
         if (1..=4).contains(&self.phase) {
             content().phases[(self.phase - 1) as usize].clone()
         } else if self.phase == 5 {
-            "Lesson complete. You received 150 experience, an Arwic Outlands Glyph and The Shaper's Guide. You may repeat this lesson after 20 hours.".into()
+            "Lesson complete. You received an Arwic Outlands Glyph and The Shaper's Guide. Speak to the Miller of Kehan at 42.6N, 11.2E. You may repeat this lesson after 20 hours.".into()
         } else {
-            "Speak to the Arwic Mines Overseer in Arwic (44.0N, 6.1W).".into()
+            "Speak to the Arwic Mines Overseer in Arwic (44.0N, 6.4W).".into()
         }
     }
     pub fn allowed(&self, recipe: u32) -> bool {
@@ -179,6 +179,14 @@ pub struct Plan {
     pub rewards: Vec<crate::progression::Command>,
     pub quests: Book,
 }
+/// m3: the sword, recipe entitlement, rewards and Miller referral change
+/// together. Do not retroactively apply this policy to m1/m2 journal rows.
+pub(crate) fn current_plan(
+    book: &Book, bag: &Inventory, level: u16, action: Action, first: u64, time: u64,
+) -> io::Result<Plan> {
+    plan_version(book, bag, action, first, time,
+        crate::professions::stack_limit(IRON).expect("catalog iron"), Some(level))
+}
 pub fn plan(
     book: &Book,
     bag: &Inventory,
@@ -192,6 +200,13 @@ pub fn plan(
 /// ore grant. Preserve that ownership decision when replaying the journal.
 pub(crate) fn plan_with_iron_limit(
     book:&Book, bag:&Inventory, action:Action, first:u64, time:u64, iron_limit:u32,
+) -> io::Result<Plan> {
+    plan_version(book, bag, action, first, time, iron_limit, None)
+}
+
+fn plan_version(
+    book: &Book, bag: &Inventory, action: Action, first: u64, time: u64,
+    iron_limit: u32, current_level: Option<u16>,
 ) -> io::Result<Plan> {
     if time == 0 || time < book.arwic.started || time < book.arwic.completed || !bag.dense_bags() {
         return Err(bad("Invalid lesson state or clock"));
@@ -272,9 +287,25 @@ pub(crate) fn plan_with_iron_limit(
                     let c = Command::ConsumeDense { item: sword };
                     bag = bag.apply(&c).map_err(io::Error::other)?;
                     items.push(c);
-                    grant(GLYPH, 1, &mut bag, &mut items)?;
-                    grant(GUIDE, 1, &mut bag, &mut items)?;
-                    rewards.push(crate::progression::Command::AwardXp(150));
+                    let xp = if let Some(level) = current_level {
+                        // #42114..42118: book before glyph. Allocate both
+                        // identities before committing any part of the trade.
+                        grant(GUIDE, 1, &mut bag, &mut items)?;
+                        grant(GLYPH, 1, &mut bag, &mut items)?;
+                        next.arwic.learned = false;
+                        if next.windmill.needs_referral(time, time) {
+                            next.windmill.miller_started = time;
+                            next.windmill.miller_completed = 0;
+                            next.windmill.open_ended = true;
+                        }
+                        crate::exploration_quests::starter_xp(150, 5, level)
+                    } else {
+                        // The allocation order is part of every m1/m2 replay.
+                        grant(GLYPH, 1, &mut bag, &mut items)?;
+                        grant(GUIDE, 1, &mut bag, &mut items)?;
+                        150
+                    };
+                    rewards.push(crate::progression::Command::AwardXp(xp));
                     rewards.extend(crate::quest_points::award(QUEST));
                     next.arwic.phase = 5;
                     next.arwic.completed = time;
@@ -375,6 +406,29 @@ mod tests {
         apply(&mut q, &mut b, Action::Talk, 102);
         (q, b)
     }
+    #[test]
+    fn replay_version_controls_reward_identities_and_entitlement() {
+        let (mut q, mut b) = (Book::default(), Inventory::default());
+        for (index, action) in [Action::Talk, Action::Hammer, Action::Talk].into_iter().enumerate() {
+            apply(&mut q, &mut b, action, 100 + index as u64);
+        }
+        let iron = owned(&b, IRON).unwrap();
+        apply(&mut q, &mut b, Action::Craft(iron), 103);
+        let start = first(&b);
+        let old = plan(&q, &b, Action::Talk, start, 104).unwrap();
+        let new = current_plan(&q, &b, 22, Action::Talk, start, 104).unwrap();
+        let grants = |p: &Plan| p.items.iter().filter_map(|c| match c {
+            Command::Grant(i) => Some((i.definition, i.id)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(grants(&old), [(GLYPH, start), (GUIDE, start + 1)]);
+        assert_eq!(grants(&new), [(GUIDE, start), (GLYPH, start + 1)]);
+        assert!(old.quests.arwic.learned && !new.quests.arwic.learned);
+        assert_eq!((old.quests.windmill.miller_started, new.quests.windmill.miller_started), (0, 104));
+        assert!(matches!(old.rewards[0], crate::progression::Command::AwardXp(150)));
+        assert!(matches!(new.rewards[0], crate::progression::Command::AwardXp(1)));
+    }
+
     #[test]
     fn lesson_requires_acceptance_then_retains_hammer_and_awards_once() {
         let (mut q, mut b) = (Book::default(), Inventory::default());

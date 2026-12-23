@@ -289,6 +289,65 @@ pub fn menhir_story() -> Vec<u8> {
     bytes
 }
 
+/// The story master stores individual gmSceneInfo objects (A3). PlayScenes
+/// uses a gmSceneInfoList (A4), with the awarded scene marked playable.
+pub fn sundering_story(master: &[u8]) -> std::io::Result<Vec<u8>> {
+    expansion_story(master, crate::sundering::SCENE, 0xdebef74e, 2, 33, [0x2c00044c, 0x2c000191])
+}
+
+pub fn drudge_story(master: &[u8]) -> std::io::Result<Vec<u8>> {
+    expansion_story(master, crate::drudge::SCENE, 0xf016863c, 3, 25, [0x2c00044d, 0x2c000192])
+}
+
+pub fn esper_story(master: &[u8]) -> std::io::Result<Vec<u8>> {
+    expansion_story(master, crate::warder_missions::SCENE, 0xd41385e2, 3, 15, [0x2c000168, 0x2c00018b])
+}
+
+fn expansion_story(master: &[u8], id: u32, name: u32, number: u32, count: u32, voices: [u32; 2])
+    -> std::io::Result<Vec<u8>>
+{
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData,
+        format!("invalid scene {id:08X} in story master"));
+    let data: Vec<_> = master.chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let start = data.windows(3).position(|w| w == [0xffff00a3, id, name])
+        .ok_or_else(invalid)? + 1;
+    let scene = data.get(start..start + 9 + count as usize * 12).ok_or_else(invalid)?;
+    let table = scene[2];
+    let esper = id == crate::warder_missions::SCENE;
+    let voice = match table {
+        0x25000a57 if esper && voices.contains(&scene[15]) => scene[15],
+        _ if esper => return Err(invalid()),
+        0x250014be => voices[0],
+        0x250018a3 => voices[1],
+        _ => return Err(invalid()),
+    };
+    if scene[3..9] != [0, if esper {0x40000005} else {0x40000008}, number, 0, 0, count] {
+        return Err(invalid());
+    }
+    for (index, frame) in scene[9..].chunks_exact(12).enumerate() {
+        let seconds = f64::from_bits(frame[2] as u64 | ((frame[3] as u64) << 32));
+        let recording = if index == 0 { voice } else { 0 };
+        let tracks = if esper {
+            [5,17,1,17,1,17,1,1,17,17,16,17,16,17,1][index]
+        } else if index == 0 { 0x15 } else { 0x11 };
+        let picture_ok = if tracks & 1 != 0 {frame[4] >> 24 == 0x41} else {frame[4] == 0};
+        let caption_table = if tracks & 16 != 0 {table} else {0};
+        if frame[0] != id || frame[1] != index as u32 + 1 || !(0.0..=60.0).contains(&seconds)
+            || !picture_ok || frame[5] != 0 || frame[6] != recording
+            || (frame[7] == 0) != (caption_table == 0) || frame[8..11] != [caption_table, 0, 0] || frame[11] != tracks
+        {
+            return Err(invalid());
+        }
+    }
+    let mut words = vec![1];
+    words.extend_from_slice(scene);
+    words[8] = 1;
+    let mut bytes = Vec::new();
+    graph(&mut bytes, &[Object::native(0xa4, &words)]);
+    Ok(bytes)
+}
+
 pub fn hand_equipment_at(
     owner: u64,
     item: u64,
@@ -300,7 +359,7 @@ pub fn hand_equipment_at(
 ) -> Result<Vec<u8>, WorldError> {
     // Body apparel uses the same native descriptor as held items. Recovered
     // headwear (0x01) and gloves (0x20) must not fail after profile validation.
-    if !matches!(slot, 1 | 2 | 8 | 0x10 | 0x20 | 0x40 | 0x80) || other_hands & !0xc0 != 0 || other_hands & slot != 0 {
+    if !matches!(slot, 1 | 2 | 8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x400) || other_hands & !0xc0 != 0 || other_hands & slot != 0 {
         return Err(WorldError::InvalidValue);
     }
     let mut fields = [0; 19];
@@ -315,7 +374,7 @@ pub fn hand_equipment_at(
         fields[index + 1] = (owner >> 32) as u32;
     }
     fields[12] = if equipped {
-        if slot == 0x40 { 0xce } else if slot == 0x80 { 0x8e } else { 0xe }
+        if slot == 0x40 { 0xce } else if matches!(slot,0x80|0x400) { 0x8e } else { 0xe }
     } else {
         0x9e
     };
@@ -341,8 +400,8 @@ pub fn hand_equipment_at(
     let data = if equipped {
         vec![
             (0, 4),
-            (metadata.primary, 4),
-            (metadata.secondary, 4),
+            (metadata.primary, if slot==0x400 {2}else{4}),
+            (metadata.secondary, if slot==0x400 {2}else{4}),
             (metadata.valid, 4),
             (0, 2),
             (metadata.preferred, 4),
@@ -407,7 +466,7 @@ pub fn skill_update(id: u32, entry: &crate::skills::Trained) -> Result<Vec<u8>, 
 pub fn shared_skill_reset(started: Option<f64>) -> Vec<Vec<u8>> {
     let mut duration = 0x1006du32.to_le_bytes().to_vec();
     duration.extend(0xbb8u32.to_le_bytes());
-    duration.extend((crate::abilities::GLOBAL_COOLDOWN_MS as f32 / 1000.).to_le_bytes());
+    duration.extend(crate::skills::SHARED_RESET_SECONDS.to_le_bytes());
     let mut stamp = 0x10077u32.to_le_bytes().to_vec();
     stamp.extend(0x12fu32.to_le_bytes());
     stamp.extend(started.unwrap_or(-1.).to_le_bytes());
@@ -418,7 +477,9 @@ pub fn skill_started(id: u32, entry: &crate::skills::Trained, started: f64) -> R
     let mut entry = entry.clone();
     entry.reset_started = Some(started.to_bits());
     let mut events = vec![skill_update(id, &entry)?];
-    events.extend(shared_skill_reset(Some(started)));
+    if crate::skills::starts_shared_reset(id) {
+        events.extend(shared_skill_reset(Some(started)));
+    }
     Ok(events)
 }
 pub fn skill_remove(id: u32) -> Result<Vec<u8>, WorldError> {
@@ -473,6 +534,19 @@ pub fn player_all_quests_options(
     quests: Option<&crate::quests::Book>,
     gameplay: Option<&crate::preferences::GameplayOptions>,
 ) -> Result<Vec<u8>, WorldError> {
+    player_with_effects(settings, hotbar, inventory, progression, skills, quests, gameplay, crate::effects::empty_registry())
+}
+
+pub(crate) fn player_with_effects(
+    settings: Option<&crate::preferences::UiSettings>,
+    hotbar: Option<&crate::preferences::Hotbar>,
+    inventory: Option<&crate::inventory::Inventory>,
+    progression: Option<&crate::progression::Progression>,
+    skills: Option<&crate::skills::Book>,
+    quests: Option<&crate::quests::Book>,
+    gameplay: Option<&crate::preferences::GameplayOptions>,
+    registry: ac2_net::protocol::PackedReference,
+) -> Result<Vec<u8>, WorldError> {
     let mut args = script::integer(progression.map_or(0, |state| state.gold));
     graph(
         &mut args,
@@ -491,34 +565,7 @@ pub fn player_all_quests_options(
     let options = crate::preferences::options_words_with_gameplay(settings, hotbar, gameplay)?;
     graph(&mut args, &[Object::native(0x9b, &options)]);
     skill_graph(&mut args, skills, progression);
-    graph(
-        &mut args,
-        &[
-            Object::interpreted(
-                0x14f,
-                &[
-                    (NULL, REF),
-                    (2, REF),
-                    (NULL, REF),
-                    (2, INT),
-                    (4, REF), // EffectRecord by effect ID (ARHash).
-                    (0, 0xc3),
-                    (0xbff00000, 0xcd), // Native -1.0 double sentinel.
-                    (NULL, REF),
-                    (NULL, REF),
-                    (1, INT),
-                    (NULL, REF),
-                    (5, REF), // Effect ID by display order (AAHash).
-                    (NULL, REF),
-                    (3, REF),
-                ],
-            ),
-            Object::native(1, &[0]),
-            Object::native(1, &[0]),
-            Object::native(0x11, &[0]),
-            Object::native(1, &[0]),
-        ],
-    );
+    args.extend(ac2_net::protocol::pack_values(&[ac2_net::protocol::PackValue::Reference(registry)]));
     args.extend(script::integer(0)); // Empty effect/inventory sequence.
     inventory_map(&mut args, inventory, true);
     inventory_map(&mut args, inventory, false);
@@ -657,14 +704,24 @@ mod tests {
         assert_eq!(book,before); // staging a reply cannot spend a cooldown
         book.record_use(id,stamp);
         assert_eq!(events[0],skill_update(id,book.get(id).unwrap()).unwrap());
-        assert_eq!(book.shared_reset(),Some(stamp));
+        assert_eq!(book.shared_reset(),None);
+        assert_eq!(events.len(), 1);
         let fields=skill_object(id,book.get(id).unwrap()).fields;
         assert_eq!(fields[0],(stamp.to_bits() as u32,0xc3));
         assert_eq!(fields[1],((stamp.to_bits()>>32) as u32,0xcd));
         assert_ne!(fields[7].0&0x20,0);
         assert_eq!(fields[10].0,u32::from(before.get(id).unwrap().rank));
+        let mut book=book.with_lifestone_recall(&state,1).unwrap();
+        let recall=crate::skills::LIFESTONE_RECALL;
+        let events=skill_started(recall,book.get(recall).unwrap(),stamp).unwrap();
+        book.record_use(recall, stamp);
+        book.record_use(id, stamp+10.);
+        assert_eq!(book.shared_reset(), Some(stamp));
+        assert_eq!(book.shared_remaining(id,stamp+10.),20.);
+        assert_eq!(book.shared_remaining(0x5c2,stamp+1.),0.);
+        assert_eq!(book.shared_remaining(recall,stamp+30.),0.);
         assert_eq!(&events[1][..8],&[0x6d,0,1,0,0xb8,0xb,0,0]);
-        assert_eq!(&events[1][8..],&1f32.to_le_bytes());
+        assert_eq!(&events[1][8..],&30f32.to_le_bytes());
         assert_eq!(&events[2][..8],&[0x77,0,1,0,0x2f,1,0,0]);
         assert_eq!(&events[2][8..],&stamp.to_le_bytes());
         for invalid in [-1.,f64::NAN,f64::INFINITY] {

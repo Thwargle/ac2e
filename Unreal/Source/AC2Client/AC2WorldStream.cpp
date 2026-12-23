@@ -23,6 +23,7 @@ struct FAC2WorldStream::FImpl
         TUniquePtr<FAC2AssetLibrary> Assets;
         AActor *Actor = nullptr;
         UProceduralMeshComponent *Terrain = nullptr;
+        UProceduralMeshComponent *TiledSurface = nullptr;
         UProceduralMeshComponent *WaterMesh = nullptr;
         UProceduralMeshComponent *ShoreMesh = nullptr;
         FAC2BlockWater Water;
@@ -36,6 +37,17 @@ struct FAC2WorldStream::FImpl
     UWorld *World = nullptr;
     FString Directory, LastError;
     FAC2DatArchive Cell, Portal;
+    TMap<uint32,uint32> MotionTerrains;
+    uint32 PhysicsTerrain(uint32 Material)
+    {
+        if (!Material) return 0x80000001;
+        if (const auto* Terrain=MotionTerrains.Find(Material)) return *Terrain;
+        TArray<uint8> Bytes;
+        FString Error;
+        const uint32 Terrain=Portal.Read(Material,Bytes,Error) ? AC2PhysicsTerrain(Material,Bytes) : 0x80000001;
+        MotionTerrains.Add(Material,Terrain);
+        return Terrain;
+    }
     FAC2LandscapeDefs Defs;
     TMap<uint32, TUniquePtr<FBlock>> Blocks;
     TSet<uint32> Failed;
@@ -54,6 +66,7 @@ struct FAC2WorldStream::FImpl
             auto& B = *Pair.Value;
             B.Assets->SetActiveCell(!InteriorCell || (ExteriorVisible && B.Id != (InteriorCell >> 16)) ? 0 : InteriorCell);
             B.Terrain->SetVisibility(ExteriorVisible);
+            if (B.TiledSurface) B.TiledSurface->SetVisibility(ExteriorVisible);
             B.Terrain->SetCollisionEnabled(ExteriorVisible && TerrainCollision ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
             if (B.WaterMesh) B.WaterMesh->SetVisibility(ExteriorVisible && !DistantWaterActive);
             if (B.ShoreMesh) B.ShoreMesh->SetVisibility(ExteriorVisible && !DistantWaterActive);
@@ -85,10 +98,25 @@ struct FAC2WorldStream::FImpl
         // This small 512-triangle cook is synchronous so a committed tile has a floor.
         B.Terrain->CreateMeshSection(0, B.Mesh.Vertices, B.Mesh.Indices, B.Mesh.Normals, B.Mesh.UVs, TArray<FColor>(),
                                      TArray<FProcMeshTangent>(), true);
-        if (B.Assets->UploadTiledTerrain(*B.Terrain, B.Mesh))
-            B.Terrain->SetMeshSectionVisible(0, false); // keep the original collision mesh
+        // Every material section of a procedural mesh shares the whole
+        // block's bounds. Submit the original 512 triangles once to VSM,
+        // without marking that area again for each surface palette.
+        auto* GroundSurface = NewObject<UProceduralMeshComponent>(B.Actor);
+        GroundSurface->ComponentTags.Add(TEXT("AC2TerrainSurface"));
+        GroundSurface->SetupAttachment(Root);
+        GroundSurface->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        GroundSurface->SetCastShadow(false);
+        if (B.Assets->UploadTiledTerrain(*GroundSurface, B.Mesh))
+        {
+            B.Terrain->SetRenderInMainPass(false);
+            B.Terrain->SetRenderInDepthPass(false);
+            B.TiledSurface = GroundSurface;
+            B.Actor->AddInstanceComponent(GroundSurface);
+            GroundSurface->RegisterComponent();
+        }
         else
         {
+            GroundSurface->DestroyComponent();
             B.Terrain->SetMaterial(0, B.Assets->UploadTerrain());
             RegisterAC2WorldMaterial(Cast<UMaterialInstanceDynamic>(B.Terrain->GetMaterial(0)),B.Terrain,false);
         }
@@ -149,6 +177,7 @@ bool FAC2WorldStream::Open(UWorld *World, const FString &Directory, FString &Err
 {
     Impl->World = World;
     Impl->Directory = Directory;
+    Impl->MotionTerrains.Reset();
     TArray<uint8> B;
     return Impl->Cell.Open(FPaths::Combine(Directory, TEXT("cell_1.dat")), 2, Error) &&
            Impl->Portal.Open(FPaths::Combine(Directory, TEXT("portal.dat")), 1, Error) &&
@@ -716,6 +745,43 @@ bool FAC2WorldStream::InteriorLighting(const FVector& Viewer,FAC2PreviewLighting
     return false;
 }
 bool FAC2WorldStream::PlayerOutside() const {return Impl->InteriorCell==0;}
+uint32 FAC2WorldStream::MotionTerrain(const FVector& Feet, bool OnLandscape, uint32 ObjectCell) const
+{
+    constexpr uint32 Default = 0x80000001;
+    const uint32 Cell = ObjectCell ? ObjectCell : Impl->InteriorCell;
+    if ((Cell & 0xffff) >= 0x100)
+    {
+        const auto* Room = Impl->Blocks.Find(Cell >> 16);
+        return Room ? Impl->PhysicsTerrain((*Room)->Assets->InteriorPhysicsMaterial(Cell)) : Default;
+    }
+    uint32 Block;
+    if (!AC2::WorldBlock(Feet,Block)) return Default;
+    const auto* Entry = Impl->Blocks.Find(Block);
+    if (!Entry) return Default;
+    const auto& B = **Entry;
+    // CCollisionManager::UpdateWaterTerrain overrides the land property
+    // until contact with the water ends.
+    if (B.Water.Present && Feet.Z < B.Water.Height*100.)
+    {
+        const uint32 Water = Impl->PhysicsTerrain(B.Water.PhysicsMaterial);
+        if (Water != Default) return Water;
+    }
+    if (!OnLandscape) return Default;
+    const FVector Local = (Feet-AC2::BlockOrigin(Block))/100.;
+    // LandDefs::GetNearestPixel assigns exact half-pixel ties to the lower vertex.
+    const int32 X = FMath::Clamp(FMath::CeilToInt(Local.X/10.-.5),0,16);
+    const int32 Y = FMath::Clamp(FMath::CeilToInt(Local.Y/10.-.5),0,16);
+    const int32 I = X*17+Y;
+    if (!B.Land.CellInfo.IsValidIndex(I) || !B.Mesh.Normals.IsValidIndex(I)) return Default;
+    const uint32 Terrain = B.Land.CellInfo[I] & Impl->Defs.TerrainMask;
+    uint32 Road = 0;
+    if (AC2OnRoad(Impl->Defs,B.Land,Local.X,Local.Y))
+    {
+        Road = (B.Land.CellInfo[I] >> Impl->Defs.RoadOffset) & Impl->Defs.RoadMask;
+        if (!Road) return Default;
+    }
+    return Impl->PhysicsTerrain(B.Assets->SurfacePhysicsMaterial(Terrain,Road,B.Mesh.Normals[I].SizeSquared2D()));
+}
 uint32 FAC2WorldStream::SoundTerrain(const FVector& Position) const
 {
     // Room floor materials need their own classification. Do not borrow the

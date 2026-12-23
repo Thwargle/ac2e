@@ -132,7 +132,7 @@ pub(crate) fn pickup_receipt(owner:u64,item:&Item,metadata:Metadata,source:Optio
         // The nested inventory/picking.up.item.elog retains this exact full
         // acquisition shape with field 6 zero and DID tag 4 (item 470017f3).
         || (metadata.icon != 0 && metadata.icon >> 24 != 0x20
-            && !(item.definition == crate::shelter::GLYPH && item.visual == 0x1f0001cf && metadata.physical == 0x4700026a && metadata.icon == 0)
+            && !(matches!(item.definition,crate::shelter::GLYPH|crate::sundering::GLYPH) && item.visual == 0x1f0001cf && metadata.physical == 0x4700026a && metadata.icon == 0)
             && !(item.definition == crate::crafting::CATALYST
                 && item.visual == 0x1f000234
                 && metadata.physical == 0x47000260
@@ -244,6 +244,36 @@ pub(crate) fn pickup_receipt(owner:u64,item:&Item,metadata:Metadata,source:Optio
             tags[48]=4;
         }
     }
+    move_receipt(fields, tags)
+}
+
+/// Inventory::MoveItemDone from the Overseer (#41992, #42114, #42116).
+/// Type 36 moves one object. Its stack count lives on CreateObject, even
+/// for the 20 Iron. Report AC2E's allocated slot for the dense backpack.
+pub(crate) fn npc_grant(owner: u64, npc: u64, item: &Item) -> Result<Vec<u8>, WorldError> {
+    let Location::Bag(slot) = item.location else { return Err(WorldError::InvalidValue) };
+    if slot >= BAG_SLOTS || [owner,npc,item.id].iter().any(|&id| id == 0 || id == u64::MAX)
+        || owner == npc || owner == item.id || npc == item.id {
+        return Err(WorldError::InvalidValue);
+    }
+    let mut fields = [0u32; 51];
+    let mut tags = [2u8; 51];
+    for i in [0,10,23,26,27,35,43,46,47,49] { fields[i] = 1; }
+    for i in [1,30,39,50] { fields[i] = u32::MAX; }
+    fields[12] = 36;
+    fields[24] = u32::from(slot);
+    for (i, id) in [(2,owner), (8,owner), (16,npc), (28,item.id), (44,item.id)] {
+        fields[i] = id as u32;
+        fields[i+1] = (id >> 32) as u32;
+        tags[i] = 0x84;
+        tags[i+1] = 0xcd;
+    }
+    for i in [18,32,36] { tags[i] = 0x82; tags[i+1] = 0xcd; }
+    tags[30] = 1;
+    move_receipt(fields, tags)
+}
+
+fn move_receipt(fields: [u32; 51], tags: [u8; 51]) -> Result<Vec<u8>, WorldError> {
     let mut args = Vec::with_capacity(284);
     for value in [5u32, 1, 1, 0x44000100, 0, 0x01f80000, 51] {
         args.extend(value.to_le_bytes());

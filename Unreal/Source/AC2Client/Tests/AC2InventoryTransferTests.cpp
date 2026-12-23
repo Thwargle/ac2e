@@ -5,6 +5,7 @@
 #include "AC2Explorer.h"
 #include "AC2WorldStream.h"
 #include "ProceduralMeshComponent.h"
+#include "Components/CapsuleComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -303,6 +304,60 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
                 TestTrue(TEXT("Finished tutorial leaves the extra tool in the player's pack"),
                     Read().IsEmpty() && Net.OwnsInventoryItem(Item));
             }
+            {
+                const uint32 Emblem = Icefire ? 0x4700111cu : 0x4700156du;
+                Mode->CharacterCatalog.LoadNetworkItem(Mode->DatDirectory,Emblem);
+                auto& Held=Mode->Characters.Active()->Items[0];
+                Held.Definition=Emblem;
+                Net.Objects[Recipient]->Entity=Icefire ? 0x47000f58u : 0x47001552u;
+                Net.TargetId.Reset();
+                Net.UseItem(0);
+                TestTrue(TEXT("Emblem waits for the cache target"),Net.AwaitingItemTarget() && Read().IsEmpty());
+                Net.TargetId=Recipient;
+                Net.UseItem(0);
+                TSharedPtr<FJsonObject> Unlock;
+                if(TestTrue(TEXT("Emblem on cache sends a targeted use"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Unlock)))
+                {
+                    TestEqual(TEXT("Order Cache action"),Unlock->GetStringField(TEXT("command")),FString(TEXT("use")));
+                    TestEqual(TEXT("Emblem item"),Unlock->GetStringField(TEXT("item")),Held.NetworkId);
+                    TestEqual(TEXT("Cache target"),Unlock->GetStringField(TEXT("target")),Recipient);
+                }
+                Held.Definition=Tool;
+            }
+            const uint32 GearId = Icefire ? 0x47001423u : 0x470015b0u;
+            const uint32 BoneId = Icefire ? 0x470013fbu : 0x470015b8u;
+            const uint32 FixedPump = Icefire ? 0x470014feu : 0x4700288cu;
+            const uint32 Head = Icefire ? 0x47000620u : 0x4700109du;
+            const uint32 Plans = Icefire ? 0x47001337u : 0x470015b9u;
+            const uint32 FortMap = Icefire ? 0x470014a7u : 0x470015e1u;
+            const uint32 Potion = Icefire ? 0x47001b8fu : 0x470015e3u;
+            const uint32 Manuscript = Icefire ? 0x47001b8au : 0x470015eeu;
+            const uint32 NotebookId = Icefire ? 0x47001b8du : 0x470015b1u;
+            for (uint32 Definition : {Head, Plans, FortMap, Potion, Manuscript, NotebookId, FixedPump, Icefire ? 0x470014eau : 0x47002898u, Icefire ? 0x47001758u : 0x470022ecu,
+                Icefire ? 0x47000affu : 0x470019dau, BoneId, GearId, Icefire ? 0x470006c6u : 0x470010f4u, Icefire ? 0x47001425u : 0x47002fa8u})
+            {
+                const bool Gear = Definition == GearId;
+                auto& Held=Mode->Characters.Active()->Items[0];
+                Held.Definition=Definition;
+                Net.Objects[Recipient]->Entity=
+                    Definition==Head ? (Icefire ? 0x4700332bu : 0x4700088au) :
+                    Definition==Plans ? (Icefire ? 0x47002f7eu : 0x470015c0u) :
+                    Definition==FortMap ? (Icefire ? 0x47002fd0u : 0x470015c6u) :
+                    Definition==Potion ? (Icefire ? 0x470033c8u : 0x470015c8u) :
+                    Definition==Manuscript ? (Icefire ? 0x470033cau : 0x470015cau) :
+                    Definition==NotebookId ? (Icefire ? 0x470033ccu : 0x470015ccu) :
+                    Definition==FixedPump ? (Icefire ? 0x4700301bu : 0x4700288bu) : Definition==BoneId ? (Icefire ? 0x47002fa9u : 0x470015c2u) : Gear ? (Icefire ? 0x47002de8u : 0x470015ceu) : (Icefire ? 0x47002fbcu : 0x470015c4u);
+                Net.GiveItem(0,Recipient);
+                TSharedPtr<FJsonObject> Gift;
+                if(TestTrue(TEXT("Kehan and Warder hand-ins send gifts"),FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Read()),Gift)))
+                {
+                    TestEqual(TEXT("Native Give action"),Gift->GetStringField(TEXT("command")),FString(TEXT("give_item")));
+                    TestEqual(TEXT("Offer one quest item"),Gift->GetIntegerField(TEXT("quantity")),1);
+                    TestEqual(TEXT("Captured receiver class"),Gift->GetIntegerField(TEXT("recipient_type")),0x2004f);
+                }
+                Held.Definition=Tool;
+            }
+            Net.Objects[Recipient]->Entity=Scout;
             Net.Objects[Recipient]->Dead=true;Drag(End);
             TestTrue(TEXT("Dead recipient never falls back to a ground drop"),Read().IsEmpty());
             Net.Objects[Recipient]->Dead=false;Net.Objects[Recipient]->MaxHealth=100;Drag(End);
@@ -392,6 +447,40 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         Net.NeedsPlacement=false;Pawn->SetHeld(false);
         Net.Handle(Approach);Net.TickInteractionApproach(Pawn,.016f);
         TestTrue(TEXT("Server approach adds forward character movement"),Pawn->ConsumeMovementInputVector().X>0);
+        {
+            // Both DATs give the Drudge a 0.707107 m radius, 1.884935 m height
+            // and 1.2 visual scale. Only instance Z scales its range cylinder.
+            auto& Target=*Net.Objects[Recipient];
+            auto DrudgeVisual=MakeShared<FJsonObject>();
+            DrudgeVisual->SetNumberField(TEXT("did"),0x1f000036);
+            DrudgeVisual->SetArrayField(TEXT("scale"),{MakeShared<FJsonValueNumber>(2.),MakeShared<FJsonValueNumber>(1.),MakeShared<FJsonValueNumber>(.5)});
+            Net.ApplyVisual(Target,DrudgeVisual,false);
+            double Radius=0.,Height=0.;
+            TestTrue(TEXT("Scaled interaction dimensions from the DAT"),Target.Model &&
+                Target.Model->InteractionCylinder(Radius,Height) &&
+                FMath::IsNearlyEqual(Radius,42.4264,.01) && FMath::IsNearlyEqual(Height,113.0961,.01));
+            const auto* Capsule=Pawn->GetCapsuleComponent();
+            const FVector Feet=Pawn->GetActorLocation()-FVector(0,0,Capsule->GetScaledCapsuleHalfHeight());
+            const double Limit=200.+Capsule->GetScaledCapsuleRadius()+42.4264;
+            Target.Goal=Feet+FVector(Limit-1,0,0);
+            Net.TickInteractionApproach(Pawn,.016f);
+            TestTrue(TEXT("Both cylinders count toward reach"),Pawn->ConsumeMovementInputVector().IsNearlyZero());
+            Target.Goal=Feet+FVector(Limit+1,0,0);
+            Net.TickInteractionApproach(Pawn,.016f);
+            TestTrue(TEXT("One centimetre beyond reach still walks"),Pawn->ConsumeMovementInputVector().X>0);
+            Target.Goal=Feet+FVector(Limit-1,0,-213.);
+            Net.TickInteractionApproach(Pawn,.016f);
+            TestTrue(TEXT("Vertical gap uses target setup height"),Pawn->ConsumeMovementInputVector().X>0);
+            Target.Goal=Feet+FVector(Limit-1,0,0);
+            Approach->SetBoolField(TEXT("cylinders"),false);
+            Net.Handle(Approach);Net.TickInteractionApproach(Pawn,.016f);
+            TestTrue(TEXT("Point distance ignores both cylinders"),Pawn->ConsumeMovementInputVector().X>0);
+            Approach->SetBoolField(TEXT("cylinders"),true);
+            Net.Handle(Approach);
+            if(Target.Actor.IsValid())Target.Actor->Destroy();
+            Target.Model.Reset();
+            Target.Scale=FVector::OneVector;
+        }
         Net.Objects[Recipient]->Goal=Pawn->GetActorLocation()+FVector(0,100,0);
         Net.TickInteractionApproach(Pawn,.016f);
         TestTrue(TEXT("Within use range the player turns without walking"),Pawn->ConsumeMovementInputVector().IsNearlyZero() && Pawn->GetActorRotation().Yaw>0);
@@ -399,8 +488,54 @@ bool FAC2InventoryTransferTest::RunTest(const FString&)
         Net.Objects[Recipient]->Goal=Pawn->GetActorLocation()+FVector(650,0,0);
         Net.TickInteractionApproach(Pawn,.016f);
         TestTrue(TEXT("Server stop clears the approach"),Net.ApproachTarget.IsEmpty() && Pawn->ConsumeMovementInputVector().IsNearlyZero());
+        Net.Objects[Recipient]->Goal=Pawn->GetActorLocation()-FVector(650,0,0);
+        Net.Handle(Approach);Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Turn before walking to a target behind the player"),Pawn->ConsumeMovementInputVector().IsNearlyZero());
+        Approach->SetNumberField(TEXT("fail"),3);
+        Net.Handle(Approach);Net.TickInteractionApproach(Pawn,.016f);
+        TestTrue(TEXT("Fail distance cancels without sending a use"),Net.CancelApproachPending && Net.ApproachTarget.IsEmpty());
+        Approach->RemoveField(TEXT("fail"));
         Net.Handle(Approach);Net.Objects.Remove(Recipient);Net.TickInteractionApproach(Pawn,.016f);
         TestTrue(TEXT("Removed interaction target cancels movement"),Net.ApproachTarget.IsEmpty() && Pawn->ConsumeMovementInputVector().IsNearlyZero());
+        {
+            auto Path=Event(TEXT("interaction_approach"),{});
+            Path->SetNumberField(TEXT("distance"),2);
+            Path->SetNumberField(TEXT("speed"),1);
+            auto Point=[](double X){
+                auto Pose=MakeShared<FJsonObject>();
+                Pose->SetNumberField(TEXT("cell"),1);
+                Pose->SetArrayField(TEXT("position"),{MakeShared<FJsonValueNumber>(X),MakeShared<FJsonValueNumber>(0.),MakeShared<FJsonValueNumber>(0.)});
+                return MakeShared<FJsonValueObject>(Pose);
+            };
+            Path->SetArrayField(TEXT("path"),{Point(0.),Point(8.)});
+            Pawn->SetActorRotation(FRotator::ZeroRotator);
+            Net.Handle(Path);
+            Net.TickInteractionApproach(Pawn,.016f);
+            Net.TickInteractionApproach(Pawn,.016f);
+            TestTrue(TEXT("Position command advances through waypoints"),Net.ApproachIndex==1 && Pawn->ConsumeMovementInputVector().X>0);
+            Net.Handle(Event(TEXT("interaction_approach"),{}));
+            TestTrue(TEXT("Stop clears position paths"),Net.ApproachPath.IsEmpty());
+            const auto& Controllers=Mode->CharacterCatalog.SliderControllers;
+            TestTrue(TEXT("DAT distinguishes player input and network tracks"),
+                Controllers.Contains(0x40000007) && Controllers.FindRef(0x40000007)==0 && Controllers.FindRef(0x4000001d)==1);
+            const FString Remote=TEXT("9313444029402382329");
+            auto Slider=Event(TEXT("slider"),Remote);
+            auto Avatar=MakeUnique<FAC2Network::FObject>();Avatar->Instance=5;
+            Net.Objects.Add(Remote,MoveTemp(Avatar));
+            Slider->SetNumberField(TEXT("instance"),4);Slider->SetNumberField(TEXT("slider"),0x40000007);
+            Slider->SetNumberField(TEXT("value"),.5);Net.Handle(Slider);
+            TestFalse(TEXT("Stale slider ignored"),Net.Objects[Remote]->Sliders.IsValid());
+            Slider->SetNumberField(TEXT("instance"),5);Net.Handle(Slider);
+            TestTrue(TEXT("Remote slider accepted"),Net.Objects[Remote]->Sliders &&
+                Net.Objects[Remote]->Sliders->Value(0x40000007,0)==.5f);
+            const FString LocalId=Net.PlayerId;
+            Net.PlayerId=Remote;
+            Slider->SetNumberField(TEXT("value"),.75);Net.Handle(Slider);
+            TestEqual(TEXT("Local look is owned by the player"),Net.Objects[Remote]->Sliders->Value(0x40000007,0),.5f);
+            Slider->SetNumberField(TEXT("slider"),0x4000001d);Net.Handle(Slider);
+            TestEqual(TEXT("Server controls player weenie sliders"),Net.Objects[Remote]->Sliders->Value(0x4000001d,0),.75f);
+            Net.PlayerId=LocalId;Net.Objects.Remove(Remote);
+        }
         Mode->Stream=MakeUnique<FAC2WorldStream>();Mode->Stream->Radius=0;
         TestTrue(TEXT("Open world visibility"),Mode->Stream->Open(World,Mode->DatDirectory,CatalogError));
         Net.Cell=0x77b80001;

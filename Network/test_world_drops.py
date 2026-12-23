@@ -18,10 +18,11 @@ def main():
     peers = []
     log = (data/'server.log').open('w')
     def start():
-        server = subprocess.Popen(args, env=dict(os.environ, PYREALIUM_UNREAL_LEGIONS_DATA='1'),
-                                  stdout=log, stderr=log, creationflags=0x08000000)
+        env = os.environ.copy()
+        env.setdefault('PYREALIUM_UNREAL_LEGIONS_DATA', '1')
+        server = subprocess.Popen(args, env=env, stdout=log, stderr=log, creationflags=0x08000000)
         time.sleep(1)
-        assert server.poll() is None
+        assert server.poll() is None, (data/'server.log').read_text(encoding='utf-8', errors='replace')[-1000:]
         return server
     def login(name=None, identity=None):
         p = Peer(); peers.append(p)
@@ -74,8 +75,9 @@ def main():
         mark=len(a.events);obs=len(b.events)
         started=time.monotonic()
         a.send('drop_item',id=original,**{'from':0},quantity=object_item['quantity'])
-        until(a,mark,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
-        until(b,obs,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
+        for peer, start_at in [(a,mark), (b,obs)]:
+            reach=until(peer,start_at,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000021)
+            assert reach['clone_visual']==object_item['visual']['did'] and reach['target']=='0',reach
         until(a,mark,'inventory_acquired',lambda e:e['id']==original and e['source_item']==original
               and e['from']==aid and e['owner']=='0' and e['status']==0)
         assert time.monotonic()-started>=.65,'Drop committed before the reach animation'
@@ -90,8 +92,9 @@ def main():
         until(b,0,'object',lambda e:e['id']==ground)
         mark=len(b.events);obs=len(a.events)
         b.send('use',target='0',item=ground)
-        until(b,mark,'behavior',lambda e:e['id']==bid and e['behavior']==0x41000020)
-        until(a,obs,'behavior',lambda e:e['id']==bid and e['behavior']==0x41000020)
+        for peer, start_at in [(b,mark), (a,obs)]:
+            reach=until(peer,start_at,'behavior',lambda e:e['id']==bid and e['behavior']==0x41000020)
+            assert reach['clone_visual']==dropped['visual']['did'] and reach['target']==ground,reach
         # Both reaches may begin, but ownership is checked again at contact.
         time.sleep(.2);a.send('use',target='0',item=ground)
         until(a,obs,'behavior',lambda e:e['id']==aid and e['behavior']==0x41000020)
@@ -138,7 +141,7 @@ def main():
         assert not any(e.get('event')=='object' and e.get('id')==expiring for e in a.events+b.events)
         report={'result':'PASS','directory':str(data),'checks':['foreign/stale drops rejected',
             'movement and logout cancel uncommitted transfers','competing reaches grant one owner only',
-            'both observers see pickup/putdown animations before item transfer',
+            'both observers receive the clone visual and correct target before item transfer',
             'both observers see dropped model','drop survives restart','other player picks up once',
             'pickup and ownership survive restart','both observers see ground expiry, still absent after restart']}
         (data/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))

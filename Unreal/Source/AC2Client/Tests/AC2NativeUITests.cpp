@@ -131,8 +131,23 @@ bool FAC2NativeWindowsTest::RunTest(const FString &)
     TestEqual(TEXT("native three-variable quest detail formatting"),UI.Localized(TEXT("ID_Quest_Description"),
         {{T(TEXT("DESC")),TEXT("Description")},{T(TEXT("JOURNAL")),TEXT("Objective")},{T(TEXT("LEVEL")),TEXT("3")}}),
         FString(TEXT("Description\nObjective\n\nIntended Level: 3")));
+    TestEqual(TEXT("Expired countdown clamps at zero"),UI.Countdown(-1),FString(TEXT("0:00")));
+    TestEqual(TEXT("Whole minutes through the sixtieth minute"),UI.Countdown(3659.75),FString(TEXT("60:59")));
+    TestEqual(TEXT("Compact hours from minute 61"),UI.Countdown(3660),FString(TEXT("1:01")));
+    TestEqual(TEXT("One day still shows total hours"),UI.Countdown(47*3600+59*60),FString(TEXT("47:59")));
+    TestEqual(TEXT("Day format uses both DAT unit labels"),UI.Countdown(48*3600),FString(TEXT("2 days, 0 hours")));
+    TestEqual(TEXT("Singular second unit"),UI.Countdown(49*3600),FString(TEXT("2 days, 1 hour")));
+    TestEqual(TEXT("One retail month stays in days"),UI.Countdown(61*86400),FString(TEXT("61 days, 0 hours")));
+    TestEqual(TEXT("Retail months have 31 days"),UI.Countdown(63*86400),FString(TEXT("2 months, 1 day")));
     FAC2Network::FQuest Quest;Quest.Status=0x10000000;Quest.Expires=true;Quest.Received=100;Quest.Remaining=60;
     TestEqual(TEXT("quest deadline counts down monotonically"),Quest.Seconds(130),30.);
+    for (uint32 Phase = 2; Phase <= 4; ++Phase)
+    {
+        Quest.Phase = Phase;
+        TestEqual(TEXT("Obelisk phase advances with the WLib effect"),Quest.UpdateEffect(0x20000000u | Phase),0x410004e0u);
+        TestEqual(TEXT("Unrelated phase is not a matching advance"),Quest.UpdateEffect(0x20000009u),0u);
+    }
+    TestEqual(TEXT("Explorer hand-in uses completion effect"),Quest.UpdateEffect(0x30000000u),0x410004e1u);
     TestEqual(TEXT("expired task moves to finished"),Quest.DisplayStatus(161),0x20000000u);
     Quest.Status=0x30000000;Quest.Retry=72000;
     TestEqual(TEXT("completed task counts down its retry clock"),Quest.Seconds(130),71970.);

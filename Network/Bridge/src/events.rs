@@ -88,13 +88,25 @@ fn usage_error(code: u32, item: u64, target: u64) -> Value {
     event
 }
 fn behavior(id: u64, instance: u16, p: &BehaviorParams) -> Value {
-    json!({"event":"behavior","id":id.to_string(),"instance":instance,"behavior":p.behavior,
+    let mut event=json!({"event":"behavior","id":id.to_string(),"instance":instance,"behavior":p.behavior,
         // hold_cycles controls completion callbacks on a native hold track; zero
         // does not turn an arbitrary attack, jump or cast into a held final pose.
         "mode":p.mode,"rate":p.time_scale,"hold":false,"hold_cycles":p.hold_cycles,"lock":p.lock_actions!=0,
-        "impulse":p.impulse,"propagate":p.propagate!=0})
+        "impulse":p.impulse,"propagate":p.propagate!=0,"fx":p.fx,"fx_script":p.fx_script,
+        "target":p.target.to_string(),"context":p.context});
+    // PhysicsDesc::BehaviorParams bit 0x10000. Preserve native visual/key
+    // identities in the local event. This adds no network message.
+    if p.vdesc_to_clone >> 24 == 0x1f {
+        event["clone_visual"]=json!(p.vdesc_to_clone);
+        if p.cloned_apr >> 24 == 0x28 {
+            event["clone_aspects"]=Value::Array(p.cloned_app_apr.iter()
+                .filter(|(_,value)|value.is_finite()).take(128)
+                .map(|(key,value)|json!({"table":p.cloned_apr,"key":key,"value":value})).collect());
+        }
+    }
+    event
 }
-fn position(p: &Position) -> Value {
+pub(super) fn position(p: &Position) -> Value {
     let [w, x, y, z] = p.rotation;
     // Native Heading is clockwise from +Y; native quaternion is a standard AC z rotation.
     let yaw = (2. * (w * z + x * y))
@@ -140,6 +152,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
         ServerEvent::CreateObject(o) => {
             let mut object=json!({"event":"object","id":o.id.to_string(),"visual":visual(&o.visual),
             "placement":o.physics.position.as_ref().map(position),"instance":o.physics.instance_stamp,"scale":o.weenie.scale.unwrap_or(1.0),
+            "sliders":o.physics.sliders.iter().filter(|(_,v,r)|v.is_finite() && r.is_finite()).collect::<Vec<_>>(),
             "position_stamp":o.physics.timestamps[0],"teleport":o.physics.timestamps[1],"force":o.physics.timestamps[2],
             "entity":o.weenie.entity_did,"icon":o.weenie.icon,"quantity":o.weenie.quantity,
             "name":o.weenie.name.as_ref().map(string),"parent":o.physics.parent.map(|p|p.0.to_string()),"holding":o.physics.parent.map(|p|p.1),
@@ -172,7 +185,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
         ServerEvent::UpdatePosition(p) | ServerEvent::PositionCell(p) => {
             json!({"event":"position","id":p.sender.id.to_string(),"instance":p.sender.instance,
             "cell":p.position.cell,"position":p.position.origin,"heading":p.heading_degrees,"motion":p.motion,"time":p.time,
-            "position_stamp":p.position_stamp,"teleport":p.teleport_stamp,"force":p.force_position_stamp,"impulse":p.impulse,"velocity":p.velocity})
+            "position_stamp":p.position_stamp,"teleport":p.teleport_stamp,"force":p.force_position_stamp,"contact":p.contact,"impulse":p.impulse,"velocity":p.velocity})
         }
         ServerEvent::DestroyObject(o) => {
             json!({"event":"remove","id":o.id.to_string(),"instance":o.instance})
@@ -208,7 +221,9 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                 // Story identity belongs to its owner, not to an attacker in a
                 // victim-owned damage story. Keep the native optional counter.
                 let mut out=vec![json!({"event":"story","id":o.sender.id.to_string(),"instance":o.sender.instance,
-                    "request":story.client_attack_context,"skill":story.skill,"animated":story.attacker_behavior.is_some()})];
+                    "request":story.client_attack_context,"skill":story.skill,"animated":story.attacker_behavior.is_some(),
+                    "basic":story.basic_attack(),"attacker":story.attacker.unwrap_or(o.sender.id).to_string(),
+                    "target":story.hooks.iter().find_map(|h|h.target).map(|id|id.to_string())})];
                 if let Some(p)=story.attacker_behavior.as_ref() {
                     let attacker=story.attacker.unwrap_or(o.sender.id);
                     let mut v=behavior(attacker,o.sender.instance,p);
@@ -217,16 +232,24 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     else if let Some(request)=story.client_attack_context {v["story_request"]=json!(request);}
                     out.push(v);
                 }
-                // Retail creates transient local missiles from these hooks;
-                // they do not arrive as CreateObject/InitializeMissile messages.
-                let missiles:Vec<_>=story.hooks.iter().filter(|h|matches!(h.kind(),2|3)).map(|h|
-                    json!({"kind":h.kind(),"anim_hook":h.anim_hook.unwrap_or(0),
+                // Preserve native result branches and packet order for the client's
+                // animation callbacks. Damage without a skill/result has no DAT cue.
+                let hooks:Vec<_>=story.hooks.iter().filter(|h|{
+                    // A victim-owned health delta (including a periodic tick)
+                    // reports the skill for damage text and last-attacker UI.
+                    // Its omitted indices must not recast the attacker's hook 0.
+                    let health_only = h.kind()==1 && h.target.unwrap_or(o.sender.id)==o.sender.id
+                        && h.target_health_change.is_some() && story.attacker_behavior.is_none()
+                        && h.attack_hook.is_none() && h.anim_hook.is_none() && h.weapon.is_none();
+                    matches!(h.kind(),2|3) || (!health_only && story.skill.is_some() && h.attack_result.is_some())
+                }).map(|h|
+                    json!({"kind":h.kind(),"anim_hook":h.anim_hook.unwrap_or(0),"attack_result":h.attack_result,
                         "attack_hook":h.attack_hook.unwrap_or(0),"target":h.target.unwrap_or(0).to_string(),
                         "weapon":h.weapon.unwrap_or(0).to_string()})).collect();
-                if !missiles.is_empty() {
-                    out.push(json!({"event":"story_missiles","id":o.sender.id.to_string(),"instance":o.sender.instance,
+                if !hooks.is_empty() {
+                    out.push(json!({"event":"story_hooks","id":o.sender.id.to_string(),"instance":o.sender.instance,
                         "attacker":story.attacker.unwrap_or(o.sender.id).to_string(),"skill":story.skill,
-                        "behavior":story.attacker_behavior.as_ref().map(|p|p.behavior).unwrap_or(0),"hooks":missiles}));
+                        "behavior":story.attacker_behavior.as_ref().map(|p|p.behavior).unwrap_or(0),"hooks":hooks}));
                 }
                 for hook in story.hooks {
                     if hook.kind()!=1 {continue;}
@@ -252,7 +275,19 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                 }
                 return out;
             }
-            ObjectAction::AddImpulse {direction,..} => json!({"event":"impulse","id":o.sender.id.to_string(),"instance":o.sender.instance,"direction":direction}),
+            ObjectAction::DoSlider {slider,value,time} if value.is_finite() && time.is_finite() =>
+                json!({"event":"slider","id":o.sender.id.to_string(),"instance":o.sender.instance,"slider":slider,"value":value,"time":time}),
+            ObjectAction::SetHoverHeight(value) if value.is_finite() =>
+                json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"hover","value":value}),
+            ObjectAction::AddTerrainModifier {terrain,modifier} =>
+                json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"terrain","terrain":terrain,"value":modifier}),
+            ObjectAction::ClearTerrainModifiers =>
+                json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"clear_terrain"}),
+            ObjectAction::AddImpulse {direction,contact} if direction.iter().all(|v|v.is_finite()) =>
+                json!({"event":"impulse","id":o.sender.id.to_string(),"instance":o.sender.instance,"direction":direction,"contact":contact!=0}),
+            ObjectAction::AddTargetedImpulse {target,magnitude,falloff,vertical} if magnitude.is_finite() && vertical.is_finite() =>
+                json!({"event":"impulse","id":o.sender.id.to_string(),"instance":o.sender.instance,
+                    "target":target.to_string(),"magnitude":magnitude,"falloff":falloff!=0,"vertical":vertical}),
             ObjectAction::SetVelocityScale(value) => json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"velocity","value":value}),
             ObjectAction::SetAccelerationScale(value) => json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"acceleration","value":value}),
             ObjectAction::SetJumpScale(value) => json!({"event":"motion","id":o.sender.id.to_string(),"instance":o.sender.instance,"parameter":"jump","value":value}),
@@ -273,6 +308,20 @@ fn convert(event: ServerEvent) -> Vec<Value> {
         },
         ServerEvent::PlayerDescription(p) => {
             let mut out = Vec::new();
+            // The optional gmWeenieDesc is not a second CreateObject. Carry
+            // it separately so login order cannot replace a world pose.
+            if p.weenie.is_some() || !p.package_ids.is_empty() || p.did != 0 {
+                let w=p.weenie.as_ref();
+                out.push(json!({"event":"player_description","did":p.did,
+                    "packages":p.package_ids,"package":w.and_then(|w|w.package_id),
+                    "entity":w.and_then(|w|w.entity_did),"icon":w.and_then(|w|w.icon),
+                    "name":w.and_then(|w|w.name.as_ref()).map(string),
+                    "scale":w.and_then(|w|w.scale).filter(|v|v.is_finite()),
+                    "faction":w.and_then(|w|w.faction_type),
+                    "pk_always_true":w.and_then(|w|w.pk_always_true),
+                    "pk_always_false":w.and_then(|w|w.pk_always_false),
+                    "selectable":w.filter(|w|w.data_mask & 0x00800000 != 0).and_then(|w|w.bitfield).map(|b|b&2!=0)}));
+            }
             // CBaseQualities::UnPack provides the same tables as later private
             // updates. In particular the recovery timestamp must survive login.
             let mut add=|key,value|out.extend(quality(QualityUpdate{object:None,quality:key,value}));
@@ -858,6 +907,54 @@ mod tests {
         assert_eq!(v[0]["parameter"],"descriptor");assert_eq!(v[0]["value"],0x32000000u32);
     }
     #[test]
+    fn player_description_preserves_distinct_package_ids_and_embedded_metadata() {
+        let mut p=Qualities::default();
+        p.did=0x47000010;p.package_ids=vec![(101,u32::MAX)];
+        p.weenie=Some(WeenieDesc{package_id:Some(123),entity_did:Some(0x47000011),
+            icon:Some(0x4100000a),name:Some(StringInfo{literal:Some("Test".into()),..Default::default()}),
+            data_mask:0x00800000,bitfield:Some(2),..Default::default()});
+        p.ints.push((0x106,3));
+        let v=convert(ServerEvent::PlayerDescription(Box::new(p)));
+        assert_eq!(v[0]["event"],"player_description");assert_eq!(v[0]["package"],123);
+        assert_eq!(v[0]["packages"][0][1],u32::MAX);assert_eq!(v[0]["name"]["literal"],"Test");
+        assert_eq!(v[0]["entity"],0x47000011u32);assert_eq!(v[0]["selectable"],true);
+        assert_eq!(v[1]["event"],"quality");
+        let b=convert(object(ObjectAction::DoBehavior(Box::new(BehaviorParams{
+            behavior:1,fx:15,fx_script:20,target:u64::MAX,..Default::default()}))));
+        assert_eq!(b[0]["fx"],15);assert_eq!(b[0]["fx_script"],20);
+        assert_eq!(b[0]["target"],u64::MAX.to_string());
+    }
+    #[test]
+    fn clone_visual_and_appearance_are_scoped_to_behavior() {
+        let p=BehaviorParams{bitfield:0x12001,behavior:0x4100008f,target:u64::MAX,
+            vdesc_to_clone:0x1f000026,cloned_apr:0x28000001,
+            cloned_app_apr:vec![(3,0.25),(4,f32::NAN)],..Default::default()};
+        let event=behavior(7,1,&p);
+        assert_eq!(event["target"],u64::MAX.to_string());
+        assert_eq!(event["clone_visual"],p.vdesc_to_clone);
+        assert_eq!(event["clone_aspects"],json!([{"table":0x28000001,"key":3,"value":0.25}]));
+        assert!(behavior(7,1,&BehaviorParams::default()).get("clone_visual").is_none());
+    }
+    #[test]
+    fn physics_events_preserve_network_sliders_modifiers_and_impulse_targets() {
+        let v=convert(ServerEvent::CreateObject(Box::new(CreateObject {
+            id:42,visual:VisualDesc::default(),weenie:WeenieDesc::default(),
+            physics:PhysicsDesc{instance_stamp:12,sliders:vec![(0x4000001d,0.25,-0.5),(3,f32::NAN,1.)],..Default::default()}})));
+        assert_eq!(v[0]["sliders"],json!([[0x4000001d,0.25,-0.5]]));
+        let v=convert(object(ObjectAction::DoSlider{slider:0x4000001d,value:0.25,time:2.}));
+        assert_eq!(v[0]["instance"],7);assert_eq!(v[0]["time"],2.);
+        assert!(convert(object(ObjectAction::DoSlider{slider:7,value:f32::NAN,time:0.})).is_empty());
+        let v=convert(object(ObjectAction::SetHoverHeight(-1.)));
+        assert_eq!(v[0]["parameter"],"hover");assert_eq!(v[0]["value"],-1.);
+        let v=convert(object(ObjectAction::AddTerrainModifier{terrain:0x80000001,modifier:32}));
+        assert_eq!(v[0]["terrain"],0x80000001u32);assert_eq!(v[0]["value"],32);
+        assert_eq!(convert(object(ObjectAction::ClearTerrainModifiers))[0]["parameter"],"clear_terrain");
+        let v=convert(object(ObjectAction::AddTargetedImpulse{target:u64::MAX,magnitude:-4.,falloff:1,vertical:0.5}));
+        assert_eq!(v[0]["target"],u64::MAX.to_string());assert_eq!(v[0]["falloff"],true);
+        assert_eq!(v[0]["magnitude"],-4.);assert_eq!(v[0]["vertical"],0.5);
+        assert!(convert(object(ObjectAction::AddImpulse{direction:[f32::INFINITY,0.,0.],contact:1})).is_empty());
+    }
+    #[test]
     fn look_events_preserve_instance_targets_clear_and_initial_state() {
         for target in [0x8140000000030043,u64::MAX,0] {
             let v=convert(object(ObjectAction::LookAt(target)));
@@ -933,6 +1030,58 @@ mod tests {
         assert_eq!(v.len(),1);assert_eq!(v[0]["animated"],false);assert!(v[0]["request"].is_null());
     }
     #[test]
+    fn victim_health_ticks_do_not_restart_the_attacker_cast() {
+        let mut s=PhysicsStory{attacker:Some(22),skill:Some(0x59),hooks:vec![
+            StoryHook{bitfield:0x981,attack_result:Some(0x40000008),target:Some(9313444029402382339),
+                target_health_change:Some(-2),..Default::default()}],..Default::default()};
+        let events=convert(object(ObjectAction::DoStory(Box::new(s.clone()))));
+        assert!(!events.iter().any(|e|e["event"]=="story_hooks"));
+        assert!(events.iter().any(|e|e["event"]=="hit" && e["damage"]==2));
+        assert!(events.iter().any(|e|e["event"]=="story_target"));
+        // An explicit index is a real callback, including an explicit zero.
+        s.hooks[0].attack_hook=Some(0);
+        s.hooks[0].bitfield|=0x400;
+        let events=convert(object(ObjectAction::DoStory(Box::new(s))));
+        assert!(events.iter().any(|e|e["event"]=="story_hooks"));
+    }
+    #[test]
+    fn skill_results_retain_per_target_hooks_without_duplicating_health_changes() {
+        let s=PhysicsStory{attacker:Some(22),skill:Some(0x114),hooks:vec![
+            StoryHook{bitfield:0x781,anim_hook:Some(1),attack_hook:Some(0),target:Some(33),
+                attack_result:Some(0x40000008),..Default::default()},
+            StoryHook{bitfield:0xf81,anim_hook:Some(1),attack_hook:Some(1),target:Some(44),
+                attack_result:Some(0x4000000b),target_health_change:Some(-12),..Default::default()},
+            StoryHook{bitfield:0x181,target:Some(55),attack_result:Some(0x40000009),..Default::default()}
+        ],..Default::default()};
+        let v=convert(object(ObjectAction::DoStory(Box::new(s))));
+        assert_eq!(v[1]["event"],"story_hooks");
+        let hooks=v[1]["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(),3);
+        for (i,result) in [0x40000008,0x4000000b,0x40000009].iter().enumerate() {
+            assert_eq!(hooks[i]["attack_result"],*result);
+            assert_eq!(hooks[i]["target"],(33+i*11).to_string());
+        }
+        assert_eq!(hooks[1]["attack_hook"],1);
+        assert_eq!(hooks[2]["attack_hook"],0);
+        assert_eq!(v.iter().filter(|e|e["event"]=="hit").count(),1);
+    }
+    #[test]
+    fn launch_story_identifies_the_basic_attacker_before_impact() {
+        // pkt_2017-1-22_1485085945_log.pcap, first bow release
+        let words: &[u32] = &[0x100a8,0xe237,0x21300000,0x2ca0002,0x36,0xe237,0x21300000,
+            0x625,0x410000e2,0x3f9086a9,1,1,0,0xc7,2,2,0x323,0x890db6f1,0x81300000,0x890db4b5,0x81300000,1];
+        let data = words.iter().flat_map(|w|w.to_le_bytes()).collect::<Vec<_>>();
+        let events = convert(ServerEvent::decode(&data,Build::Legions7160).unwrap());
+        let story = &events[0];
+        assert_eq!(story["event"],"story");
+        assert_eq!(story["attacker"],story["id"]);
+        assert_eq!(story["basic"],true);
+        assert_eq!(story["animated"],true);
+        assert_eq!(story["target"],0x81300000890db6f1u64.to_string());
+        assert!(story["request"].is_null());
+        assert!(!events.iter().any(|e|e["event"]=="hit"));
+    }
+    #[test]
     fn story_missile_preparation_and_release_keep_native_indices_and_order() {
         let s=PhysicsStory{attacker:Some(22),skill:Some(0x316),attacker_behavior:Some(BehaviorParams{
             behavior:0x4100001f,..Default::default()}),hooks:vec![
@@ -940,7 +1089,7 @@ mod tests {
                 StoryHook{bitfield:3,anim_hook:Some(2),attack_hook:Some(1),weapon:Some(u64::MAX),target:Some(33),..Default::default()}],..Default::default()};
         let v=convert(object(ObjectAction::DoStory(Box::new(s))));
         assert_eq!(v[1]["event"],"behavior");
-        let m=&v[2];assert_eq!(m["event"],"story_missiles");
+        let m=&v[2];assert_eq!(m["event"],"story_hooks");
         assert_eq!(m["id"],"9313444029402382339");assert_eq!(m["instance"],7);
         assert_eq!(m["attacker"],"22");assert_eq!(m["skill"],0x316);
         assert_eq!(m["hooks"][0]["kind"],2);assert_eq!(m["hooks"][1]["kind"],3);
@@ -1012,6 +1161,7 @@ mod tests {
             position:CellPosition{cell:0x03fd0113,origin:[1.,2.,3.]},heading_degrees:45.,motion:[0.;3],contact:true,
             position_stamp:101,teleport_stamp:3,force_position_stamp:4,jump:false,impulse:true,velocity:Some([0.,0.,2.])}));
         assert_eq!(update[0]["position_stamp"],101);assert_eq!(update[0]["instance"],0);
+        assert_eq!(update[0]["contact"],true);
         assert_eq!(update[0]["impulse"],true);assert_eq!(update[0]["velocity"],json!([0.,0.,2.]));
     }
 }

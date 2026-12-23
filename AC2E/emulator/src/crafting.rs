@@ -126,17 +126,30 @@ pub fn skill_update(id:u32,book:&crate::professions::Book)->Result<Vec<u8>,World
 }
 pub fn learned_recipe(id:u32)->Result<Vec<u8>,WorldError>{crate::script::private_call(0x8206001b,&crate::script::integer(id))}
 pub fn initialization_book(authorized:bool,book:&crate::professions::Book)->Result<Vec<Vec<u8>>,WorldError>{
-    initialization_with_quests(authorized,book,&crate::quests::Book::default())
+    initialization_with_quests(authorized,book,&crate::quests::Book::default(),1)
 }
-pub fn initialization_with_quests(authorized:bool,book:&crate::professions::Book,quest:&crate::quests::Book)->Result<Vec<Vec<u8>>,WorldError>{
-    let skills:Vec<_>=crate::professions::catalog().skills.iter().filter(|_|authorized).collect();
-    let recipes:Vec<_>=crate::professions::catalog().recipes.iter().filter(|r|authorized&&quest.arwic.allowed(r.id)&&quest.nature.allowed(r.id)&&quest.esper.allowed(r.id,crate::recovered_quests::now())).collect();
+pub fn initialization_with_quests(authorized:bool,book:&crate::professions::Book,quest:&crate::quests::Book,race:u32)->Result<Vec<Vec<u8>>,WorldError>{
+    let skills:Vec<_>=crate::professions::catalog().skills.iter()
+        .chain(crate::professions::drudge().skills.iter().filter(|_| crate::data_profile::unconverted_7230()))
+        .filter(|_|authorized).collect();
+    let now=crate::recovered_quests::now();
+    let mut recipes:Vec<_>=crate::professions::catalog().recipes.iter()
+        .filter(|r|authorized && quest.arwic.allowed(r.id) && quest.nature.allowed(r.id) && quest.esper.allowed(r.id,now)
+            && crate::esper_camp::recipe_for_race(r.id, race))
+        .map(|r| r.id).collect();
+    if authorized { recipes.extend(quest.lost_wish.recipes()); recipes.extend(quest.osteth.lessons.recipes()); }
+    if authorized && quest.missions.phase(crate::warder_missions::CRAG,now)==2 {
+        recipes.push(crate::warder_missions::RECIPE);
+    }
+    if authorized && quest.windmill.map_recipe && quest.windmill.active(now) {
+        recipes.push(crate::windmill::MAP_RECIPE);
+    }
     let mut objects=vec![PanelObject::interpreted(0x1d2,&[(u32::MAX,1),(0,3),(0,4),(0,0x83),(0,0xcd),(2,1),(3,1)])];
     let mut sh=vec![skills.len()as u32];for(i,s)in skills.iter().enumerate(){sh.extend([s.id,4+i as u32]);}
-    let mut rh=vec![recipes.len()as u32];for(i,r)in recipes.iter().enumerate(){rh.extend([r.id,4+skills.len()as u32+i as u32]);}
+    let mut rh=vec![recipes.len()as u32];for(i,r)in recipes.iter().enumerate(){rh.extend([*r,4+skills.len()as u32+i as u32]);}
     objects.push(PanelObject::native(0x11,&sh));objects.push(PanelObject::native(0x11,&rh));
     objects.extend(skills.iter().map(|s|panel_skill(s.id,&book.get(s.id))));
-    objects.extend(recipes.iter().map(|r|panel_recipe(r.id)));
+    objects.extend(recipes.iter().map(|r|panel_recipe(*r)));
     Ok(vec![crate::script::private_call(INITIALIZE,&panel_graph(&objects))?])
 }
 
@@ -424,7 +437,9 @@ impl ExecuteRequest {
             data: arguments,
             position: 0,
         };
-        let primary = r.iid()?;
+        // Empty map crafts have a null helper, unlike ordinary ingredient requests.
+        r.expect(2)?;
+        let primary = u64::from(r.word()?) | (u64::from(r.word()?) << 32);
         r.expect(5)?;
         r.expect(1)?;
         if [0, u32::MAX].contains(&r.word()?) {
@@ -454,7 +469,16 @@ impl ExecuteRequest {
         let spinner = r.integer()?;
         let recipe = r.integer()?;
         r.finish()?;
-        if spinner > 1000 || recipe >> 24 != 0x6f || count>0&&!identities.contains(&primary)
+        // January 16 #42061 uses the hammer as helper, January 22 #718
+        // uses Iron. The server verifies the separate helper against the bag.
+        // Capture 1484948355 #107058 carries the last corpse separately from the three inputs.
+        let separate_helper = (recipe == crate::warder_missions::RECIPE && count == 3) || recipe == crate::arwic_mines::RECIPE && count == 1 && ingredients.contains_key(&1);
+        // 1484170269 #26083 has three real IIDs and a null helper.
+        // #9088 carries a separate helper. It never supplies an ingredient.
+        let lost_wish = spinner == 0 && matches!((recipe, count),
+            (crate::lost_wish::ANTIDOTE, 2) | (crate::lost_wish::PATTERN, 3));
+        if primary == u64::MAX || (primary == 0 && !lost_wish && !(recipe == crate::windmill::MAP_RECIPE && count == 0 && spinner == 0))
+            || spinner > 1000 || recipe >> 24 != 0x6f || (count > 0 && !identities.contains(&primary) && !separate_helper && !lost_wish)
             || (identities.len()!=count && recipe!=crate::nature_gathering::RECIPE) {
             return Err(WorldError::InvalidValue);
         }
@@ -699,6 +723,27 @@ pub fn rank(skill: u32, crafting_xp: u64) -> Option<CraftRank> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mines_helper_is_independent_of_consumed_iron() {
+        let iron = crate::inventory::ITEM_NAMESPACE + 2;
+        let hammer = iron - 1;
+        for helper in [hammer, iron] {
+            let mut bytes = crate::script::identity(helper);
+            for word in [5u32, 1, 0x17560, 0x44000100, 0, 0xffff0008, 0x02000001, 1] {
+                bytes.extend(word.to_le_bytes());
+            }
+            bytes.extend(iron.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+            bytes.extend(crate::script::integer(0));
+            bytes.extend(crate::script::integer(crate::arwic_mines::RECIPE));
+            let request = ExecuteRequest::decode(&bytes).unwrap();
+            assert_eq!((request.primary, request.ingredients[&1]), (helper, iron));
+            bytes.truncate(bytes.len()-8);
+            bytes.extend(crate::script::integer(0x6f001f17));
+            assert_eq!(ExecuteRequest::decode(&bytes).is_ok(), helper == iron);
+        }
+    }
 
     #[test]
     fn shared_ingredient_wire_identity_is_only_allowed_for_garland() {
