@@ -17,11 +17,15 @@ pub struct DroppedItem {
 impl DroppedItem {
     pub fn id(&self) -> u64 { 0x8180000000000000 | (self.item.id & 0x0000ffffffffffff) }
 }
-fn remove(inventory: &Inventory, item: u64) -> io::Result<(Inventory, Item)> {
+fn remove(inventory: &Inventory, item: u64, legacy_dense: bool) -> io::Result<(Inventory, Item)> {
     let owned = inventory.items().find(|v| v.id == item).cloned()
         .ok_or_else(|| invalid("Item is not in your backpack."))?;
     if !matches!(owned.location, Location::Bag(_)) {return Err(invalid("Unequip the item before dropping it."));}
-    let next = inventory.apply(&Command::ConsumeStackDense { item, quantity: owned.quantity }).map_err(io::Error::other)?;
+    let command = Command::ConsumeStackDense { item, quantity: owned.quantity };
+    // wd1 predates separate packs. A drop shifted every later bag slot,
+    // including items past slot 41 referenced by subsequent journal events.
+    let command = if legacy_dense { Command::LegacyDense(Box::new(command)) } else { command };
+    let next = inventory.apply(&command).map_err(io::Error::other)?;
     Ok((next, owned))
 }
 fn grant(inventory: &Inventory, drop: &DroppedItem, new_id: u64) -> io::Result<(Inventory, Item)> {
@@ -36,7 +40,7 @@ impl Store {
         let saved=self.characters.get(&character).filter(|c|!c.deleted && c.account==account && c.progression.alive())
             .ok_or_else(|| invalid("You must be alive to drop items."))?;
         if !placement.valid() || self.drops.len()>=MAX_DROPS {return Err(invalid("No room for more ground items."));}
-        let (_,item)=remove(&saved.inventory,item)?;
+        let (_,item)=remove(&saved.inventory,item,false)?;
         if crate::sundering::quest_item(item.definition) {
             return Err(invalid("This item belongs to the Vault of the Sundering quest and must stay with you."));
         }
@@ -56,7 +60,7 @@ impl Store {
     }
     pub fn drop_item(&mut self, account: &str, character: u64, item: u64, placement: Placement) -> io::Result<DroppedItem> {
         let dropped=self.drop_candidate(account,character,item,placement)?;
-        let (next,_)=remove(&self.characters[&character].inventory,item)?;
+        let (next,_)=remove(&self.characters[&character].inventory,item,false)?;
         self.append_record(&format!("wd2\t{character}\t{item}\t{}\t{}",encode_placement(placement),dropped.expires_at.unwrap()))?;
         self.characters.get_mut(&character).unwrap().inventory=next;
         self.drops.insert(dropped.id(),dropped.clone());
@@ -112,7 +116,7 @@ pub(super) fn replay(fields: &[&str], characters: &mut BTreeMap<u64,Character>, 
     let saved=characters.get_mut(&character).filter(|c|!c.deleted && c.progression.alive()).ok_or_else(||invalid("Invalid ground-item character"))?;
     if matches!(fields[0], "wd1" | "wd2") {
         let placement=decode_placement(fields[3])?;
-        let (next,item)=remove(&saved.inventory,id)?;
+        let (next,item)=remove(&saved.inventory,id,fields[0]=="wd1")?;
         let expires_at = fields.get(4).map(|s| s.parse::<u64>().map_err(|_| invalid("Invalid ground-item deadline"))).transpose()?;
         if expires_at == Some(0) { return Err(invalid("Invalid ground-item deadline")); }
         let dropped=DroppedItem {item,placement,expires_at};
@@ -131,6 +135,31 @@ pub(super) fn replay(fields: &[&str], characters: &mut BTreeMap<u64,Character>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_drop_shifts_items_across_pack_boundaries_only_for_wd1() {
+        let dir = std::env::temp_dir().join(format!("ac2-drop-order-{}", std::process::id()));
+        let mut store = Store::open(&dir).unwrap();
+        let id = store.create("owner", "Owner").unwrap().id;
+        let first = store.next_item_id().unwrap();
+        for slot in 0..44 {
+            let item = crate::item_services::potion(store.next_item_id().unwrap(), slot);
+            store.inventory_command("owner", id, Command::Grant(item)).unwrap();
+        }
+        let placement = encode_placement(Placement::HUMAN_START);
+        store.append_record(&format!("wd1\t{id}\t{first}\t{placement}")).unwrap();
+        drop(store);
+        let mut store = Store::open(&dir).unwrap();
+        let location = |s: &Store, item| s.characters[&id].inventory.items().find(|i| i.id == item).unwrap().location;
+        assert_eq!(location(&store, first + 42), Location::Bag(41));
+        assert_eq!(location(&store, first + 43), Location::Bag(42));
+        store.drop_item("owner", id, first + 1, Placement::HUMAN_START).unwrap();
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(location(&store, first + 42), Location::Bag(40));
+        assert_eq!(location(&store, first + 43), Location::Bag(42));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn expiration_migrates_legacy_drops_once_and_removes_them_durably() {
         let dir = std::env::temp_dir().join(format!("ac2-expiring-drops-{}",std::process::id()));
