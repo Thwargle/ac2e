@@ -1,0 +1,11 @@
+AC2:Unreal 0.11.12 for Windows x64 and Linux x86_64
+
+Minimap fixes
+
+Monsters now use orange Xs at or below your level and red Xs above it. Group monsters use darker shades. NPCs, teaching stones, portals and lifestones use their own symbols and colors.
+
+Player markers reflect fellowship, allegiance, kingdom and hostility. Summons and loot reflect ownership when the server provides it. Turn on Items in the radar options to see loot.
+
+Hovering and clicking now pick the same object when markers overlap. The selection outline uses the marker's own color.
+
+The client reads marker styles from your installed Legions or Icefire data. Keep your current DAT folder and server settings.
