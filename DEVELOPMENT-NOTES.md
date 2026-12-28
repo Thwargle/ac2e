@@ -383,7 +383,9 @@ preference. Contacts use native category colors and pixel symbols instead of
 uniform yellow squares. Classification follows installed script inheritance and
 DAT overrides, including nonselectable and hidden blips. Filtering also removes
 radar hit targets without clearing the selected world object. Items are hidden
-by default, as in retail; faction and relative-level color variants remain work.
+by default. Monster colors track level and group status. Player markers use
+fellowship, allegiance, hostility and kingdom relationships. The [radar notes](Unreal/README.md#native-world-map-and-radar)
+describe the per-DAT audit and rendered pixel test.
 
 Options now use native row spacing and a working scrollbar: wheel, arrows and
 thumb dragging stay synchronized through the full list. Apply and Revert enable

@@ -49,6 +49,8 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
         auto Desc=MakeShared<FJsonObject>();
         Desc->SetStringField(TEXT("event"),TEXT("player_description"));
         Desc->SetNumberField(TEXT("icon"),0x41000003);
+        Desc->SetNumberField(TEXT("faction"),1);
+        Desc->SetStringField(TEXT("monarch"),TEXT("18446744073709551615"));
         auto Name=MakeShared<FJsonObject>();Name->SetStringField(TEXT("literal"),TEXT("Player name"));
         Desc->SetObjectField(TEXT("name"),Name);
         TArray<TSharedPtr<FJsonValue>> Pair{MakeShared<FJsonValueNumber>(100),MakeShared<FJsonValueNumber>(MAX_uint32)};
@@ -58,6 +60,39 @@ bool FAC2AutoTargetTest::RunTest(const FString&)
         TestTrue(TEXT("Private metadata updates the player without replacing the world actor"),
             Existing.Name==TEXT("Player name") && Existing.Icon==0x41000003 && Existing.Placed && Existing.Instance==7 &&
             Net.PlayerPackages.FindRef(100)==MAX_uint32 && Net.Objects[Enemy]->Name==Enemy);
+    }
+    {
+        const auto ReadRadar=[&](){
+            const auto Contacts=Net.RadarContacts();
+            const auto* Match=Contacts.FindByPredicate([&](const auto& C){return C.Id==Enemy;});
+            TestNotNull(TEXT("Placed contact on radar"),Match);
+            return Match?Match->Context:AC2Radar::FContext{};
+        };
+        auto& Contact=*Net.Objects[Enemy];
+        Contact.RadarIdentity.Faction=2;
+        TestFalse(TEXT("Missing region does not imply hostile"),ReadRadar().Hostile);
+        auto Region=MakeShared<FJsonObject>();Region->SetStringField(TEXT("event"),TEXT("pvp_status"));
+        Region->SetNumberField(TEXT("region"),2);Net.Handle(Region);
+        TestTrue(TEXT("Opposing kingdoms in conflict"),ReadRadar().Hostile);
+        Contact.RadarIdentity.AlwaysFalse=2;
+        TestFalse(TEXT("Defender protection suppresses conflict"),ReadRadar().Hostile);
+        Contact.RadarIdentity.AlwaysFalse=0;
+        auto Q=MakeShared<FJsonObject>();Q->SetStringField(TEXT("event"),TEXT("quality"));
+        Q->SetStringField(TEXT("id"),Enemy);Q->SetNumberField(TEXT("instance"),7);
+        Q->SetNumberField(TEXT("table"),4);Q->SetNumberField(TEXT("key"),2000);Q->SetNumberField(TEXT("value"),1);
+        Net.Handle(Q);
+        TestTrue(TEXT("Faction update changes existing marker"),ReadRadar().SameFaction && !ReadRadar().Hostile);
+        Q->SetNumberField(TEXT("table"),5);Q->SetNumberField(TEXT("key"),0x1c4);
+        Q->SetStringField(TEXT("value"),TEXT("18446744073709551615"));Net.Handle(Q);
+        TestTrue(TEXT("Full-width monarch from description and update"),ReadRadar().SameMonarch);
+        Net.Fellows.AddDefaulted_GetRef().Id=Enemy;
+        Contact.Killer=Enemy;Net.FellowshipLooting=1;
+        TestTrue(TEXT("Fellowship and shared loot react to membership"),ReadRadar().Fellow && ReadRadar().LootClaim);
+        Net.Fellows.Reset();
+        TestFalse(TEXT("Leaving fellowship removes shared loot"),ReadRadar().LootClaim);
+        Net.FellowshipLooting=0;Contact.Killer.Reset();Contact.RadarIdentity={};
+        Region->SetNumberField(TEXT("region"),0);Net.Handle(Region);
+        Net.RadarViewer={};
     }
     auto Story=[&](uint32 Skill,const FString& Attacker,const FString& Owner,int32 Stamp=7,const FString& Target=TEXT("101")){
         auto J=MakeShared<FJsonObject>();J->SetStringField(TEXT("event"),TEXT("story_target"));J->SetStringField(TEXT("id"),Target);

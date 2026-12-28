@@ -627,6 +627,7 @@ void FAC2Network::ClearWorld()
     WornSlots.Reset();
     InventoryOwnership.Reset();InventoryKnown=false;
     PlayerId.Reset();
+    RadarViewer={};RadarRegionBase=RadarRegionOverride=0;NextRadarOrder=0;
     LastTellSender.Reset();
     LastTellRecipient.Reset();
     TargetId.Reset();
@@ -1198,17 +1199,57 @@ void FAC2Network::AppendFoliageContacts(TArray<FAC2FoliageContact>& Contacts,con
     });
     for(const auto& C:Nearby){if(Contacts.Num()>=AC2FoliageContactLimit)break;Contacts.Add(C);}
 }
+void FAC2Network::FRadarIdentity::Read(const TSharedPtr<FJsonObject>& J)
+{
+    J->TryGetStringField(TEXT("monarch"),Monarch);
+    double V;
+    if(J->TryGetNumberField(TEXT("faction"),V))Faction=uint32(int64(V));
+    if(J->TryGetNumberField(TEXT("pk_always_true"),V))AlwaysTrue=uint32(int64(V));
+    if(J->TryGetNumberField(TEXT("pk_always_false"),V))AlwaysFalse=uint32(int64(V));
+}
+
 TArray<FAC2Network::FRadarContact> FAC2Network::RadarContacts() const
 {
     TArray<FRadarContact> Result;
     if (!IsWorld()) return Result;
     const bool Indoors = (Cell & 0xffff) >= 0x100;
+    const auto* Profile=Mode->Characters.Active();
+    const FString& Monarch=RadarViewer.Monarch.IsEmpty()?AllegianceMonarch:RadarViewer.Monarch;
+    const int32 RadarRegion=RadarRegionOverride?RadarRegionOverride:RadarRegionBase;
+    const auto IsFellow=[this](const FString& Id){
+        return Fellows.ContainsByPredicate([&](const auto& F){return F.Id==Id;});
+    };
     for (const auto &E : Objects)
     {
         const auto &O = *E.Value;
-        if (!Targetable(E.Key,O)) continue;
+        if (!Targetable(E.Key,O) || InventoryOwnership.Contains(E.Key)) continue;
         if (((O.Cell & 0xffff) >= 0x100) != Indoors || (Indoors && (O.Cell >> 16) != (Cell >> 16))) continue;
-        Result.Add({E.Key, O.Name, O.Actor, O.Entity, O.RadarShape, O.Health, O.RadarSelectable, O.RadarColor});
+        FRadarContact C{E.Key,O.Name,O.Actor,O.Entity?O.Entity:O.RadarPackage,O.RadarShape,
+            O.Dead?0.f:O.Health,O.RadarSelectable,O.RadarColor,{},O.RadarOrder};
+        auto& R=C.Context;
+        R.Level=O.RadarLevel;R.Group=O.RadarGroup;R.ViewerLevel=Profile?Profile->Level:1;
+        R.Fellow=IsFellow(E.Key);
+        R.SameMonarch=!Monarch.IsEmpty() && Monarch!=TEXT("0") && Monarch==O.RadarIdentity.Monarch;
+        R.Summoned=!O.Summoner.IsEmpty() && O.Summoner!=TEXT("0");
+        R.OwnSummon=R.Summoned && O.Summoner==PlayerId;
+        R.LootClaim=O.Claimant==PlayerId || ((O.Claimant.IsEmpty() || O.Claimant==TEXT("0")) &&
+            (FellowshipLooting==1 || FellowshipLooting==3) && IsFellow(O.Killer));
+        // The two faction comparisons in CPlayer / MonsterTemplate use the
+        // local conflict region. Never infer PvP from a missing region.
+        const auto& Other=O.RadarIdentity;
+        if(Other.Faction.IsSet() && RadarViewer.Faction.IsSet()){
+            const uint32 A=*Other.Faction,B=*RadarViewer.Faction;
+            constexpr uint32 Neutral=0x80000000u;
+            R.SameFaction=A==B && A!=Neutral;
+            const bool Conflict=(RadarRegion==2 && A!=B && A!=Neutral && B!=Neutral) ||
+                ((RadarRegion==3 || RadarRegion==5) && A!=B) || RadarRegion==4;
+            // PKInfo's player bit is 2 for the defender and 2<<4 for the
+            // attacker. The later CPlayer also marks cross-faction 0xc0000.
+            const bool Blocked=(Other.AlwaysFalse&2u) || (RadarViewer.AlwaysFalse&0x20u) ||
+                (A==B && ((Other.AlwaysFalse&0x20000u) || (RadarViewer.AlwaysFalse&0x10000u)));
+            R.Hostile=(PublicIcefire && (Other.AlwaysTrue&0xc0000u) && A!=B) || (Conflict && !Blocked);
+        }
+        Result.Add(MoveTemp(C));
     }
     Result.Sort([](const auto &A, const auto &B) { return A.Id < B.Id; });
     return Result;
@@ -2461,7 +2502,9 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     { LastSceneChange=Time; ++SceneRevision; }
     if (Event == TEXT("pvp_status")) {
         if(J->HasField(TEXT("server")))ServerPKStatus=uint32(N(J,TEXT("server")));
-        PKStatus=ServerPKStatus ? ServerPKStatus : uint32(N(J,TEXT("region")));
+        RadarRegionOverride=ServerPKStatus;
+        RadarRegionBase=int32(N(J,TEXT("region"),RadarRegionBase));
+        PKStatus=ServerPKStatus ? ServerPKStatus : uint32(RadarRegionBase);
         return;
     }
     if (Event == TEXT("link_status")) {
@@ -3125,6 +3168,7 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
     if(Event==TEXT("player_description"))
     {
         PlayerDescription=J;
+        RadarViewer.Read(J);
         PlayerPackages.Reset();
         const TArray<TSharedPtr<FJsonValue>>* Packages;
         if(J->TryGetArrayField(TEXT("packages"),Packages))for(const auto& Pair:*Packages)
@@ -3566,6 +3610,25 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             int32(N(J,TEXT("instance"),(*Object)->Instance))!=(*Object)->Instance)return;
         InvalidateExamination(Id);
         const uint32 Table=N(J,TEXT("table")),Key=N(J,TEXT("key"));
+        if(auto* Object=Objects.Find(Id);Object || Id==PlayerId){
+            auto& Identity=Id==PlayerId?RadarViewer:(*Object)->RadarIdentity;
+            if(Table==5 && Key==0x1c4)Identity.Monarch=S(J,TEXT("value"));
+            if(Table==4 && Key==2000)Identity.Faction=uint32(int64(N(J,TEXT("value"))));
+            if(Table==4 && Key==0x226)Identity.AlwaysTrue=uint32(int64(N(J,TEXT("value"))));
+            if(Table==4 && Key==0x227)Identity.AlwaysFalse=uint32(int64(N(J,TEXT("value"))));
+            if(Table==4 && (Key==2001 || Key==2003) && Id==PlayerId){
+                if(Key==2001)RadarRegionOverride=int32(N(J,TEXT("value")));
+                else RadarRegionBase=int32(N(J,TEXT("value")));
+                ServerPKStatus=RadarRegionOverride;
+                PKStatus=ServerPKStatus?ServerPKStatus:uint32(RadarRegionBase);
+            }
+            if(Object){
+                if(Table==4 && Key==0x12e)(*Object)->RadarLevel=int32(N(J,TEXT("value")));
+                if(Table==1 && Key==9515)(*Object)->RadarGroup=N(J,TEXT("value"))!=0;
+                if(Table==5 && Key==0x142)(*Object)->Claimant=S(J,TEXT("value"));
+                if(Table==5 && Key==0x140)(*Object)->Killer=S(J,TEXT("value"));
+            }
+        }
         if(Table==4){
             if(auto* Object=Objects.Find(Id);Object && (*Object)->SelectionVitals.IsSet()){
                 auto& Vitals=(*Object)->SelectionVitals.GetValue();
@@ -3801,6 +3864,14 @@ void FAC2Network::Handle(const TSharedPtr<FJsonObject> &J)
             Obj.Health=-1;Obj.MaxHealth=0;Obj.DamageFX=-1;
         }
         Obj.RadarShape.Reset();Obj.RadarSelectable.Reset();Obj.RadarColor.Reset();
+        if(NewInstance || !Obj.RadarOrder){
+            Obj.RadarOrder=++NextRadarOrder;
+            Obj.RadarIdentity={};Obj.RadarLevel.Reset();Obj.RadarGroup.Reset();
+        }
+        Obj.RadarPackage=uint32(N(J,TEXT("package")));
+        Obj.RadarIdentity.Read(J);
+        if(IsPlayer)RadarViewer.Read(J);
+        Obj.Claimant=S(J,TEXT("claimant"));Obj.Killer=S(J,TEXT("killer"));
         // Behavior/mode stamps are instance stamps. Retain the create stamp so
         // valid server actions are not compared against an uninitialized zero.
         Obj.Instance=int32(N(J,TEXT("instance")));

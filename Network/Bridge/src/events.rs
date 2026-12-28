@@ -161,6 +161,16 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                 object["selectable"]=json!(o.weenie.bitfield.unwrap_or(0) & 2 != 0);
             }
             if let Some(summoner)=o.weenie.pet_summoner {object["summoner"]=json!(summoner.to_string());}
+            // InqRadarLook also reads the initial gmWeenieDesc. These fields
+            // need not be repeated in a later quality update.
+            for (key,id) in [("monarch",o.weenie.monarch),("claimant",o.weenie.claimant),("killer",o.weenie.killer)] {
+                if let Some(id)=id {object[key]=json!(id.to_string());}
+            }
+            for (key,value) in [("faction",o.weenie.faction_type),("pk_always_true",o.weenie.pk_always_true),
+                                ("pk_always_false",o.weenie.pk_always_false)] {
+                if let Some(value)=value {object[key]=json!(value);}
+            }
+            if let Some(package)=o.weenie.package_id {object["package"]=json!(package);}
             let mut out=vec![object];
             // Late observers receive an already moving missile in PhysicsDesc,
             // without a second InitializeMissile event.
@@ -318,6 +328,7 @@ fn convert(event: ServerEvent) -> Vec<Value> {
                     "name":w.and_then(|w|w.name.as_ref()).map(string),
                     "scale":w.and_then(|w|w.scale).filter(|v|v.is_finite()),
                     "faction":w.and_then(|w|w.faction_type),
+                    "monarch":w.and_then(|w|w.monarch).map(|id|id.to_string()),
                     "pk_always_true":w.and_then(|w|w.pk_always_true),
                     "pk_always_false":w.and_then(|w|w.pk_always_false),
                     "selectable":w.filter(|w|w.data_mask & 0x00800000 != 0).and_then(|w|w.bitfield).map(|b|b&2!=0)}));
@@ -1124,9 +1135,18 @@ mod tests {
         for (mask,flags,expected) in [(0,2,None),(0x00800000,0,Some(false)),(0x00800000,2,Some(true))] {
             let out=convert(ServerEvent::CreateObject(Box::new(CreateObject {
                 id:21,visual:VisualDesc::default(),physics:PhysicsDesc::default(),
-                weenie:WeenieDesc{data_mask:mask,bitfield:Some(flags),pet_summoner:Some(0x8140000000030003),..Default::default()}})));
+                weenie:WeenieDesc{data_mask:mask,bitfield:Some(flags),pet_summoner:Some(0x8140000000030003),
+                    monarch:Some(u64::MAX),claimant:Some(2),killer:Some(3),faction_type:Some(i32::MIN),
+                    pk_always_true:Some(2),pk_always_false:Some(1),package_id:Some(6820),..Default::default()}})));
             assert_eq!(out[0]["selectable"].as_bool(),expected);
             assert_eq!(out[0]["summoner"],"9313444029402382339");
+            assert_eq!(out[0]["monarch"],u64::MAX.to_string());
+            assert_eq!(out[0]["claimant"],"2");
+            assert_eq!(out[0]["killer"],"3");
+            assert_eq!(out[0]["faction"],i32::MIN);
+            assert_eq!(out[0]["pk_always_true"],2);
+            assert_eq!(out[0]["pk_always_false"],1);
+            assert_eq!(out[0]["package"],6820);
         }
     }
     #[test]

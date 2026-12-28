@@ -194,18 +194,22 @@ void FAC2MapUI::Update(AAC2GameMode &InMode, FIntPoint Size, FAC2AssetLibrary &A
             const FVector Delta = Actor->GetActorLocation() - Pawn->GetActorLocation();
             if (Delta.SizeSquared2D() > FMath::Square(Range * 100))
                 return;
-            Contacts.Add({Center + FAC2MapData::RadarOffset(Delta, RadarYaw, Range)*(RadarRadius/60.f),
+            // gmRadarUI truncates the signed offsets before adding the center.
+            const FVector2D Offset=FAC2MapData::RadarOffset(Delta,RadarYaw,Range)*(RadarRadius/60.f);
+            Contacts.Add({Center + FVector2D(FMath::TruncToInt(Offset.X),FMath::TruncToInt(Offset.Y)),
                           MoveTemp(Id), MoveTemp(Name), Actor, Selected,Look});
         };
         if (Mode->Network)
-            for (const auto &C : Mode->Network->RadarContacts())
-            {
-                const auto Look=AC2Radar::Resolve(RadarData.Look(C.Entity),C.Health,C.Shape,C.Selectable,C.Color);
-                Add(C.Actor.Get(),C.Id,C.Name,C.Id==Mode->Network->TargetId,Look);
-            }
+        {
+            auto Live=Mode->Network->RadarContacts();
+            Live.StableSort([](const auto& A,const auto& B){return A.Order<B.Order;});
+            for (const auto &C : Live)
+                Add(C.Actor.Get(),C.Id,C.Name,C.Id==Mode->Network->TargetId,C.Look(RadarData));
+        }
         else
             for(const auto& Mob:Mode->MobList())
-                if(Mob.IsValid())Add(Mob.Get(), TEXT(""), Mob->DisplayName, Mode->Target == Mob.Get(),AC2Radar::DefaultLook(AC2Radar::Monsters));
+                if(Mob.IsValid())Add(Mob.Get(), TEXT(""), Mob->DisplayName, Mode->Target == Mob.Get(),
+                    AC2Radar::Resolve(AC2Radar::DefaultLook(AC2Radar::Monsters),Mob->Health,{},{},{}));
     }
     if (Overview && Mode->bMap)
     {
@@ -306,10 +310,9 @@ int32 FAC2MapUI::Paint(FSlateWindowElementList &Out, int32 Layer, const FGeometr
             }
             for (const auto &C : Contacts)
             {
-                const FVector2D Center(FMath::RoundToInt(C.Point.X),FMath::RoundToInt(C.Point.Y));
                 ++L;
                 for(const auto& Pixel:AC2Radar::Pixels(C.Look.Shape,C.Selected))
-                    Box(Solid,Center+FVector2D(Pixel),FVector2D(1,1),C.Look.Color,L);
+                    Box(Solid,C.Point+FVector2D(Pixel),FVector2D(1,1),C.Look.Color,L);
             }
         }
         return L;
@@ -384,13 +387,17 @@ void FAC2MapUI::Move(FVector2D Point)
         if (PlayerVisible && FVector2D::Distance(PlayerPixel, Point) < 6)
             Tooltip = TEXT("Your position - click to center");
     }
-    if (Inside(RadarRect, Point))
-        for (const auto &C : Contacts)
-            if (FVector2D::Distance(C.Point, Point) < 6)
-            {
-                Tooltip = C.Name;
-                break;
-            }
+    if (const auto* Hit=RadarHit(Point))Tooltip=Hit->Name;
+}
+const FAC2MapUI::FContact* FAC2MapUI::RadarHit(FVector2D Point) const
+{
+    if(!Inside(RadarRect,Point))return nullptr;
+    // gmRadarUI::Update retains the first contact within d² < 0x11
+    // for both the tooltip and the subsequent selection notification.
+    const FVector2D Pixel(FMath::FloorToInt(Point.X),FMath::FloorToInt(Point.Y));
+    return Contacts.FindByPredicate([&](const auto& C){
+        return C.Look.Visible(RadarMask) && (C.Point-Pixel).SizeSquared()<17;
+    });
 }
 bool FAC2MapUI::Press(FVector2D Point, bool Right, bool Shift)
 {
@@ -468,22 +475,11 @@ bool FAC2MapUI::Release(FVector2D Point, bool Right, bool Shift)
     }
     if (Inside(RadarRect, Point))
     {
-        const FContact *Closest = nullptr;
-        double Distance = 6;
-        for (const auto &C : Contacts)
-        {
-            double D = FVector2D::Distance(C.Point, Point);
-            if (D < Distance)
-            {
-                Closest = &C;
-                Distance = D;
-            }
-        }
-        if (Closest && Mode)
+        if (const auto* Hit=RadarHit(Point);Hit && Mode)
         {
             if (Mode->Network)
-                Mode->Network->SelectTarget(Closest->Id);
-            else if (auto *Mob = Cast<AAC2Mob>(Closest->Actor.Get()))
+                Mode->Network->SelectTarget(Hit->Id);
+            else if (auto *Mob = Cast<AAC2Mob>(Hit->Actor.Get()))
             {
                 Mode->Target = Mob;
             }

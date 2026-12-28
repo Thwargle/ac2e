@@ -322,7 +322,7 @@ void SAC2GameUI::BuildWorldText()
     };
     const auto Contacts=Net->RadarContacts(); // Stable object-ID order as the camera and player move.
     const auto* Selected=Contacts.FindByPredicate([&](const auto& C){return C.Id==Net->TargetId;});
-    const auto NameColor=Selected?AC2Radar::Resolve(MapUI.RadarData.Look(Selected->Entity),Selected->Health,Selected->Shape,Selected->Selectable,Selected->Color).Color:FLinearColor::White;
+    const auto NameColor=Selected?Selected->Look(MapUI.RadarData).Color:FLinearColor::White;
     FBox2D SelectionBounds;
     if(Net->ObjectScreenBounds(Net->TargetId,SelectionBounds) && SelectionBounds.Max.X>=0 && SelectionBounds.Min.X<Size.X && SelectionBounds.Max.Y>=0 && SelectionBounds.Min.Y<Size.Y)
     {
@@ -401,7 +401,7 @@ void SAC2GameUI::BuildWorldText()
         if(Contact.Id==Net->TargetId || Contact.Name.IsEmpty() || FVector::DistSquared2D(Origin,Contact.Actor->GetActorLocation())>RangeSquared)continue;
         if(Count>=64)break;
         FBox2D Bounds;if(!Net->ObjectScreenBounds(Contact.Id,Bounds))continue;
-        if(Place(TEXT("NameTextTemplate"),Contact.Name,FVector2D(Bounds.GetCenter().X,Bounds.Min.Y-12),1,AC2Radar::Resolve(MapUI.RadarData.Look(Contact.Entity),Contact.Health,Contact.Shape,Contact.Selectable,Contact.Color).Color)){
+        if(Place(TEXT("NameTextTemplate"),Contact.Name,FVector2D(Bounds.GetCenter().X,Bounds.Min.Y-12),1,Contact.Look(MapUI.RadarData).Color)){
             ++Count;
             const auto& R=Occupied.Last();WorldNameRects.Add(Contact.Id,FSlateRect(R.Min.X,R.Min.Y,R.Max.X,R.Max.Y));
         }
@@ -483,7 +483,7 @@ void SAC2GameUI::BuildPointerFeedback()
         auto NameColor=[&](const FString& Id){
             const auto Contacts=Net->RadarContacts();
             const auto* C=Contacts.FindByPredicate([&](const auto& V){return V.Id==Id;});
-            return C?AC2Radar::Resolve(MapUI.RadarData.Look(C->Entity),C->Health,C->Shape,C->Selectable,C->Color).Color:FLinearColor::White;
+            return C?C->Look(MapUI.RadarData).Color:FLinearColor::White;
         };
         if(!DraggingItem && Net->AwaitingItemTarget() && !OwnsPointer(Mouse))
             BuildHint(TEXT("Click the target for this item. Right-click to cancel."),Mouse+FVector2D(18,22));
@@ -497,7 +497,8 @@ void SAC2GameUI::BuildPointerFeedback()
                     DrawWorldLabel(Definition->Name,Mouse+FVector2D(20,22));
         return;
     }
-    if(!Mode->Network && HoverMob.IsValid())DrawWorldLabel(HoverMob->DisplayName,Mouse+FVector2D(18,22),false,AC2Radar::DefaultLook(AC2Radar::Monsters).Color);
+    if(!Mode->Network && HoverMob.IsValid())DrawWorldLabel(HoverMob->DisplayName,Mouse+FVector2D(18,22),false,
+        AC2Radar::Resolve(AC2Radar::DefaultLook(AC2Radar::Monsters),HoverMob->Health,{},{},{}).Color);
     if(OwnsPointer(Mouse))for(const auto& Hint:Hints)
     {
         // Disabled native controls have no action hitbox, but still explain why

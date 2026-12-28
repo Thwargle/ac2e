@@ -44,6 +44,7 @@ class FAC2MapUI
 #endif
 #if WITH_DEV_AUTOMATION_TESTS
     friend class FAC2OptionsTest;
+    friend class FAC2RadarDataTest;
 #endif
     FString PlacementSection=TEXT("AC2.Windows");
     FAC2MapData Data;
@@ -93,6 +94,7 @@ class FAC2MapUI
     TArray<FPicture> Pictures;
     TArray<FMarker> Markers;
     TArray<FContact> Contacts;
+    const FContact* RadarHit(FVector2D Point) const;
     FString Tooltip;
     FString SelectedNote;
     int32 NoteScroll = 0;

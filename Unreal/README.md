@@ -388,11 +388,39 @@ panned. The difficulty buttons open Osteth, Omishan, Linvak, Arramora and Knorr'
 continues tracking nearby actors. Radar uses the verified 7160 ranges: 75 metres outdoors
 and 50 indoors. Its right-edge placement adapts to viewport size without scaling the artwork.
 
-Offline mobs and live server objects both appear on radar; selecting a server object sends
-the native target command. Server contacts currently use a neutral gold marker because the
-bridge does not yet evaluate each entity's RadarLook script. Quest/server-added map notes,
-party-specific radar symbols, saved window placement and the server calendar remain future
-work. The radar is the retail compass/object display, not a rendered terrain inset.
+Offline mobs and live server objects appear on the compass. Hover and click use the
+first visible contact within four pixels. Selecting a server object sends the native
+target command. The selected symbol gets a 7×7 outline with open corners in its own color.
+
+The native client delegates `InqRadarLook` to the installed script library
+(`portal.dat` record `0x56000005`, function `0x00B400C4`, slot 454). The Unreal
+client follows each EntityDesc's class and properties, then applies live qualities
+and relationships. Default colors below are display RGB, before conversion for Slate.
+
+| Contact | Symbol | Default colors |
+| --- | --- | --- |
+| Monster | X | Orange `#FFA300` up to your level, red `#FF0000` above |
+| Group monster | X | Brown `#BF6300` up to your level, dark red `#BF0000` above |
+| Summon | X | Yellow for yours, olive for neutral, red for hostile |
+| NPC | Four edge pixels | Yellow |
+| Portal | Hollow square | Purple `#BF44FF` |
+| Lifestone | L | Blue `#0066FF` |
+| Other player | Filled square | Fellowship green, shared monarch turquoise, hostile red, same kingdom pink, otherwise white, in that order |
+| Item or corpse | Dot | White, pink for eligible loot. Items are off by default |
+
+Group monsters' darker markers are also described in [JeuxOnline's AC2 group guide](https://ac2.jeuxonline.info/article/444/groupes).
+Special classes and authored overrides include white Xs, four-pixel portals, private
+summons and invisible contacts. The ten glyphs and selection outline follow the
+Legions 7160 `gmRadarUI::DrawBlip` and `DrawSelected` routines. Hostility depends
+on the region, factions and PK flags available from the server.
+
+Run the `AC2.Data.RetailRadar` Unreal automation test with `-AC2RadarRender` and
+`-RenderOffscreen` to check rendered pixels with a graphics device. Add
+`-AC2RadarAudit` to export category, glyph, color, selectability, level and group
+for every installed EntityDesc with a level-one viewer. From the repository root,
+compare the export with the corresponding WLib implementations using
+`python Tools/AC2/radar_audit.py "Asheron's Call 2 - Legions" Unreal/Saved/Radar-Legions.tsv`
+or `python Tools/AC2/radar_audit.py Saved/IcefireClient Unreal/Saved/Radar-Icefire.tsv`.
 
 ### Character creation, inventory and statistics
 

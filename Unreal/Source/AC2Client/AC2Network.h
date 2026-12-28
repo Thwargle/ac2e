@@ -63,6 +63,12 @@ class FAC2Network
         float Health=-1;
         TOptional<bool> Selectable;
         TOptional<uint32> Color;
+        AC2Radar::FContext Context;
+        uint64 Order=0;
+        AC2Radar::FLook Look(FAC2RadarData& Data) const
+        {
+            return AC2Radar::Resolve(Data.Look(Entity),Health,Shape,Selectable,Color,Context);
+        }
     };
     TArray<FRadarContact> RadarContacts() const;
     void AppendFoliageContacts(TArray<FAC2FoliageContact>& Contacts,const FVector& Focus) const;
@@ -347,6 +353,16 @@ class FAC2Network
     double FoliageSmokeNext=0;
     struct FPendingFX { TSharedPtr<FJsonObject> Event; double At; };
     TArray<FPendingFX> PendingPlayerFX;
+    struct FRadarIdentity
+    {
+        FString Monarch;
+        TOptional<uint32> Faction;
+        uint32 AlwaysTrue=0, AlwaysFalse=0;
+        void Read(const TSharedPtr<FJsonObject>& J);
+    };
+    FRadarIdentity RadarViewer;
+    int32 RadarRegionBase=0, RadarRegionOverride=0;
+    uint64 NextRadarOrder=0;
     struct FObject
     {
         uint32 Visual = 0, Cell = 0, Entity = 0, Icon = 0;
@@ -360,6 +376,12 @@ class FAC2Network
         TOptional<uint32> RadarShape;
         TOptional<bool> RadarSelectable;
         TOptional<uint32> RadarColor;
+        FRadarIdentity RadarIdentity;
+        TOptional<int32> RadarLevel;
+        TOptional<bool> RadarGroup;
+        FString Claimant, Killer;
+        uint32 RadarPackage=0;
+        uint64 RadarOrder=0;
         TOptional<int32> UseTargets;
         TOptional<uint32> EntityType;
         FString Name, Parent, Summoner;
